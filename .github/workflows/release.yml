@@ -1,0 +1,215 @@
+name: Build release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      app_version: ${{ steps.metadata.outputs.app_version }}
+      relay_version: ${{ steps.metadata.outputs.relay_version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify release source and version
+        id: metadata
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, re, subprocess, tomllib
+
+          def version(manifest):
+              return tomllib.loads(pathlib.Path(manifest).read_text("utf-8"))["package"]["version"]
+
+          app = version("src-tauri/Cargo.toml")
+          bundle = json.loads(pathlib.Path("src-tauri/tauri.conf.json").read_text("utf-8"))
+          relay = version("relay/Cargo.toml")
+          for value in (app, relay):
+              if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", value):
+                  raise SystemExit("Expected a numeric release version")
+          if app != bundle["version"] or app != version("crates/mist-stream/Cargo.toml"):
+              raise SystemExit("MistRDP and MistStream versions do not match")
+          if os.environ["GITHUB_EVENT_NAME"] == "push":
+              if os.environ["GITHUB_REF_NAME"] != f"v{app}":
+                  raise SystemExit("The tag must match the app version")
+              subprocess.run(["git", "merge-base", "--is-ancestor", "HEAD", "origin/main"], check=True)
+
+          config = pathlib.Path("crates/mist-stream/src/host_config.rs").read_text("utf-8")
+          if not re.search(r'(?m)^pub const DEFAULT_RELAY: &str = "";\s*$', config):
+              raise SystemExit("The public build must have an empty default relay")
+          files = subprocess.check_output(["git", "ls-files", "-z"]).decode().split("\0")
+          for file in filter(None, files):
+              name = pathlib.PurePosixPath(file).name.lower()
+              if (name in {"host.json", "owners.json", ".env"}
+                  or name.startswith(".env.")
+                  or name.endswith((".pem", ".pfx", ".key", ".sqlite", ".db"))):
+                  raise SystemExit(f"Private configuration or credential file: {file}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"app_version={app}", file=output)
+              print(f"relay_version={relay}", file=output)
+          PY
+      - name: Check frontend
+        run: |
+          for file in frontend/*.js frontend/locales/*.js; do node --check "$file"; done
+
+  windows:
+    needs: check
+    runs-on: windows-2025
+    env:
+      VERSION: ${{ needs.check.outputs.app_version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test and build Windows x64
+        shell: pwsh
+        run: |
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --bins
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked --release --manifest-path src-tauri/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exe = Get-Item src-tauri/target/release/mist-rdp.exe
+          if ($exe.VersionInfo.FileVersion -ne $env:VERSION) { throw 'Unexpected executable version' }
+          New-Item -ItemType Directory -Path dist | Out-Null
+          Copy-Item -LiteralPath $exe.FullName -Destination "dist/MistRDP-v${env:VERSION}-windows-x64.exe"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 1
+
+  macos:
+    needs: check
+    runs-on: macos-15
+    env:
+      VERSION: ${{ needs.check.outputs.app_version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test and package macOS Apple Silicon
+        run: |
+          test "$(uname -m)" = arm64
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --bins
+          cargo build --locked --release --manifest-path src-tauri/Cargo.toml
+          stage="$(mktemp -d)"
+          app="$stage/MistRDP.app"
+          mkdir -p dist "$app/Contents/MacOS" "$app/Contents/Resources"
+          install -m 755 src-tauri/target/release/mist-rdp "$app/Contents/MacOS/mist-rdp"
+          install -m 644 src-tauri/icons/icon.icns "$app/Contents/Resources/icon.icns"
+          python3 - "$app/Contents/Info.plist" <<'PY'
+          import json, plistlib, sys
+          from pathlib import Path
+
+          config = json.loads(Path("src-tauri/tauri.conf.json").read_text("utf-8"))
+          with open(sys.argv[1], "wb") as f:
+              plistlib.dump({
+                  "CFBundleExecutable": "mist-rdp",
+                  "CFBundleIdentifier": config["identifier"],
+                  "CFBundleName": config["productName"],
+                  "CFBundlePackageType": "APPL",
+                  "CFBundleIconFile": "icon.icns",
+                  "CFBundleShortVersionString": config["version"],
+                  "CFBundleVersion": config["version"],
+                  "NSHighResolutionCapable": True,
+              }, f)
+          PY
+          codesign --force --sign - "$app"
+          codesign --verify --deep --strict "$app"
+          ditto -c -k --keepParent "$app" "dist/MistRDP-v${VERSION}-macos-arm64.zip"
+          hdiutil create -volname MistRDP -srcfolder "$app" -format UDZO "dist/MistRDP-v${VERSION}-macos-arm64.dmg"
+          hdiutil verify "dist/MistRDP-v${VERSION}-macos-arm64.dmg"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 1
+
+  relay:
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
+    env:
+      VERSION: ${{ needs.check.outputs.relay_version }}
+      ARCH: ${{ matrix.arch }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install the musl toolchain
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build and test the Linux relay
+        working-directory: relay
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: |
+          cargo test --locked
+          cargo build --locked --release --target "$TARGET"
+          name="MistRelay-v${VERSION}-linux-${ARCH}"
+          stage="$(mktemp -d)"
+          mkdir -p "$stage/$name" ../dist
+          install -m 755 "target/$TARGET/release/mist-relay" deploy/install-linux-systemd.sh "$stage/$name"
+          install -m 644 README.md "$stage/$name"
+          bash -n "$stage/$name/install-linux-systemd.sh"
+          node tests/e2e-binary-check.js "$stage/$name/mist-relay"
+          tar --owner=0 --group=0 -C "$stage" -czf "../dist/$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-relay-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 1
+
+  draft:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [check, windows, macos, relay]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Create a GitHub Release draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd dist
+          sha256sum *.exe *.zip *.dmg *.tar.gz > SHA256SUMS.txt
+          files=(./*.exe ./*.zip ./*.dmg ./*.tar.gz ./SHA256SUMS.txt)
+          notes="Windows x64, macOS Apple Silicon and Linux relay packages. The macOS app uses an ad-hoc signature and is not notarized."
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --generate-notes --title "MistRDP $GITHUB_REF_NAME" --notes "$notes" "${files[@]}"

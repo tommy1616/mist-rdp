@@ -175,6 +175,12 @@ cargo build --release
 - **Windows** 產生可攜式執行檔 `src-tauri/target/release/mist-rdp.exe`。
 - **macOS** 產生 `src-tauri/target/release/mist-rdp`，可包成 `.app`，或使用 `cargo tauri build` 打包。
 
+## Release 建置
+
+推送和程式版本相同的標籤（例如 `v0.6.5`）後，GitHub Actions 會用該標籤的公開原始碼建置 Windows x64、macOS Apple Silicon 與 MistRelay Linux x86_64／ARM64，並在測試通過後建立含 SHA-256 校驗檔的 Release 草稿。macOS 套件採用臨時簽章，尚未經 Apple 公證
+
+在 **Actions → Build release → Run workflow** 手動執行時，可以測試各平台的建置及下載測試產物
+
 ## 致謝
 
 RDP 協定實作建立在 Devolutions 的 [IronRDP](https://github.com/Devolutions/IronRDP) 之上（`src-tauri/vendor/` 內為含一項修補的 `ironrdp-connector`，修補已以 [PR #2529](https://github.com/Devolutions/IronRDP/pull/2529) 提交上游，合併後就會移除）。

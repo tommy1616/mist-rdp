@@ -175,6 +175,12 @@ cargo build --release
 - **Windows** produces a portable binary at `src-tauri/target/release/mist-rdp.exe`.
 - **macOS** produces `src-tauri/target/release/mist-rdp`, which you can wrap in an `.app` or package with `cargo tauri build`.
 
+## Building a release
+
+Push a tag matching the app version, such as `v0.6.5`, to build Windows x64, macOS Apple Silicon and MistRelay for Linux x86_64 and ARM64 from the tagged public source. After the tests pass, GitHub Actions creates a release draft with the packages and SHA-256 checksums. The macOS packages are ad-hoc signed and are not notarized.
+
+Use **Actions → Build release → Run workflow** to test packaging and download the build artifacts.
+
 ## Acknowledgements
 
 The RDP protocol layer is built on Devolutions' [IronRDP](https://github.com/Devolutions/IronRDP). `src-tauri/vendor/` contains `ironrdp-connector` with one patch, submitted upstream as [PR #2529](https://github.com/Devolutions/IronRDP/pull/2529); the copy will be removed once it is merged.
