@@ -5,6 +5,7 @@ mod dib;
 mod keyboard_hook;
 #[cfg(target_os = "macos")]
 mod mac_clipboard;
+mod mist_bridge;
 mod profiles;
 mod rdp;
 mod sync;
@@ -19,7 +20,7 @@ use crate::sync::{
     build_sync_outcome, create_webdav_vault, fetch_webdav_vault, run_sync_with_vault, test_sync_connection,
     SaveSyncConfigInput, SyncMode, SyncOutcome,
 };
-use crate::vault::{AppSettings, SavedHost, VaultManager, VaultPublicData, VaultStatus};
+use crate::vault::{AppSettings, HostProtocol, SavedHost, VaultManager, VaultPublicData, VaultStatus};
 use crate::ws_stream::StreamHub;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
@@ -28,10 +29,10 @@ use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager, State, Window, WindowEvent};
 use uuid::Uuid;
 
-struct AppState {
+pub(crate) struct AppState {
     security: Mutex<app_security::AppSecurity>,
-    vault: Mutex<VaultManager>,
-    profiles: WebDavProfiles,
+    pub(crate) vault: Mutex<VaultManager>,
+    pub(crate) profiles: WebDavProfiles,
     rdp: RdpManager,
     kb_hook: Arc<KeyboardHookState>,
     ws_port: u16,
@@ -56,8 +57,10 @@ fn app_security_idle(state: State<'_, AppState>, minutes: u16) -> Result<app_sec
 }
 
 #[tauri::command]
-fn app_lock(state: State<'_, AppState>) -> Result<app_security::AppSecurityStatus, String> {
-    state.security.lock().map_err(|e| e.to_string())?.lock().map_err(|e| format!("{e:#}"))
+fn app_lock(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<app_security::AppSecurityStatus, String> {
+    let status = state.security.lock().map_err(|e| e.to_string())?.lock().map_err(|e| format!("{e:#}"))?;
+    mist_bridge::set_embed_suppressed(&app, true);
+    Ok(status)
 }
 
 #[tauri::command]
@@ -110,6 +113,14 @@ struct SaveHostInput {
     audio_enabled: bool,
     #[serde(default)]
     shared_folder: String,
+    #[serde(default)]
+    protocol: HostProtocol,
+    #[serde(default)]
+    mist_relay: String,
+    #[serde(default)]
+    mist_unlock_secret: Option<String>,
+    #[serde(default)]
+    clear_mist_unlock_secret: bool,
 }
 
 #[derive(Deserialize)]
@@ -281,9 +292,18 @@ fn vault_save_host(
 ) -> Result<VaultPublicData, String> {
     let profile = vault_id.as_deref().map(|id| state.profiles.get(id)).transpose()?;
     let vault = profile.as_ref().map_or(&state.vault, |profile| &profile.vault);
-    let address = input.address.trim().to_string();
+    let raw_addr = input.address.trim().to_string();
+    let address = if input.protocol == HostProtocol::MistStream && !raw_addr.contains(':') {
+        mist_stream::host_config::normalize_device_id(&raw_addr).unwrap_or(raw_addr)
+    } else {
+        raw_addr
+    };
     let name = if input.name.trim().is_empty() {
-        address.clone()
+        if input.protocol == HostProtocol::MistStream {
+            mist_stream::host_config::format_device_id(&address)
+        } else {
+            address.clone()
+        }
     } else {
         input.name.trim().to_string()
     };
@@ -316,13 +336,16 @@ fn vault_save_host(
         keyboard_hook_enabled: input.keyboard_hook_enabled,
         audio_enabled: input.audio_enabled,
         shared_folder: input.shared_folder.trim().to_string(),
+        protocol: input.protocol,
+        mist_relay: input.mist_relay.trim().to_string(),
+        mist_unlock_secret: input.mist_unlock_secret,
         updated_at: 0,
         deleted_at: None,
     };
     vault
         .lock()
         .map_err(|e| e.to_string())?
-        .save_host(host)
+        .save_host_with_options(host, input.clear_mist_unlock_secret)
         .map_err(|e| format!("{e:#}"))
 }
 
@@ -987,6 +1010,9 @@ fn install_panic_logger() {
 
 fn main() {
     install_panic_logger();
+    if let Some(code) = mist_bridge::try_dispatch_cli() {
+        std::process::exit(code);
+    }
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     init_tracing_logger();
@@ -1032,11 +1058,16 @@ fn main() {
                     }
                     let _ = window.emit("window-focused", true);
                 }
+                mist_bridge::sync_embedded_viewers_for_window(window);
+            }
+            WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                mist_bridge::sync_embedded_viewers_for_window(window);
             }
             WindowEvent::Resized(_) => {
                 if let Ok(fs) = window.is_fullscreen() {
                     let _ = window.emit("fullscreen-changed", fs);
                 }
+                mist_bridge::sync_embedded_viewers_for_window(window);
             }
             _ => {}
         })
@@ -1174,10 +1205,20 @@ fn main() {
             win_is_fullscreen,
             win_close,
             win_start_drag,
+            mist_bridge::mist_host_status,
+            mist_bridge::mist_host_save_config,
+            mist_bridge::mist_host_regenerate_id,
+            mist_bridge::mist_host_service_action,
+            mist_bridge::mist_connect,
+            mist_bridge::mist_auth_submit_password,
+            mist_bridge::mist_auth_cancel,
+            mist_bridge::mist_disconnect_session,
+            mist_bridge::mist_sync_embed_layout,
         ];
         move |invoke: tauri::ipc::Invoke<tauri::Wry>| {
             let command = invoke.message.command();
             let allowed_while_locked = matches!(command, "app_security_status" | "app_unlock" |
+                "mist_sync_embed_layout" |
                 "win_minimize" | "win_toggle_maximize" | "win_set_fullscreen" | "win_is_fullscreen" | "win_start_drag" | "win_close");
             if !allowed_while_locked {
                 let webview = invoke.message.webview();
@@ -1192,6 +1233,11 @@ fn main() {
             dispatch(invoke)
         }
         })
-        .run(tauri::generate_context!())
-        .expect("error while running MistRDP");
+        .build(tauri::generate_context!())
+        .expect("error while building MistRDP")
+        .run(|_app, event| {
+            if let tauri::RunEvent::Exit = event {
+                mist_bridge::cleanup_active_viewers();
+            }
+        });
 }

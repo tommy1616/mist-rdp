@@ -707,6 +707,9 @@ mod tests {
             keyboard_hook_enabled: true,
             audio_enabled: true,
             shared_folder: String::new(),
+            protocol: crate::vault::HostProtocol::Rdp,
+            mist_relay: String::new(),
+            mist_unlock_secret: None,
             updated_at: 0,
             deleted_at: None,
         }

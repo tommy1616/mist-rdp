@@ -25,7 +25,8 @@ function renderAppLock() {
 }
 
 async function lockApp(auto = false) {
-  if (appGate.locked || appLockPending || (auto && state.sessions.size)) return;
+  const hasMist = typeof mistState !== 'undefined' && mistState.sessions && mistState.sessions.size > 0;
+  if (appGate.locked || appLockPending || (auto && (state.sessions.size || hasMist))) return;
   if (!appGate.configured) {
     state.activeNav = 'settings';
     state.activeVault = null;

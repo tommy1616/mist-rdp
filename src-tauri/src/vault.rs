@@ -67,6 +67,15 @@ pub struct LegacyVaultAccount {
     pub password: Option<String>,
 }
 
+/// Connection protocol for a saved host entry.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HostProtocol {
+    #[default]
+    Rdp,
+    MistStream,
+}
+
 /// Host + paired credentials in a single 1:1 record.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SavedHost {
@@ -104,6 +113,16 @@ pub struct SavedHost {
     pub audio_enabled: bool,
     #[serde(default)]
     pub shared_folder: String,
+    /// Connection protocol (`rdp` or `mist_stream`). Defaults to `rdp` for legacy vaults.
+    #[serde(default)]
+    pub protocol: HostProtocol,
+    /// Optional MistStream relay address for device-ID connections.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mist_relay: String,
+    /// Optional Windows password/PIN for safe automatic unlock on Winlogon (MistStream only).
+    /// Stored ONLY inside this client's encrypted vault — never stored on the Host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mist_unlock_secret: Option<String>,
     /// UTC epoch milliseconds of last modification (used for zero-knowledge LWW sync merge).
     #[serde(default)]
     pub updated_at: u64,
@@ -140,6 +159,9 @@ pub struct SavedHostView {
     pub keyboard_hook_enabled: bool,
     pub audio_enabled: bool,
     pub shared_folder: String,
+    pub protocol: HostProtocol,
+    pub mist_relay: String,
+    pub has_mist_unlock_secret: bool,
 }
 
 impl From<&SavedHost> for SavedHostView {
@@ -160,6 +182,12 @@ impl From<&SavedHost> for SavedHostView {
             keyboard_hook_enabled: h.keyboard_hook_enabled,
             audio_enabled: h.audio_enabled,
             shared_folder: h.shared_folder.clone(),
+            protocol: h.protocol,
+            mist_relay: h.mist_relay.clone(),
+            has_mist_unlock_secret: h
+                .mist_unlock_secret
+                .as_ref()
+                .is_some_and(|s| !s.is_empty()),
         }
     }
 }
@@ -515,6 +543,7 @@ pub fn merge_vault_payloads(
         if normalized.is_deleted() {
             normalized.password = None;
             normalized.save_password = false;
+            normalized.mist_unlock_secret = None;
         }
         merged_hosts.push(normalized);
     }
@@ -530,25 +559,37 @@ pub fn merge_vault_payloads(
             (local_norm.settings.clone(), local_norm.settings_updated_at)
         };
 
-    // Zeroize temporary host passwords cloned for merging.
+    // Zeroize temporary host passwords & unlock secrets cloned for merging.
     for h in &mut local_norm.hosts {
         if let Some(ref mut pw) = h.password {
             pw.zeroize();
+        }
+        if let Some(ref mut us) = h.mist_unlock_secret {
+            us.zeroize();
         }
     }
     for h in &mut remote_norm.hosts {
         if let Some(ref mut pw) = h.password {
             pw.zeroize();
         }
+        if let Some(ref mut us) = h.mist_unlock_secret {
+            us.zeroize();
+        }
     }
     for mut h in local_map.into_values() {
         if let Some(ref mut pw) = h.password {
             pw.zeroize();
         }
+        if let Some(ref mut us) = h.mist_unlock_secret {
+            us.zeroize();
+        }
     }
     for mut h in remote_map.into_values() {
         if let Some(ref mut pw) = h.password {
             pw.zeroize();
+        }
+        if let Some(ref mut us) = h.mist_unlock_secret {
+            us.zeroize();
         }
     }
 
@@ -701,6 +742,9 @@ impl VaultManager {
                 if let Some(ref mut pw) = h.password {
                     pw.zeroize();
                 }
+                if let Some(ref mut us) = h.mist_unlock_secret {
+                    us.zeroize();
+                }
             }
             for a in &mut p.accounts {
                 if let Some(ref mut pw) = a.password {
@@ -732,7 +776,15 @@ impl VaultManager {
         })
     }
 
-    pub fn save_host(&mut self, mut host: SavedHost) -> Result<VaultPublicData> {
+    pub fn save_host(&mut self, host: SavedHost) -> Result<VaultPublicData> {
+        self.save_host_with_options(host, false)
+    }
+
+    pub fn save_host_with_options(
+        &mut self,
+        mut host: SavedHost,
+        clear_mist_unlock_secret: bool,
+    ) -> Result<VaultPublicData> {
         if !host.save_password {
             host.password = None;
         }
@@ -741,6 +793,12 @@ impl VaultManager {
             host.port = 3389;
         }
         host.shared_folder = host.shared_folder.trim().to_string();
+        host.mist_relay = host.mist_relay.trim().to_string();
+        if clear_mist_unlock_secret {
+            host.mist_unlock_secret = None;
+        } else {
+            host.mist_unlock_secret = host.mist_unlock_secret.filter(|s| !s.is_empty());
+        }
         host.deleted_at = None;
 
         let p = self.payload.as_mut().ok_or_else(|| anyhow!("保管庫尚未解鎖"))?;
@@ -759,6 +817,12 @@ impl VaultManager {
                 && existing.password.is_some();
             if keep_old {
                 host.password = existing.password.clone();
+            }
+            if !clear_mist_unlock_secret
+                && host.mist_unlock_secret.is_none()
+                && existing.mist_unlock_secret.is_some()
+            {
+                host.mist_unlock_secret = existing.mist_unlock_secret.clone();
             }
             host.updated_at = now.max(existing.effective_timestamp().saturating_add(1));
             *existing = host;
@@ -837,7 +901,11 @@ impl VaultManager {
             if let Some(ref mut pw) = existing.password {
                 pw.zeroize();
             }
+            if let Some(ref mut us) = existing.mist_unlock_secret {
+                us.zeroize();
+            }
             existing.password = None;
+            existing.mist_unlock_secret = None;
             existing.save_password = false;
             let ts = now.max(existing.effective_timestamp().saturating_add(1));
             existing.deleted_at = Some(ts);
@@ -1116,6 +1184,9 @@ mod tests {
             keyboard_hook_enabled: true,
             audio_enabled: true,
             shared_folder: String::new(),
+            protocol: HostProtocol::Rdp,
+            mist_relay: String::new(),
+            mist_unlock_secret: None,
             updated_at,
             deleted_at: None,
         }
@@ -1149,6 +1220,9 @@ mod tests {
             keyboard_hook_enabled: true,
             audio_enabled: true,
             shared_folder: "C:\\Users\\Public\\Share".into(),
+            protocol: HostProtocol::Rdp,
+            mist_relay: String::new(),
+            mist_unlock_secret: None,
             updated_at: 0,
             deleted_at: None,
         })
@@ -1204,6 +1278,9 @@ mod tests {
                 keyboard_hook_enabled: true,
                 audio_enabled: false,
                 shared_folder: String::new(),
+                protocol: HostProtocol::Rdp,
+                mist_relay: String::new(),
+                mist_unlock_secret: None,
                 updated_at: 0,
                 deleted_at: None,
             })
@@ -1421,6 +1498,83 @@ mod tests {
         let tomb = decrypted.hosts.iter().find(|h| h.id == "h-0").unwrap();
         assert!(tomb.is_deleted());
         assert_eq!(tomb.password, None);
+
+        cleanup_temp_vault(&path);
+    }
+
+    #[test]
+    fn vault_miststream_host_unlock_secret_and_tombstone_strip() {
+        let path = temp_vault_path("miststream_host");
+        let mut vm = VaultManager::with_exact_path(path.clone());
+        vm.create("VaultMaster#2026").unwrap();
+
+        let pub1 = vm
+            .save_host_with_options(
+                SavedHost {
+                    id: "ms-1".into(),
+                    name: "家中桌機".into(),
+                    address: "482917".into(),
+                    port: 3389,
+                    group: String::new(),
+                    group_id: None,
+                    username: String::new(),
+                    domain: String::new(),
+                    save_password: true,
+                    password: Some("HomeDoor#99".into()),
+                    account_id: None,
+                    width: 0,
+                    height: 0,
+                    clipboard_enabled: true,
+                    keyboard_hook_enabled: true,
+                    audio_enabled: true,
+                    shared_folder: String::new(),
+                    protocol: HostProtocol::MistStream,
+                    mist_relay: "203.0.113.10:7701".into(),
+                    mist_unlock_secret: Some("WinPin1234".into()),
+                    updated_at: 0,
+                    deleted_at: None,
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(pub1.hosts.len(), 1);
+        assert_eq!(pub1.hosts[0].protocol, HostProtocol::MistStream);
+        assert!(pub1.hosts[0].has_password);
+        assert!(pub1.hosts[0].has_mist_unlock_secret);
+        assert_eq!(pub1.hosts[0].mist_relay, "203.0.113.10:7701");
+
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("HomeDoor#99"));
+        assert!(!raw.contains("WinPin1234"));
+
+        let mut edited = vm.get_host_secret("ms-1").unwrap();
+        edited.name = "家中桌機-已改名".into();
+        edited.password = None;
+        edited.mist_unlock_secret = None;
+        let pub2 = vm.save_host_with_options(edited, false).unwrap();
+        assert!(pub2.hosts[0].has_password);
+        assert!(pub2.hosts[0].has_mist_unlock_secret);
+        assert_eq!(
+            vm.get_host_secret("ms-1").unwrap().mist_unlock_secret.as_deref(),
+            Some("WinPin1234")
+        );
+
+        let mut cleared = vm.get_host_secret("ms-1").unwrap();
+        cleared.mist_unlock_secret = None;
+        let pub3 = vm.save_host_with_options(cleared, true).unwrap();
+        assert!(!pub3.hosts[0].has_mist_unlock_secret);
+        assert_eq!(vm.get_host_secret("ms-1").unwrap().mist_unlock_secret, None);
+
+        let mut re_set = vm.get_host_secret("ms-1").unwrap();
+        re_set.mist_unlock_secret = Some("WinPin5678".into());
+        vm.save_host_with_options(re_set, false).unwrap();
+        vm.delete_host("ms-1").unwrap();
+        let exported = vm.build_sync_envelope_json().unwrap();
+        let (dec, _, _) = decrypt_envelope_with_password(&exported, "VaultMaster#2026").unwrap();
+        let tomb = dec.hosts.iter().find(|h| h.id == "ms-1").unwrap();
+        assert!(tomb.is_deleted());
+        assert_eq!(tomb.password, None);
+        assert_eq!(tomb.mist_unlock_secret, None);
 
         cleanup_temp_vault(&path);
     }

@@ -1100,18 +1100,26 @@ impl RdpManager {
                 _ => flags |= PointerFlags::LEFT_BUTTON,
             },
             "wheel" => {
+                let clamped = wheel_delta.clamp(-255, 255);
+                if clamped == 0 {
+                    return;
+                }
                 flags |= PointerFlags::VERTICAL_WHEEL;
-                if wheel_delta < 0 {
+                if clamped < 0 {
                     flags |= PointerFlags::WHEEL_NEGATIVE;
                 }
-                wheel_units = wheel_delta;
+                wheel_units = clamped;
             }
             "hwheel" => {
+                let clamped = wheel_delta.clamp(-255, 255);
+                if clamped == 0 {
+                    return;
+                }
                 flags |= PointerFlags::HORIZONTAL_WHEEL;
-                if wheel_delta < 0 {
+                if clamped < 0 {
                     flags |= PointerFlags::WHEEL_NEGATIVE;
                 }
-                wheel_units = wheel_delta;
+                wheel_units = clamped;
             }
             _ => return,
         }

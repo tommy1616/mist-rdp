@@ -1,0 +1,556 @@
+//! Bidirectional clipboard sync:
+//! - Text (KIND_TEXT = 1, UTF-8 with LF newlines)
+//! - Images (KIND_IMAGE_PNG = 2, PNG on wire <-> CF_DIB + PNG on Windows)
+//! - Deferred files (KIND_FILE_OFFER = 3, metadata offer on 'C' stream + on-demand content via QUIC bi-stream 'F')
+//! - Rich text (KIND_RICH_TEXT = 4, plain text + HTML + RTF bundle)
+//!
+//! Wire format on dedicated uni stream tagged 'C': repeated `[kind u8][len u32 LE][payload]`.
+//! Windows polls `GetClipboardSequenceNumber()` so it never contends for the clipboard lock while idle,
+//! and records both sequence number and content digest on remote updates to prevent echo loops.
+
+pub mod files;
+pub mod image;
+pub mod rich;
+#[cfg(windows)]
+pub mod win_ole;
+
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use files::{FileOffer, OfferStore, QuicFileFetcher, decode_offer, encode_offer};
+use rich::{RichTextBundle, decode_rich_text, encode_rich_text};
+
+pub const KIND_TEXT: u8 = 1;
+pub const KIND_IMAGE_PNG: u8 = 2;
+pub const KIND_FILE_OFFER: u8 = 3;
+pub const KIND_RICH_TEXT: u8 = 4;
+
+const MAX_CLIP_MSG: usize = 64 << 20;
+
+fn digest(kind: u8, bytes: &[u8]) -> u64 {
+    let mut h = DefaultHasher::new();
+    kind.hash(&mut h);
+    bytes.hash(&mut h);
+    h.finish()
+}
+
+#[derive(Clone, Debug)]
+enum LocalSnap {
+    Text(String),
+    RichText(RichTextBundle),
+    ImagePng(Vec<u8>),
+    Files(Vec<std::path::PathBuf>),
+}
+
+#[cfg(windows)]
+mod sys {
+    use super::LocalSnap;
+    use super::rich::RichTextBundle;
+    use super::win_ole;
+
+    pub fn seq() -> Option<u32> {
+        Some(win_ole::get_clipboard_seq())
+    }
+
+    pub fn read_local() -> Option<LocalSnap> {
+        if let Some(paths) = win_ole::get_hdrop_paths() {
+            return Some(LocalSnap::Files(paths));
+        }
+        if let Some(png) = win_ole::get_image_png() {
+            return Some(LocalSnap::ImagePng(png));
+        }
+        if let Some(rich) = win_ole::get_rich_text() {
+            return Some(LocalSnap::RichText(rich));
+        }
+        win_ole::get_text().map(LocalSnap::Text)
+    }
+
+    pub fn set_text(t: &str) -> bool {
+        win_ole::set_text(t)
+    }
+
+    pub fn set_rich_text(b: &RichTextBundle) -> bool {
+        win_ole::set_rich_text(b)
+    }
+
+    pub fn set_image_png(png: &[u8]) -> bool {
+        win_ole::set_image_png(png)
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod sys {
+    use super::LocalSnap;
+    use super::rich::RichTextBundle;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    pub fn seq() -> Option<u32> {
+        None
+    }
+
+    pub fn read_local() -> Option<LocalSnap> {
+        let o = Command::new("pbpaste").env("LANG", "en_US.UTF-8").output().ok()?;
+        let s = String::from_utf8(o.stdout).ok()?;
+        Some(LocalSnap::Text(s))
+    }
+
+    pub fn set_text(t: &str) -> bool {
+        let Ok(mut c) = Command::new("pbcopy").env("LANG", "en_US.UTF-8").stdin(Stdio::piped()).spawn() else {
+            return false;
+        };
+        if let Some(mut i) = c.stdin.take() {
+            let _ = i.write_all(t.as_bytes());
+        }
+        c.wait().map(|s| s.success()).unwrap_or(false)
+    }
+
+    pub fn set_rich_text(b: &RichTextBundle) -> bool {
+        // Fallback to plain text until macOS NSPasteboard integration runs in an active GUI session.
+        set_text(&b.plain)
+    }
+
+    pub fn set_image_png(_png: &[u8]) -> bool {
+        false
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+mod sys {
+    use super::LocalSnap;
+    use super::rich::RichTextBundle;
+    pub fn seq() -> Option<u32> {
+        None
+    }
+    pub fn read_local() -> Option<LocalSnap> {
+        None
+    }
+    pub fn set_text(_t: &str) -> bool {
+        false
+    }
+    pub fn set_rich_text(_b: &RichTextBundle) -> bool {
+        false
+    }
+    pub fn set_image_png(_png: &[u8]) -> bool {
+        false
+    }
+}
+
+struct ClipState {
+    last_seq: Option<u32>,
+    last_digest: u64,
+    last_remote_offer: Option<FileOffer>,
+}
+
+#[derive(Clone)]
+pub struct Clip {
+    state: Arc<Mutex<ClipState>>,
+    pub offers: OfferStore,
+    paused: Arc<AtomicBool>,
+    #[cfg(windows)]
+    file_status: Option<Arc<dyn Fn(bool) + Send + Sync>>,
+    #[cfg(windows)]
+    ole: Arc<Mutex<Option<win_ole::OleFileClipboard>>>,
+}
+
+impl Default for Clip {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clip {
+    pub fn new() -> Self {
+        Self::with_paused_flag(Arc::new(AtomicBool::new(false)))
+    }
+
+    pub fn with_paused_flag(paused: Arc<AtomicBool>) -> Self {
+        let last_seq = sys::seq();
+        let last_digest = match sys::read_local() {
+            Some(LocalSnap::Text(t)) => digest(KIND_TEXT, t.as_bytes()),
+            Some(LocalSnap::RichText(b)) => digest(KIND_RICH_TEXT, &encode_rich_text(&b)),
+            Some(LocalSnap::ImagePng(p)) => digest(KIND_IMAGE_PNG, &p),
+            Some(LocalSnap::Files(_)) | None => 0,
+        };
+        Self {
+            state: Arc::new(Mutex::new(ClipState { last_seq, last_digest, last_remote_offer: None })),
+            offers: OfferStore::new(),
+            paused,
+            #[cfg(windows)]
+            file_status: None,
+            #[cfg(windows)]
+            ole: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn with_file_status(mut self, report: impl Fn(bool) + Send + Sync + 'static) -> Self {
+        self.file_status = Some(Arc::new(report));
+        self
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
+    }
+
+    pub fn set_paused(&self, p: bool) {
+        self.paused.store(p, Ordering::Release);
+    }
+
+    pub fn last_remote_offer(&self) -> Option<FileOffer> {
+        self.state.lock().unwrap().last_remote_offer.clone()
+    }
+
+    /// Serve an incoming QUIC bi-stream file fetch request (leading `BI_FILE_FETCH` byte already consumed).
+    pub async fn handle_file_fetch(&self, send: quinn::SendStream, recv: quinn::RecvStream) {
+        if self.is_paused() {
+            return;
+        }
+        self.offers.serve_fetch_stream(send, recv).await;
+    }
+
+    #[cfg(windows)]
+    fn apply_remote_file_offer(&self, offer: FileOffer, conn: quinn::Connection, rt: tokio::runtime::Handle) -> bool {
+        let mut guard = self.ole.lock().unwrap();
+        if guard.is_none() {
+            match win_ole::OleFileClipboard::spawn() {
+                Ok(o) => *guard = Some(o),
+                Err(e) => {
+                    eprintln!("[clip] OLE clipboard thread failed: {e}");
+                    return false;
+                }
+            }
+        }
+        let fetcher = Arc::new(QuicFileFetcher::new(conn, rt));
+        if let Some(ole) = guard.as_ref() {
+            match ole.set_remote_files(offer, fetcher) {
+                Ok(new_seq) => {
+                    self.state.lock().unwrap().last_seq = Some(new_seq);
+                    return true;
+                }
+                Err(e) => {
+                    eprintln!("[clip] OleSetClipboard failed: {e}");
+                }
+            }
+        }
+        false
+    }
+
+    #[cfg(windows)]
+    pub fn clear_deferred_files(&self) {
+        if let Some(ole) = self.ole.lock().unwrap().as_ref() {
+            let _ = ole.clear();
+        }
+    }
+
+    /// Open our outgoing clipboard stream and push local changes until the connection ends.
+    pub fn spawn_sender(&self, conn: quinn::Connection) {
+        let clip = self.clone();
+        tokio::spawn(async move {
+            let Ok(mut s) = conn.open_uni().await else { return };
+            if s.write_all(b"C").await.is_err() {
+                return;
+            }
+            if let Ok(t) = std::env::var("MIST_CLIPTEST") {
+                tokio::time::sleep(Duration::from_secs(8)).await;
+                if write_clip_msg(&mut s, KIND_TEXT, t.as_bytes()).await.is_err() {
+                    return;
+                }
+                eprintln!("[clip] test message sent ({} bytes)", t.len());
+            }
+            let mut was_paused = clip.is_paused();
+            loop {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if clip.is_paused() {
+                    was_paused = true;
+                    if let Some(cur_seq) = sys::seq() {
+                        clip.state.lock().unwrap().last_seq = Some(cur_seq);
+                    }
+                    continue;
+                }
+                if was_paused {
+                    // Resuming from View-Only: re-seed local baseline without sending anything
+                    // that was copied while View-Only was active.
+                    was_paused = false;
+                    let cur_seq = sys::seq();
+                    let baseline_digest = tokio::task::spawn_blocking(sys::read_local)
+                        .await
+                        .ok()
+                        .flatten()
+                        .and_then(|snap| match snap {
+                            LocalSnap::Text(t) => Some(digest(KIND_TEXT, t.as_bytes())),
+                            LocalSnap::RichText(b) => Some(digest(KIND_RICH_TEXT, &encode_rich_text(&b))),
+                            LocalSnap::ImagePng(p) => Some(digest(KIND_IMAGE_PNG, &p)),
+                            LocalSnap::Files(_) => None,
+                        });
+                    let mut st = clip.state.lock().unwrap();
+                    st.last_seq = cur_seq;
+                    if let Some(d) = baseline_digest {
+                        st.last_digest = d;
+                    }
+                    continue;
+                }
+                if let Some(cur_seq) = sys::seq() {
+                    let unchanged = {
+                        let st = clip.state.lock().unwrap();
+                        st.last_seq == Some(cur_seq)
+                    };
+                    if unchanged {
+                        continue;
+                    }
+                }
+                let snap = tokio::task::spawn_blocking(sys::read_local).await.ok().flatten();
+                let new_seq = sys::seq();
+                let Some(snap) = snap else {
+                    if new_seq.is_some() {
+                        clip.state.lock().unwrap().last_seq = new_seq;
+                    }
+                    continue;
+                };
+
+                let (kind, payload, d) = match snap {
+                    LocalSnap::Text(t) => {
+                        if t.is_empty() {
+                            if new_seq.is_some() {
+                                clip.state.lock().unwrap().last_seq = new_seq;
+                            }
+                            continue;
+                        }
+                        let b = t.into_bytes();
+                        let d = digest(KIND_TEXT, &b);
+                        (KIND_TEXT, b, d)
+                    }
+                    LocalSnap::RichText(b) => {
+                        let payload = encode_rich_text(&b);
+                        let d = digest(KIND_RICH_TEXT, &payload);
+                        (KIND_RICH_TEXT, payload, d)
+                    }
+                    LocalSnap::ImagePng(png) => {
+                        let d = digest(KIND_IMAGE_PNG, &png);
+                        (KIND_IMAGE_PNG, png, d)
+                    }
+                    LocalSnap::Files(paths) => {
+                        // A new clipboard sequence is a fresh copy even for the same paths.
+                        clip.state.lock().unwrap().last_seq = new_seq;
+                        let offers = clip.offers.clone();
+                        let offer = match tokio::task::spawn_blocking(move || offers.register_paths(&paths)).await {
+                            Ok(Ok(o)) if !o.entries.is_empty() => o,
+                            _ => continue,
+                        };
+                        if new_seq != sys::seq() {
+                            continue;
+                        }
+                        let payload = encode_offer(&offer);
+                        let d = digest(KIND_FILE_OFFER, &payload);
+                        (KIND_FILE_OFFER, payload, d)
+                    }
+                };
+
+                let changed = {
+                    let mut st = clip.state.lock().unwrap();
+                    st.last_seq = new_seq;
+                    if st.last_digest != d {
+                        st.last_digest = d;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if changed {
+                    if clip.is_paused() {
+                        continue;
+                    }
+                    if write_clip_msg(&mut s, kind, &payload).await.is_err() {
+                        return;
+                    }
+                    eprintln!("[clip] sent kind={kind} {} bytes", payload.len());
+                }
+            }
+        });
+    }
+
+    /// Handle the peer's clipboard stream (the 'C' tag byte was already consumed).
+    pub fn spawn_receiver(&self, conn: quinn::Connection, mut s: quinn::RecvStream) {
+        let clip = self.clone();
+        let rt = tokio::runtime::Handle::current();
+        tokio::spawn(async move {
+            loop {
+                let mut h = [0u8; 5];
+                if s.read_exact(&mut h).await.is_err() {
+                    return;
+                }
+                let kind = h[0];
+                let len = u32::from_le_bytes(h[1..5].try_into().unwrap()) as usize;
+                if len > MAX_CLIP_MSG {
+                    return;
+                }
+                let mut p = vec![0u8; len];
+                if s.read_exact(&mut p).await.is_err() {
+                    return;
+                }
+                if clip.is_paused() {
+                    continue;
+                }
+                match kind {
+                    KIND_TEXT => {
+                        if let Ok(t) = String::from_utf8(p) {
+                            let d = digest(KIND_TEXT, t.as_bytes());
+                            clip.state.lock().unwrap().last_digest = d;
+                            let ok = tokio::task::spawn_blocking(move || sys::set_text(&t))
+                                .await
+                                .unwrap_or(false);
+                            if ok {
+                                clip.state.lock().unwrap().last_seq = sys::seq();
+                            }
+                            eprintln!("[clip] received text {len} bytes, applied={ok}");
+                        }
+                    }
+                    KIND_RICH_TEXT => {
+                        if let Ok(bundle) = decode_rich_text(&p) {
+                            let d = digest(KIND_RICH_TEXT, &p);
+                            clip.state.lock().unwrap().last_digest = d;
+                            let ok = tokio::task::spawn_blocking(move || sys::set_rich_text(&bundle))
+                                .await
+                                .unwrap_or(false);
+                            if ok {
+                                clip.state.lock().unwrap().last_seq = sys::seq();
+                            }
+                            eprintln!("[clip] received rich text {len} bytes, applied={ok}");
+                        }
+                    }
+                    KIND_IMAGE_PNG => {
+                        let d = digest(KIND_IMAGE_PNG, &p);
+                        clip.state.lock().unwrap().last_digest = d;
+                        let ok = tokio::task::spawn_blocking(move || sys::set_image_png(&p))
+                            .await
+                            .unwrap_or(false);
+                        if ok {
+                            clip.state.lock().unwrap().last_seq = sys::seq();
+                        }
+                        eprintln!("[clip] received image PNG {len} bytes, applied={ok}");
+                    }
+                    KIND_FILE_OFFER => {
+                        if let Ok(offer) = decode_offer(&p) {
+                            let count = offer.entries.len();
+                            let d = digest(KIND_FILE_OFFER, &p);
+                            {
+                                let mut st = clip.state.lock().unwrap();
+                                st.last_digest = d;
+                                st.last_remote_offer = Some(offer.clone());
+                            }
+                            #[cfg(windows)]
+                            let ok = {
+                                let receiver = clip.clone();
+                                let conn = conn.clone();
+                                let rt = rt.clone();
+                                let applied = tokio::task::spawn_blocking(move || {
+                                    !receiver.is_paused()
+                                        && receiver.apply_remote_file_offer(offer, conn, rt)
+                                })
+                                .await
+                                .unwrap_or(false);
+                                if let Some(report) = clip.file_status.as_ref().filter(|_| !clip.is_paused()) {
+                                    report(applied);
+                                }
+                                applied
+                            };
+                            #[cfg(not(windows))]
+                            let ok = {
+                                let _ = (&conn, &rt, offer);
+                                false
+                            };
+                            eprintln!("[clip] received file offer ({count} entries), applied={ok}");
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+}
+
+pub async fn write_clip_msg(s: &mut quinn::SendStream, kind: u8, payload: &[u8]) -> anyhow::Result<()> {
+    let mut hdr = [0u8; 5];
+    hdr[0] = kind;
+    hdr[1..5].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    s.write_all(&hdr).await?;
+    s.write_all(payload).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod clip_pause_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn paused_clip_drops_incoming_messages_until_resumed() {
+        let srv = crate::net::server_endpoint("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = srv.local_addr().unwrap();
+        let cli = crate::net::client_endpoint().unwrap();
+
+        let (srv_conn, cli_conn) = tokio::try_join!(
+            async {
+                let inc = srv.accept().await.ok_or_else(|| anyhow::anyhow!("no inc"))?;
+                Ok::<_, anyhow::Error>(inc.await?)
+            },
+            async { Ok::<_, anyhow::Error>(cli.connect(addr, "mist")?.await?) }
+        )
+        .unwrap();
+
+        let paused = Arc::new(AtomicBool::new(true));
+        let clip = Clip::with_paused_flag(paused.clone());
+        assert!(clip.is_paused());
+
+        let mut send = cli_conn.open_uni().await.unwrap();
+        send.write_all(b"C").await.unwrap();
+        let mut recv = srv_conn.accept_uni().await.unwrap();
+        let mut tag = [0u8; 1];
+        recv.read_exact(&mut tag).await.unwrap();
+        assert_eq!(tag[0], b'C');
+
+        clip.spawn_receiver(srv_conn.clone(), recv);
+
+        // Send a file offer while paused: must be silently ignored (not recorded in last_remote_offer)
+        let offer = FileOffer {
+            offer_id: 42,
+            entries: vec![files::FileEntry {
+                rel_path: "secret.txt".into(),
+                size: 5,
+                is_dir: false,
+                mtime_sec: 0,
+            }],
+        };
+        let payload = encode_offer(&offer);
+        write_clip_msg(&mut send, KIND_FILE_OFFER, &payload).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            clip.last_remote_offer().is_none(),
+            "paused clip must NOT apply incoming remote offer"
+        );
+
+        // Toggle pause off -> subsequent offer IS accepted (even if OLE fails in headless test, last_remote_offer updates)
+        paused.store(false, Ordering::Release);
+        assert!(!clip.is_paused());
+        let offer2 = FileOffer {
+            offer_id: 43,
+            entries: vec![files::FileEntry {
+                rel_path: "ok.txt".into(),
+                size: 2,
+                is_dir: false,
+                mtime_sec: 0,
+            }],
+        };
+        write_clip_msg(&mut send, KIND_FILE_OFFER, &encode_offer(&offer2))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            clip.last_remote_offer().map(|o| o.offer_id),
+            Some(43),
+            "resumed clip should process subsequent offers"
+        );
+    }
+}

@@ -41,13 +41,17 @@ async function initializeVaults(localStatus, profiles) {
 }
 
 function renderVaultGate() {
-  const home = state.activeTabId === 'home';
+  const activeTab = state.tabs.find((t) => t.id === state.activeTabId);
+  const home = !activeTab || activeTab.type === 'home';
+  const isMist = activeTab?.type === 'mist_stream';
   const unlocked = unlockedVaults().length > 0;
   renderAppLock();
   const showGate = state.workspaceLoaded && !appGate.locked && home && (!unlocked || state.gateVisible);
   $('viewVaultGate').classList.toggle('hidden', !showGate);
   $('viewHome').classList.toggle('hidden', appGate.locked || !home || !unlocked || showGate);
-  $('viewRdp').classList.toggle('hidden', appGate.locked || home || !unlocked);
+  $('viewRdp').classList.toggle('hidden', appGate.locked || home || isMist || !unlocked);
+  $('viewMist')?.classList.toggle('hidden', appGate.locked || !isMist || !unlocked);
+  if (typeof syncMistEmbedLayout === 'function') syncMistEmbedLayout();
 }
 
 function openVaultGate(mode) {
@@ -170,12 +174,19 @@ function renderSidebarGroups() {
 }
 
 function renderHostCard(host, vaultId) {
-  const address = host.port && host.port !== 3389 ? `${host.address}:${host.port}` : host.address;
-  const username = host.username ? (host.domain ? `${host.domain}\\${host.username}` : host.username) : '—';
-  const share = host.shared_folder ? `<span class="tag accent">${tr('shared')}</span>` : '';
+  const isMist = host.protocol === 'mist_stream';
+  const address = isMist
+    ? (typeof formatMistDeviceId === 'function' ? formatMistDeviceId(host.address) : host.address)
+    : (host.port && host.port !== 3389 ? `${host.address}:${host.port}` : host.address);
+  const metaLeft = isMist
+    ? (host.has_password ? tr('mistHomePwdSaved') : tr('mistConsentMode'))
+    : (host.username ? (host.domain ? `${host.domain}\\${host.username}` : host.username) : '—');
+  const tagsHtml = isMist
+    ? `<span class="tag accent">MistStream</span>${host.has_mist_unlock_secret ? `<span class="tag">${tr('mistAutoUnlockTag')}</span>` : ''}`
+    : `${host.shared_folder ? `<span class="tag accent">${tr('shared')}</span>` : ''}<span class="tag">${escapeHtml(resolutionLabel(host.width,host.height))}</span>`;
   return `<article class="host-card" data-host-card="${escapeHtml(host.id)}" data-owner="${escapeHtml(vaultId)}">
-    <div class="host-top"><div><div class="host-name">${vaultIcon(false)} ${escapeHtml(host.name)}</div><div class="host-addr">${escapeHtml(address)}</div></div><div class="host-tags">${share}<span class="tag">${escapeHtml(resolutionLabel(host.width,host.height))}</span></div></div>
-    <div class="host-meta"><span class="host-user">${escapeHtml(username)}</span><div class="host-actions"><button class="btn btn-sm" data-host-action="edit">${tr('edit')}</button><button class="btn btn-sm btn-danger" data-host-action="delete">${tr('delete')}</button><button class="btn btn-sm btn-primary" data-host-action="connect">${tr('connect')}</button></div></div></article>`;
+    <div class="host-top"><div><div class="host-name">${vaultIcon(false)} ${escapeHtml(host.name)}</div><div class="host-addr">${escapeHtml(address)}</div></div><div class="host-tags">${tagsHtml}</div></div>
+    <div class="host-meta"><span class="host-user">${escapeHtml(metaLeft)}</span><div class="host-actions"><button class="btn btn-sm" data-host-action="edit">${tr('edit')}</button><button class="btn btn-sm btn-danger" data-host-action="delete">${tr('delete')}</button><button class="btn btn-sm btn-primary" data-host-action="connect">${tr('connect')}</button></div></div></article>`;
 }
 
 function renderHosts() {

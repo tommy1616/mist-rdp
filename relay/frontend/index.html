@@ -1,0 +1,1252 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MistRelay — 中繼伺服器管理介面</title>
+<link rel="icon" type="image/png" href="/favicon.png">
+<style>
+  :root {
+    --bg-grad: radial-gradient(circle at 12% 10%, rgba(57, 197, 187, 0.22), transparent 42%),
+               radial-gradient(circle at 88% 14%, rgba(96, 165, 250, 0.16), transparent 40%),
+               linear-gradient(160deg, #f3f8f8 0%, #eef4f6 52%, #f6f9fb 100%);
+    --glass: rgba(255, 255, 255, 0.72);
+    --glass-strong: rgba(255, 255, 255, 0.88);
+    --border: rgba(255, 255, 255, 0.78);
+    --line: rgba(15, 23, 42, 0.08);
+    --text: #0f172a;
+    --muted: #526071;
+    --accent: #39C5BB;
+    --accent-deep: #1fa399;
+    --accent-soft: rgba(57, 197, 187, 0.14);
+    --ok: #10b981;
+    --ok-soft: rgba(16, 185, 129, 0.14);
+    --warn: #f59e0b;
+    --warn-soft: rgba(245, 158, 11, 0.15);
+    --danger: #ef4444;
+    --danger-soft: rgba(239, 68, 68, 0.12);
+    --shadow: 0 12px 32px rgba(15, 23, 42, 0.07), 0 1px 2px rgba(15, 23, 42, 0.04);
+    --radius: 18px;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang TC", "Microsoft JhengHei", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; min-height: 100%; font-family: var(--sans); color: var(--text); background: var(--bg-grad); background-attachment: fixed; }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 20px 18px 48px; }
+
+  /* Header */
+  .topbar {
+    display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap;
+    padding: 14px 18px; border-radius: 22px; background: var(--glass-strong);
+    backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px);
+    border: 1px solid var(--border); box-shadow: var(--shadow); margin-bottom: 18px;
+  }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .brand img { width: 38px; height: 38px; border-radius: 11px; box-shadow: 0 4px 12px rgba(57,197,187,0.28); }
+  .brand-title { font-size: 18px; font-weight: 700; letter-spacing: -0.01em; display: flex; align-items: center; gap: 8px; }
+  .brand-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
+    border-radius: 999px; font-size: 12px; font-weight: 600;
+  }
+  .badge .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+  .badge.ok { background: var(--ok-soft); color: #047857; }
+  .badge.stop { background: var(--danger-soft); color: #b91c1c; }
+  .badge.info { background: var(--accent-soft); color: #0f766e; }
+
+  .top-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+  /* Buttons */
+  button, .btn {
+    appearance: none; border: 1px solid var(--line); background: rgba(255,255,255,0.85);
+    color: var(--text); font-family: inherit; font-size: 13px; font-weight: 600;
+    padding: 8px 14px; border-radius: 12px; cursor: pointer; transition: all .15s ease;
+    display: inline-flex; align-items: center; gap: 6px;
+  }
+  button:hover:not(:disabled) { transform: translateY(-1px); box-shadow: 0 4px 12px rgba(15,23,42,0.08); }
+  button:disabled { opacity: 0.55; cursor: not-allowed; }
+  .btn-primary { background: linear-gradient(135deg, #39C5BB, #24b0a6); color: #fff; border-color: transparent; }
+  .btn-primary:hover:not(:disabled) { filter: brightness(1.03); }
+  .btn-danger { background: rgba(239,68,68,0.1); color: #b91c1c; border-color: rgba(239,68,68,0.22); }
+  .btn-danger:hover:not(:disabled) { background: rgba(239,68,68,0.16); }
+  .btn-ghost { background: transparent; border-color: transparent; color: var(--muted); }
+  .btn-ghost:hover:not(:disabled) { background: rgba(15,23,42,0.05); color: var(--text); box-shadow: none; transform: none; }
+  .btn-sm { padding: 6px 10px; font-size: 12px; border-radius: 10px; }
+
+  /* Tabs */
+  .tabs {
+    display: inline-flex; gap: 6px; padding: 5px; border-radius: 16px;
+    background: var(--glass); border: 1px solid var(--border); backdrop-filter: blur(16px);
+    box-shadow: 0 4px 16px rgba(15,23,42,0.04); margin-bottom: 18px; flex-wrap: wrap;
+  }
+  .tab {
+    border: none; background: transparent; color: var(--muted); padding: 8px 16px;
+    border-radius: 12px; font-weight: 600; font-size: 13px;
+  }
+  .tab.active { background: #fff; color: #0f766e; box-shadow: 0 2px 8px rgba(15,23,42,0.08); }
+
+  /* Cards */
+  .card {
+    background: var(--glass); backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px);
+    border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow);
+    padding: 18px 20px; margin-bottom: 16px;
+  }
+  .card-title { font-size: 15px; font-weight: 700; margin: 0 0 6px; display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .card-desc { font-size: 13px; color: var(--muted); margin: 0 0 14px; line-height: 1.5; }
+
+  /* Quick Deploy Hero */
+  .hero-addr-box {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    padding: 14px 16px; border-radius: 14px;
+    background: linear-gradient(135deg, rgba(57,197,187,0.14), rgba(255,255,255,0.85));
+    border: 1px solid rgba(57,197,187,0.35); margin-bottom: 16px;
+  }
+  .addr-label { font-size: 12px; color: #0f766e; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; }
+  .addr-val { font-family: var(--mono); font-size: 20px; font-weight: 700; color: var(--text); margin-top: 3px; word-break: break-all; }
+  .addr-sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
+
+  .steps-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 12px; }
+  .step-card {
+    background: rgba(255,255,255,0.75); border: 1px solid var(--line); border-radius: 14px;
+    padding: 14px 16px; display: flex; flex-direction: column; justify-content: space-between; gap: 10px;
+  }
+  .step-num {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 24px; height: 24px; border-radius: 8px; background: var(--accent); color: #fff;
+    font-size: 12px; font-weight: 800; margin-right: 8px; flex-shrink: 0;
+  }
+  .step-head { display: flex; align-items: center; font-weight: 700; font-size: 14px; }
+  .step-body { font-size: 13px; color: var(--muted); line-height: 1.55; }
+
+  /* Metrics Grid */
+  .metrics-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin-bottom: 16px; }
+  .metric-card {
+    background: var(--glass); border: 1px solid var(--border); border-radius: 16px;
+    padding: 14px 16px; box-shadow: var(--shadow);
+  }
+  .metric-label { font-size: 12px; color: var(--muted); font-weight: 600; }
+  .metric-value { font-size: 24px; font-weight: 800; margin-top: 6px; letter-spacing: -0.02em; }
+  .metric-sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
+
+  /* Chart */
+  .chart-wrap { width: 100%; height: 170px; position: relative; }
+  canvas { width: 100%; height: 100%; display: block; }
+
+  /* Tables */
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 10px 10px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+  th { font-size: 12px; color: var(--muted); font-weight: 700; }
+  .mono { font-family: var(--mono); }
+  .empty { text-align: center; color: var(--muted); padding: 26px 10px; font-size: 13px; }
+
+  /* Forms */
+  .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; }
+  .field { display: flex; flex-direction: column; gap: 6px; }
+  .field label { font-size: 12px; font-weight: 700; color: var(--muted); }
+  .field input, .field select {
+    padding: 9px 12px; border-radius: 10px; border: 1px solid rgba(15,23,42,0.14);
+    background: rgba(255,255,255,0.92); font-family: inherit; font-size: 13px; color: var(--text);
+  }
+  .field input:focus, .field select:focus { outline: 2px solid rgba(57,197,187,0.45); border-color: var(--accent); }
+  .field .hint { font-size: 11px; color: var(--muted); line-height: 1.4; }
+  .check-row { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; cursor: pointer; }
+  .check-row input { width: 16px; height: 16px; accent-color: var(--accent); }
+
+  details.adv {
+    margin-top: 14px; padding: 12px 14px; border-radius: 12px;
+    background: rgba(255,255,255,0.55); border: 1px solid var(--line);
+  }
+  details.adv summary { cursor: pointer; font-weight: 700; font-size: 13px; color: var(--muted); }
+  details.adv[open] summary { margin-bottom: 12px; color: var(--text); }
+
+  /* Code / Deploy blocks */
+  .os-tabs { display: inline-flex; gap: 6px; margin-bottom: 12px; flex-wrap: wrap; }
+  .code-block {
+    position: relative; background: #0f172a; color: #e2e8f0; border-radius: 12px;
+    padding: 14px 16px; font-family: var(--mono); font-size: 12px; line-height: 1.55;
+    overflow-x: auto; white-space: pre; margin: 8px 0 14px;
+  }
+  .copy-floating { position: absolute; top: 8px; right: 8px; background: rgba(255,255,255,0.12); color: #fff; border: 1px solid rgba(255,255,255,0.2); }
+  .copy-floating:hover:not(:disabled) { background: rgba(57,197,187,0.8); }
+
+  /* Logs */
+  .log-box {
+    background: #0f172a; color: #e2e8f0; border-radius: 12px; padding: 12px 14px;
+    height: 300px; overflow-y: auto; font-family: var(--mono); font-size: 12px; line-height: 1.5;
+  }
+  .log-line { display: flex; gap: 8px; padding: 2px 0; border-bottom: 1px solid rgba(255,255,255,0.04); }
+  .log-ts { color: #64748b; flex-shrink: 0; }
+  .log-lvl { font-weight: 700; width: 50px; flex-shrink: 0; }
+  .log-lvl.INFO { color: #5eead4; }
+  .log-lvl.WARN { color: #fbbf24; }
+  .log-lvl.ERROR { color: #f87171; }
+  .log-msg { word-break: break-word; }
+
+  /* Self test result */
+  .selftest-box {
+    margin-top: 12px; padding: 12px 14px; border-radius: 12px;
+    background: rgba(255,255,255,0.85); border: 1px solid var(--line);
+  }
+  .selftest-step { display: flex; justify-content: space-between; gap: 10px; font-size: 12.5px; padding: 4px 0; }
+
+  /* Banner / Toast */
+  .banner {
+    padding: 10px 14px; border-radius: 12px; font-size: 13px; margin-bottom: 14px;
+    display: none; align-items: center; justify-content: space-between; gap: 10px;
+  }
+  .banner.show { display: flex; }
+  .banner.warn { background: var(--warn-soft); color: #92400e; border: 1px solid rgba(245,158,11,0.3); }
+  .banner.err { background: var(--danger-soft); color: #991b1b; border: 1px solid rgba(239,68,68,0.28); }
+  .toast {
+    position: fixed; right: 20px; bottom: 20px; z-index: 99;
+    background: #0f172a; color: #fff; padding: 11px 16px; border-radius: 12px;
+    font-size: 13px; font-weight: 600; box-shadow: 0 12px 28px rgba(15,23,42,0.24);
+    opacity: 0; transform: translateY(10px); pointer-events: none; transition: all .2s ease;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+
+  /* Login Overlay */
+  .login-mask {
+    position: fixed; inset: 0; z-index: 90; display: none; align-items: center; justify-content: center;
+    background: rgba(15, 23, 42, 0.28); backdrop-filter: blur(12px);
+  }
+  .login-mask.show { display: flex; }
+  .login-card {
+    width: min(380px, 92vw); background: rgba(255,255,255,0.92); border: 1px solid #fff;
+    border-radius: 20px; padding: 24px; box-shadow: 0 24px 60px rgba(15,23,42,0.2);
+  }
+  .panel { display: none; }
+  .panel.active { display: block; }
+  .row-inline { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="topbar">
+    <div class="brand">
+      <img src="/favicon.png" alt="MistRelay">
+      <div>
+        <div class="brand-title">
+          <span>MistRelay</span>
+          <span id="statusBadge" class="badge stop"><span class="dot"></span><span id="statusText">載入中</span></span>
+        </div>
+        <div class="brand-sub" id="brandSub">MistStream Relay Server</div>
+      </div>
+    </div>
+    <div class="top-actions">
+      <button id="btnToggleRelay" class="btn-primary">啟動中繼</button>
+      <button id="btnRestartRelay">重啟</button>
+      <button id="btnLang" class="btn-ghost btn-sm">EN</button>
+      <button id="btnLogout" class="btn-ghost btn-sm" style="display:none;">登出</button>
+      <button id="btnShutdown" class="btn-danger btn-sm">關閉程式</button>
+    </div>
+  </div>
+
+  <div id="warnBanner" class="banner warn"></div>
+  <div id="errBanner" class="banner err"></div>
+
+  <div class="tabs" role="tablist">
+    <button class="tab active" data-tab="overview" data-i18n="tab_overview">總覽與快速部署</button>
+    <button class="tab" data-tab="devices" data-i18n="tab_devices">在線設備與 ID</button>
+    <button class="tab" data-tab="settings" data-i18n="tab_settings">設定與安全</button>
+    <button class="tab" data-tab="deploy" data-i18n="tab_deploy">部署指令與日誌</button>
+  </div>
+
+  <!-- TAB 1: OVERVIEW + QUICK DEPLOY -->
+  <section id="panel-overview" class="panel active">
+    <div class="card">
+      <div class="card-title">
+        <span data-i18n="quick_title">三步驟快速部署</span>
+        <span class="badge info" id="protoBadge">協定 v2.1</span>
+      </div>
+      <p class="card-desc" data-i18n="quick_desc">只要放行 UDP 連接埠並把下方中繼位址貼進 MistRDP，馬上就能連線使用</p>
+
+      <div class="hero-addr-box">
+        <div>
+          <div class="addr-label" data-i18n="addr_label">給 MistRDP 填寫的中繼位址</div>
+          <div class="addr-val" id="relayAddrDisplay">—</div>
+          <div class="addr-sub" id="relayAddrHint"></div>
+        </div>
+        <div class="row-inline">
+          <button id="btnDetectIp" data-i18n="btn_detect_ip">偵測公網 IP</button>
+          <button id="btnCopyRelay" class="btn-primary" data-i18n="btn_copy_addr">一鍵複製位址</button>
+        </div>
+      </div>
+
+      <div class="steps-grid">
+        <div class="step-card">
+          <div>
+            <div class="step-head"><span class="step-num">1</span><span data-i18n="step1_t">放行防火牆 UDP</span></div>
+            <div class="step-body" id="step1Body">請在伺服器防火牆或路由器放行 UDP 7701 連入，讓遠端裝置連進來</div>
+          </div>
+          <div><button class="btn-sm" id="btnGotoDeploy" data-i18n="step1_btn">查看各系統一鍵指令</button></div>
+        </div>
+        <div class="step-card">
+          <div>
+            <div class="step-head"><span class="step-num">2</span><span data-i18n="step2_t">填入 MistRDP 設定</span></div>
+            <div class="step-body" data-i18n="step2_b">打開 MistRDP 主控端與被控端的「設定 → 中繼伺服器」，貼上上方複製的位址並儲存</div>
+          </div>
+          <div><button class="btn-sm" id="btnCopyRelay2" data-i18n="btn_copy_addr">一鍵複製位址</button></div>
+        </div>
+        <div class="step-card">
+          <div>
+            <div class="step-head"><span class="step-num">3</span><span data-i18n="step3_t">一鍵連通測試</span></div>
+            <div class="step-body" data-i18n="step3_b">直接模擬 Host 與 Viewer 跑一次真實的註冊、簽章心跳與雙向轉發，確認服務健康</div>
+          </div>
+          <div><button class="btn-sm btn-primary" id="btnSelfTest" data-i18n="btn_selftest">立即執行測試</button></div>
+        </div>
+      </div>
+
+      <div id="selfTestResult" class="selftest-box" style="display:none;"></div>
+    </div>
+
+    <div class="metrics-grid">
+      <div class="metric-card">
+        <div class="metric-label" data-i18n="m_rooms">在線主機 (Rooms)</div>
+        <div class="metric-value" id="mRooms">0</div>
+        <div class="metric-sub" id="mRoomsSub">上限 2000</div>
+      </div>
+      <div class="metric-card">
+        <div class="metric-label" data-i18n="m_viewers">活躍檢視器 (Viewers)</div>
+        <div class="metric-value" id="mViewers">0</div>
+        <div class="metric-sub" id="mUptime">運行時間 0s</div>
+      </div>
+      <div class="metric-card">
+        <div class="metric-label" data-i18n="m_bw">即時轉發頻寬</div>
+        <div class="metric-value" id="mBw">0.00 Mbps</div>
+        <div class="metric-sub" id="mPps">0 封包/秒</div>
+      </div>
+      <div class="metric-card">
+        <div class="metric-label" data-i18n="m_owners">已註冊裝置 ID</div>
+        <div class="metric-value" id="mOwners">0</div>
+        <div class="metric-sub" id="mSecSub">安全攔截 0 次</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span data-i18n="chart_title">最近 60 秒即時流量</span>
+        <span class="brand-sub" id="totalTraffic">累計收 0 B / 送 0 B</span>
+      </div>
+      <div class="chart-wrap"><canvas id="bwChart"></canvas></div>
+    </div>
+  </section>
+
+  <!-- TAB 2: DEVICES & OWNERS -->
+  <section id="panel-devices" class="panel">
+    <div class="card">
+      <div class="card-title">
+        <span data-i18n="rooms_title">目前在線房間</span>
+        <button class="btn-sm" id="btnRefreshDevices" data-i18n="btn_refresh">重新整理</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th data-i18n="th_id">6 碼裝置 ID</th>
+              <th data-i18n="th_host">主機來源 IP:Port</th>
+              <th data-i18n="th_lan">區域網位址</th>
+              <th data-i18n="th_viewers">檢視器數</th>
+              <th data-i18n="th_traffic">轉發流量</th>
+              <th data-i18n="th_age">最後心跳</th>
+              <th data-i18n="th_action">操作</th>
+            </tr>
+          </thead>
+          <tbody id="roomsBody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span data-i18n="owners_title">已綁定裝置 ID (owners.json)</span>
+        <div class="row-inline">
+          <span class="badge info" id="secStatsBadge">壞 MAC: 0 ｜ 劫持阻擋: 0 ｜ 限流: 0</span>
+          <button class="btn-sm" id="btnPruneOwners" data-i18n="btn_prune">清理過期 ID</button>
+        </div>
+      </div>
+      <p class="card-desc" data-i18n="owners_desc">為保護安全，此處只顯示裝置 ID 與註冊來源，絕不顯示或傳輸任何裝置金鑰 (secret)</p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th data-i18n="th_id">6 碼裝置 ID</th>
+              <th data-i18n="th_status">狀態</th>
+              <th data-i18n="th_ip">註冊來源 IP</th>
+              <th data-i18n="th_time">最後活躍時間</th>
+              <th data-i18n="th_action">操作</th>
+            </tr>
+          </thead>
+          <tbody id="ownersBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3: SETTINGS -->
+  <section id="panel-settings" class="panel">
+    <div class="card">
+      <div class="card-title" data-i18n="set_basic">基本設定</div>
+      <p class="card-desc" data-i18n="set_basic_desc">修改 UDP 埠後會自動套用並重啟中繼監聽；修改管理介面位址或連接埠需重新啟動 MistRelay 生效</p>
+
+      <div class="form-grid">
+        <div class="field">
+          <label data-i18n="lbl_udp_port">UDP 中繼連接埠</label>
+          <input type="number" id="fUdpPort" min="1" max="65535" value="7701">
+          <div class="hint" data-i18n="hint_udp_port">預設 7701，改完記得同步放行防火牆</div>
+        </div>
+        <div class="field">
+          <label data-i18n="lbl_public_host">公開位址 / 網域名稱（選填）</label>
+          <input type="text" id="fPublicHost" placeholder="例如 relay.example.com 或 203.0.113.10">
+          <div class="hint" data-i18n="hint_public_host">填寫後會優先顯示在首頁「一鍵複製位址」中</div>
+        </div>
+        <div class="field">
+          <label data-i18n="lbl_udp_bind">UDP 監聽網卡位址</label>
+          <input type="text" id="fUdpBind" value="0.0.0.0">
+          <div class="hint">預設 0.0.0.0（監聽全部網卡）</div>
+        </div>
+        <div class="field">
+          <label data-i18n="lbl_web_port">管理介面連接埠</label>
+          <input type="number" id="fWebPort" min="1" max="65535" value="7702">
+          <div class="hint" data-i18n="hint_web_port">預設 7702</div>
+        </div>
+      </div>
+
+      <div style="margin-top:14px; display:flex; flex-direction:column; gap:10px;">
+        <label class="check-row"><input type="checkbox" id="fAutoStart"><span data-i18n="chk_autostart">啟動 MistRelay 時自動開始中繼服務</span></label>
+        <label class="check-row"><input type="checkbox" id="fAutoBrowser"><span data-i18n="chk_autobrowser">桌面環境啟動時自動打開管理介面</span></label>
+        <label class="check-row"><input type="checkbox" id="fRemoteWeb"><span data-i18n="chk_remote_web">允許遠端電腦連入管理介面（將監聽位址設為 0.0.0.0，強制需要管理密碼）</span></label>
+      </div>
+
+      <hr style="border:none; border-top:1px solid var(--line); margin:18px 0;">
+
+      <div class="card-title" data-i18n="set_pw">管理密碼保護</div>
+      <p class="card-desc" id="pwStatusDesc">目前僅限本機免密存取，設定密碼後每次開啟管理介面皆需輸入密碼</p>
+      <div class="form-grid">
+        <div class="field" id="curPwWrap" style="display:none;">
+          <label data-i18n="lbl_cur_pw">目前管理密碼</label>
+          <input type="password" id="fCurPw" autocomplete="current-password">
+        </div>
+        <div class="field">
+          <label data-i18n="lbl_new_pw">新管理密碼（至少 8 碼）</label>
+          <input type="password" id="fNewPw" autocomplete="new-password" placeholder="留空表示不變更密碼">
+        </div>
+      </div>
+      <div style="margin-top:10px;" id="clearPwWrap">
+        <label class="check-row"><input type="checkbox" id="fClearPw"><span data-i18n="chk_clear_pw">關閉管理密碼（僅限本機 127.0.0.1 模式可用）</span></label>
+      </div>
+
+      <details class="adv">
+        <summary data-i18n="adv_summary">進階上限與安全微調（一般使用者免改）</summary>
+        <div class="form-grid">
+          <div class="field"><label>最大已註冊裝置數 (MAX_OWNERS)</label><input type="number" id="fMaxOwners" min="1" max="1000000"></div>
+          <div class="field"><label>最大同時在線房間 (MAX_ROOMS)</label><input type="number" id="fMaxRooms" min="1" max="100000"></div>
+          <div class="field"><label>單房最大檢視器數</label><input type="number" id="fMaxViewers" min="1" max="256"></div>
+          <div class="field"><label>單 IP 60 秒內新註冊上限</label><input type="number" id="fMaxNewReg" min="1" max="1000"></div>
+          <div class="field"><label>單 IP 總持有 ID 上限</label><input type="number" id="fMaxOwnersIp" min="1" max="10000"></div>
+        </div>
+        <div style="margin-top:10px;">
+          <label class="check-row"><input type="checkbox" id="fPinHbIp"><span data-i18n="chk_pin_ip">嚴格鎖定心跳來源 IP（關閉可支援手機/行動網路漫遊切換 IP）</span></label>
+        </div>
+        <div class="brand-sub" style="margin-top:10px;" id="filePathsInfo"></div>
+      </details>
+
+      <div style="margin-top:18px; display:flex; gap:10px; justify-content:flex-end;">
+        <button id="btnSaveConfig" class="btn-primary" data-i18n="btn_save">儲存並套用設定</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 4: DEPLOY COMMANDS & LOGS -->
+  <section id="panel-deploy" class="panel">
+    <div class="card">
+      <div class="card-title" data-i18n="dep_title">各平台快速部署與防火牆指令</div>
+      <p class="card-desc" data-i18n="dep_desc">已自動帶入你目前的 UDP 連接埠與管理埠，選擇目標系統即可一鍵複製</p>
+      <div class="os-tabs">
+        <button class="btn-sm btn-primary" data-os="windows">Windows</button>
+        <button class="btn-sm" data-os="linux">Linux VPS (systemd)</button>
+        <button class="btn-sm" data-os="macos">macOS</button>
+      </div>
+      <div id="deployContent"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span data-i18n="logs_title">即時系統日誌</span>
+        <div class="row-inline">
+          <select id="logFilter" style="padding:5px 10px; border-radius:8px; border:1px solid var(--line); font-size:12px;">
+            <option value="ALL">全部層級</option>
+            <option value="INFO">INFO</option>
+            <option value="WARN">WARN</option>
+            <option value="ERROR">ERROR</option>
+          </select>
+          <button class="btn-sm" id="btnClearLogs" data-i18n="btn_clear_logs">清空畫面</button>
+        </div>
+      </div>
+      <div class="log-box" id="logBox"></div>
+    </div>
+  </section>
+</div>
+
+<!-- Login Overlay -->
+<div class="login-mask" id="loginMask">
+  <div class="login-card">
+    <div class="brand" style="margin-bottom:14px;">
+      <img src="/favicon.png" alt="MistRelay">
+      <div>
+        <div class="brand-title">MistRelay</div>
+        <div class="brand-sub" data-i18n="login_sub">請輸入管理密碼以繼續操作</div>
+      </div>
+    </div>
+    <div class="field">
+      <label data-i18n="login_pw">管理密碼</label>
+      <input type="password" id="loginPassword" autocomplete="current-password" placeholder="輸入管理密碼">
+    </div>
+    <div id="loginError" style="color:#b91c1c; font-size:12px; margin-top:8px; min-height:18px;"></div>
+    <button id="btnDoLogin" class="btn-primary" style="width:100%; justify-content:center; margin-top:8px;" data-i18n="login_btn">登入管理介面</button>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+(() => {
+  const I18N = {
+    zh: {
+      tab_overview: '總覽與快速部署', tab_devices: '在線設備與 ID', tab_settings: '設定與安全', tab_deploy: '部署指令與日誌',
+      quick_title: '三步驟快速部署', quick_desc: '只要放行 UDP 連接埠並把下方中繼位址貼進 MistRDP，馬上就能連線使用',
+      addr_label: '給 MistRDP 填寫的中繼位址', btn_detect_ip: '偵測公網 IP', btn_copy_addr: '一鍵複製位址',
+      step1_t: '放行防火牆 UDP', step1_btn: '查看各系統一鍵指令',
+      step2_t: '填入 MistRDP 設定', step2_b: '打開 MistRDP 主控端與被控端的「設定 → 中繼伺服器」，貼上上方複製的位址並儲存',
+      step3_t: '一鍵連通測試', step3_b: '直接模擬 Host 與 Viewer 跑一次真實的註冊、簽章心跳與雙向轉發，確認服務健康', btn_selftest: '立即執行測試',
+      m_rooms: '在線主機 (Rooms)', m_viewers: '活躍檢視器 (Viewers)', m_bw: '即時轉發頻寬', m_owners: '已註冊裝置 ID',
+      chart_title: '最近 60 秒即時流量', rooms_title: '目前在線房間', btn_refresh: '重新整理',
+      owners_title: '已綁定裝置 ID (owners.json)', btn_prune: '清理過期 ID',
+      owners_desc: '為保護安全，此處只顯示裝置 ID 與註冊來源，絕不顯示或傳輸任何裝置金鑰 (secret)',
+      th_id: '裝置 ID', th_host: '主機來源 IP:Port', th_lan: '區域網位址', th_viewers: '檢視器數', th_traffic: '轉發流量',
+      th_age: '最後心跳', th_action: '操作', th_status: '狀態', th_ip: '註冊來源 IP', th_time: '最後活躍時間',
+      set_basic: '基本設定', set_basic_desc: '修改 UDP 埠後會自動套用並重啟中繼監聽；修改管理介面位址或連接埠需重新啟動 MistRelay 生效',
+      lbl_udp_port: 'UDP 中繼連接埠', hint_udp_port: '預設 7701，改完記得同步放行防火牆',
+      lbl_public_host: '公開位址 / 網域名稱（選填）', hint_public_host: '填寫後會優先顯示在首頁「一鍵複製位址」中',
+      lbl_udp_bind: 'UDP 監聽網卡位址', lbl_web_port: '管理介面連接埠', hint_web_port: '預設 7702',
+      chk_autostart: '啟動 MistRelay 時自動開始中繼服務', chk_autobrowser: '桌面環境啟動時自動打開管理介面',
+      chk_remote_web: '允許遠端電腦連入管理介面（將監聽位址設為 0.0.0.0，強制需要管理密碼）',
+      set_pw: '管理密碼保護', lbl_cur_pw: '目前管理密碼', lbl_new_pw: '新管理密碼（至少 8 碼）',
+      chk_clear_pw: '關閉管理密碼（僅限本機 127.0.0.1 模式可用）', adv_summary: '進階上限與安全微調（一般使用者免改）',
+      chk_pin_ip: '嚴格鎖定心跳來源 IP（關閉可支援手機/行動網路漫遊切換 IP）', btn_save: '儲存並套用設定',
+      dep_title: '各平台快速部署與防火牆指令', dep_desc: '已自動帶入你目前的 UDP 連接埠與管理埠，選擇目標系統即可一鍵複製',
+      logs_title: '即時系統日誌', btn_clear_logs: '清空畫面',
+      login_sub: '請輸入管理密碼以繼續操作', login_pw: '管理密碼', login_btn: '登入管理介面',
+      running: '運行中', stopped: '已停止', start: '啟動中繼', stop: '停止中繼', restart: '重啟', shutdown: '關閉程式', logout: '登出'
+    },
+    en: {
+      tab_overview: 'Overview & Quick Deploy', tab_devices: 'Online Devices & IDs', tab_settings: 'Settings & Security', tab_deploy: 'Deploy Commands & Logs',
+      quick_title: '3-Step Quick Deploy', quick_desc: 'Allow the UDP port through your firewall and paste the relay address below into MistRDP',
+      addr_label: 'Relay Address for MistRDP', btn_detect_ip: 'Detect Public IP', btn_copy_addr: 'Copy Address',
+      step1_t: 'Allow Firewall UDP', step1_btn: 'View OS Commands',
+      step2_t: 'Paste into MistRDP', step2_b: 'Open MistRDP Settings -> Relay Server on both Host and Client, paste the address and save',
+      step3_t: 'One-Click Self Test', step3_b: 'Runs a real Host/Viewer registration, HMAC heartbeat and bidirectional forwarding check', btn_selftest: 'Run Test Now',
+      m_rooms: 'Online Hosts (Rooms)', m_viewers: 'Active Viewers', m_bw: 'Live Bandwidth', m_owners: 'Registered Device IDs',
+      chart_title: 'Live Traffic (Last 60s)', rooms_title: 'Active Rooms', btn_refresh: 'Refresh',
+      owners_title: 'Registered Device IDs (owners.json)', btn_prune: 'Prune Expired',
+      owners_desc: 'For security, device secrets are never returned or displayed here',
+      th_id: 'Device ID', th_host: 'Host Endpoint', th_lan: 'LAN Address', th_viewers: 'Viewers', th_traffic: 'Traffic',
+      th_age: 'Last Heartbeat', th_action: 'Action', th_status: 'Status', th_ip: 'Source IP', th_time: 'Last Active',
+      set_basic: 'Basic Settings', set_basic_desc: 'UDP port changes apply automatically; Web bind/port changes require restarting MistRelay',
+      lbl_udp_port: 'UDP Relay Port', hint_udp_port: 'Default 7701; open this UDP port in firewall',
+      lbl_public_host: 'Public Host / Domain (Optional)', hint_public_host: 'Shown first in the Quick Copy relay address',
+      lbl_udp_bind: 'UDP Bind Address', lbl_web_port: 'Web Dashboard Port', hint_web_port: 'Default 7702',
+      chk_autostart: 'Auto-start relay service on launch', chk_autobrowser: 'Auto-open dashboard in browser on desktop',
+      chk_remote_web: 'Allow remote Web dashboard access (binds 0.0.0.0; requires password)',
+      set_pw: 'Dashboard Password', lbl_cur_pw: 'Current Password', lbl_new_pw: 'New Password (min 8 chars)',
+      chk_clear_pw: 'Disable password (loopback 127.0.0.1 only)', adv_summary: 'Advanced Quotas & Security (optional)',
+      chk_pin_ip: 'Pin heartbeat source IP strictly (disable for mobile roaming)', btn_save: 'Save & Apply',
+      dep_title: 'Quick Deploy & Firewall Commands', dep_desc: 'Auto-filled with your current UDP and Web ports — click to copy',
+      logs_title: 'Live System Logs', btn_clear_logs: 'Clear View',
+      login_sub: 'Enter your dashboard password to continue', login_pw: 'Password', login_btn: 'Sign In',
+      running: 'Running', stopped: 'Stopped', start: 'Start Relay', stop: 'Stop Relay', restart: 'Restart', shutdown: 'Quit App', logout: 'Logout'
+    }
+  };
+
+  let lang = localStorage.getItem('mist_relay_lang') || 'zh';
+  let latestStatus = null;
+  let formHydrated = false;
+  let currentOsTab = 'windows';
+  let logEntries = [];
+  let sse = null;
+  let pollTimer = null;
+
+  const $ = (id) => document.getElementById(id);
+
+  function t(key) { return (I18N[lang] && I18N[lang][key]) || key; }
+
+  function applyLang() {
+    document.querySelectorAll('[data-i18n]').forEach((el) => {
+      el.textContent = t(el.getAttribute('data-i18n'));
+    });
+    $('btnLang').textContent = lang === 'zh' ? 'EN' : '繁中';
+    $('btnRestartRelay').textContent = t('restart');
+    $('btnShutdown').textContent = t('shutdown');
+    $('btnLogout').textContent = t('logout');
+    if (latestStatus) renderStatus(latestStatus);
+    renderDeployCommands();
+  }
+
+  function toast(msg) {
+    const el = $('toast');
+    el.textContent = msg;
+    el.classList.add('show');
+    clearTimeout(el._t);
+    el._t = setTimeout(() => el.classList.remove('show'), 2600);
+  }
+
+  async function api(url, method = 'GET', body = null) {
+    const headers = { 'X-Mist-Requested': '1' };
+    if (body !== null) headers['Content-Type'] = 'application/json';
+    const resp = await fetch(url, {
+      method,
+      headers,
+      body: body !== null ? JSON.stringify(body) : undefined,
+      credentials: 'same-origin'
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (resp.status === 401) {
+      showLogin(true);
+      throw new Error(data.error || 'Unauthorized');
+    }
+    if (!resp.ok) {
+      throw new Error(data.error || ('HTTP ' + resp.status));
+    }
+    return data;
+  }
+
+  function showLogin(show) {
+    $('loginMask').classList.toggle('show', show);
+    if (show) {
+      $('loginPassword').focus();
+    } else {
+      $('loginError').textContent = '';
+      $('loginPassword').value = '';
+    }
+  }
+
+  function formatDeviceId(id) {
+    if (!id) return '—';
+    const d = String(id).replace(/\D/g, '');
+    if (d.length === 8) return d.slice(0, 4) + ' ' + d.slice(4);
+    if (d.length === 6) return d.slice(0, 3) + ' ' + d.slice(3);
+    return String(id);
+  }
+
+  function formatBytes(b) {
+    if (b < 1024) return b + ' B';
+    if (b < 1048576) return (b / 1024).toFixed(1) + ' KB';
+    if (b < 1073741824) return (b / 1048576).toFixed(2) + ' MB';
+    return (b / 1073741824).toFixed(2) + ' GB';
+  }
+
+  function formatUptime(sec) {
+    const d = Math.floor(sec / 86400);
+    const h = Math.floor((sec % 86400) / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = sec % 60;
+    if (d > 0) return `${d}d ${h}h ${m}m`;
+    if (h > 0) return `${h}h ${m}m ${s}s`;
+    if (m > 0) return `${m}m ${s}s`;
+    return `${s}s`;
+  }
+
+  function computeRecommendedAddr(st) {
+    const port = st.relay.udp_port || st.config.udp_port || 7701;
+    if (st.config.public_host) {
+      return { addr: `${st.config.public_host}:${port}`, hint: lang === 'zh' ? '使用已設定的公開位址 / 網域' : 'Using configured public host' };
+    }
+    if (st.detected_public_ip) {
+      return { addr: `${st.detected_public_ip}:${port}`, hint: lang === 'zh' ? `已偵測公網 IP（區域網：${(st.lan_ips || []).join(', ')}）` : `Detected public IP (LAN: ${(st.lan_ips || []).join(', ')})` };
+    }
+    const lan = (st.lan_ips && st.lan_ips[0]) || '127.0.0.1';
+    return {
+      addr: `${lan}:${port}`,
+      hint: lang === 'zh' ? '目前顯示區域網 IP；若要跨網際網路連線，請按右側「偵測公網 IP」或在設定填入網域' : 'Showing LAN IP; click Detect Public IP for Internet access'
+    };
+  }
+
+  function renderStatus(st) {
+    latestStatus = st;
+    const running = st.relay.running;
+    const badge = $('statusBadge');
+    badge.className = 'badge ' + (running ? 'ok' : 'stop');
+    $('statusText').textContent = running ? t('running') : t('stopped');
+    $('brandSub').textContent = `v${st.app_version} · ${st.os}/${st.arch} · UDP ${st.relay.bind_addr}`;
+    $('protoBadge').textContent = `Protocol v${st.protocol_version}`;
+
+    const toggle = $('btnToggleRelay');
+    toggle.textContent = running ? t('stop') : t('start');
+    toggle.className = running ? 'btn-danger' : 'btn-primary';
+
+    const rec = computeRecommendedAddr(st);
+    $('relayAddrDisplay').textContent = rec.addr;
+    $('relayAddrHint').textContent = rec.hint;
+    $('step1Body').textContent = lang === 'zh'
+      ? `請在防火牆或路由器放行 UDP ${st.relay.udp_port} 連入，讓遠端裝置可以順利連上這台中繼`
+      : `Allow inbound UDP ${st.relay.udp_port} in your OS firewall / router so remote peers can connect`;
+
+    $('mRooms').textContent = String(st.relay.active_rooms);
+    $('mRoomsSub').textContent = (lang === 'zh' ? '上限 ' : 'Cap ') + st.config.max_rooms;
+    $('mViewers').textContent = String(st.relay.active_viewers);
+    $('mUptime').textContent = (lang === 'zh' ? '運行時間 ' : 'Uptime ') + formatUptime(st.relay.uptime_secs);
+    const totalBps = (st.metrics.current_rx_bps || 0) + (st.metrics.current_tx_bps || 0);
+    $('mBw').textContent = (totalBps / 1e6).toFixed(2) + ' Mbps';
+    $('mPps').textContent = `${st.metrics.current_pps || 0} ${lang === 'zh' ? '封包/秒' : 'pkt/s'}`;
+    $('mOwners').textContent = String(st.relay.owner_count);
+    const secTotal = (st.metrics.bad_mac_drops || 0) + (st.metrics.hijack_drops || 0) + (st.metrics.rate_limit_blocks || 0);
+    $('mSecSub').textContent = (lang === 'zh' ? '安全攔截 ' : 'Blocked ') + secTotal;
+    $('totalTraffic').textContent = lang === 'zh'
+      ? `累計收 ${formatBytes(st.metrics.rx_bytes_total)} / 送 ${formatBytes(st.metrics.tx_bytes_total)}`
+      : `Total Rx ${formatBytes(st.metrics.rx_bytes_total)} / Tx ${formatBytes(st.metrics.tx_bytes_total)}`;
+
+    $('secStatsBadge').textContent = lang === 'zh'
+      ? `壞 MAC: ${st.metrics.bad_mac_drops} ｜ 劫持阻擋: ${st.metrics.hijack_drops} ｜ 限流: ${st.metrics.rate_limit_blocks}`
+      : `Bad MAC: ${st.metrics.bad_mac_drops} | Hijack: ${st.metrics.hijack_drops} | Rate-limit: ${st.metrics.rate_limit_blocks}`;
+
+    // Banners
+    const warn = $('warnBanner');
+    if (st.web_restart_required) {
+      warn.textContent = lang === 'zh'
+        ? '管理介面監聽位址或埠號已變更，請重新啟動 MistRelay 套用新的管理介面位址'
+        : 'Web dashboard bind/port changed; restart MistRelay to apply';
+      warn.classList.add('show');
+    } else {
+      warn.classList.remove('show');
+    }
+
+    const err = $('errBanner');
+    if (st.relay.last_error) {
+      err.textContent = st.relay.last_error;
+      err.classList.add('show');
+    } else {
+      err.classList.remove('show');
+    }
+
+    $('btnLogout').style.display = st.config.password_enabled ? 'inline-flex' : 'none';
+    drawChart(st.metrics.history || []);
+
+    if (!formHydrated) {
+      hydrateForm(st);
+      formHydrated = true;
+      if (st.os === 'linux' || st.os === 'macos' || st.os === 'windows') {
+        currentOsTab = st.os;
+        updateOsTabButtons();
+      }
+      renderDeployCommands();
+    }
+
+    if (logEntries.length === 0 && Array.isArray(st.recent_logs)) {
+      logEntries = st.recent_logs.slice();
+      renderLogs();
+    }
+  }
+
+  function hydrateForm(st) {
+    const c = st.config;
+    $('fUdpPort').value = c.udp_port;
+    $('fUdpBind').value = c.udp_bind;
+    $('fPublicHost').value = c.public_host || '';
+    $('fWebPort').value = c.web_port;
+    $('fAutoStart').checked = !!c.auto_start_relay;
+    $('fAutoBrowser').checked = !!c.auto_open_browser;
+    $('fRemoteWeb').checked = !!c.remote_web_enabled;
+    $('fMaxOwners').value = c.max_owners;
+    $('fMaxRooms').value = c.max_rooms;
+    $('fMaxViewers').value = c.max_viewers_per_room;
+    $('fMaxNewReg').value = c.max_new_reg_per_ip;
+    $('fMaxOwnersIp').value = c.max_owners_per_ip;
+    $('fPinHbIp').checked = !!c.pin_host_heartbeat_ip;
+    $('curPwWrap').style.display = c.password_enabled ? 'flex' : 'none';
+    $('clearPwWrap').style.display = c.password_enabled ? 'block' : 'none';
+    $('pwStatusDesc').textContent = c.password_enabled
+      ? (lang === 'zh' ? '已啟用管理密碼保護（PBKDF2-HMAC-SHA256 雜湊儲存）' : 'Dashboard password protection is enabled')
+      : (lang === 'zh' ? '目前僅限本機免密存取，若要開放遠端管理請先設定至少 8 碼密碼' : 'Loopback-only passwordless mode; set a password to allow remote access');
+    $('filePathsInfo').textContent = `Config: ${st.config_path} | Owners: ${st.owners_path}`;
+  }
+
+  function drawChart(history) {
+    const canvas = $('bwChart');
+    const rect = canvas.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.floor(rect.width * dpr);
+    canvas.height = Math.floor(rect.height * dpr);
+    const ctx = canvas.getContext('2d');
+    ctx.scale(dpr, dpr);
+    const w = rect.width, h = rect.height;
+    ctx.clearRect(0, 0, w, h);
+
+    const padL = 48, padR = 12, padT = 14, padB = 22;
+    const cw = w - padL - padR, ch = h - padT - padB;
+    const vals = history.map((s) => ((s.rx_bps || 0) + (s.tx_bps || 0)) / 1e6);
+    const maxV = Math.max(1, ...vals) * 1.15;
+
+    ctx.strokeStyle = 'rgba(15,23,42,0.08)';
+    ctx.fillStyle = '#64748b';
+    ctx.font = '11px -apple-system, sans-serif';
+    for (let i = 0; i <= 3; i++) {
+      const y = padT + (ch * i) / 3;
+      ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(w - padR, y); ctx.stroke();
+      const lbl = ((maxV * (3 - i)) / 3).toFixed(1) + 'M';
+      ctx.fillText(lbl, 4, y + 4);
+    }
+
+    if (vals.length < 2) {
+      ctx.fillStyle = '#94a3b8';
+      ctx.fillText(lang === 'zh' ? '等待流量資料...' : 'Waiting for samples...', padL + 10, padT + ch / 2);
+      return;
+    }
+
+    ctx.beginPath();
+    vals.forEach((v, idx) => {
+      const x = padL + (cw * idx) / (vals.length - 1);
+      const y = padT + ch - (v / maxV) * ch;
+      if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.strokeStyle = '#39C5BB';
+    ctx.lineWidth = 2.4;
+    ctx.stroke();
+
+    ctx.lineTo(padL + cw, padT + ch);
+    ctx.lineTo(padL, padT + ch);
+    ctx.closePath();
+    const grad = ctx.createLinearGradient(0, padT, 0, padT + ch);
+    grad.addColorStop(0, 'rgba(57,197,187,0.34)');
+    grad.addColorStop(1, 'rgba(57,197,187,0.02)');
+    ctx.fillStyle = grad;
+    ctx.fill();
+  }
+
+  async function refreshDevices() {
+    try {
+      const [rData, oData] = await Promise.all([api('/api/rooms'), api('/api/owners')]);
+      renderRooms(rData.rooms || []);
+      renderOwners(oData.owners || []);
+    } catch (_) {}
+  }
+
+  function renderRooms(rooms) {
+    const body = $('roomsBody');
+    body.replaceChildren();
+    if (!rooms.length) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 7; td.className = 'empty';
+      td.textContent = lang === 'zh' ? '目前沒有在線的主機房間' : 'No active rooms right now';
+      tr.appendChild(td); body.appendChild(tr); return;
+    }
+    rooms.forEach((r) => {
+      const tr = document.createElement('tr');
+      const cells = [
+        { text: formatDeviceId(r.id6), cls: 'mono' },
+        { text: r.host_addr, cls: 'mono' },
+        { text: r.host_lan || '—', cls: 'mono' },
+        { text: String((r.viewers || []).length) },
+        { text: `${formatBytes(r.fwd_bytes || 0)} (${r.fwd_packets || 0} pkts)` },
+        { text: `${((r.host_age_ms || 0) / 1000).toFixed(1)}s` }
+      ];
+      cells.forEach((c) => {
+        const td = document.createElement('td');
+        if (c.cls) td.className = c.cls;
+        td.textContent = c.text;
+        tr.appendChild(td);
+      });
+      const act = document.createElement('td');
+      const btn = document.createElement('button');
+      btn.className = 'btn-danger btn-sm';
+      btn.textContent = lang === 'zh' ? '踢除' : 'Kick';
+      btn.addEventListener('click', async () => {
+        try {
+          await api(`/api/rooms/${encodeURIComponent(r.id6)}/kick`, 'POST');
+          toast((lang === 'zh' ? '已踢除房間 ' : 'Kicked room ') + r.id6);
+          refreshAll();
+        } catch (e) { toast(e.message); }
+      });
+      act.appendChild(btn);
+      tr.appendChild(act);
+      body.appendChild(tr);
+    });
+  }
+
+  function renderOwners(owners) {
+    const body = $('ownersBody');
+    body.replaceChildren();
+    if (!owners.length) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 5; td.className = 'empty';
+      td.textContent = lang === 'zh' ? '尚未有任何裝置 ID 註冊記錄' : 'No registered device IDs yet';
+      tr.appendChild(td); body.appendChild(tr); return;
+    }
+    owners.forEach((o) => {
+      const tr = document.createElement('tr');
+      const tdId = document.createElement('td'); tdId.className = 'mono'; tdId.textContent = formatDeviceId(o.id6); tr.appendChild(tdId);
+      const tdSt = document.createElement('td');
+      const sp = document.createElement('span');
+      sp.className = 'badge ' + (o.active ? 'ok' : 'info');
+      sp.textContent = o.active ? (lang === 'zh' ? '在線' : 'Online') : (lang === 'zh' ? '離線' : 'Offline');
+      tdSt.appendChild(sp); tr.appendChild(tdSt);
+      const tdIp = document.createElement('td'); tdIp.className = 'mono'; tdIp.textContent = o.ip || '—'; tr.appendChild(tdIp);
+      const tdTm = document.createElement('td'); tdTm.textContent = o.ts ? new Date(o.ts).toLocaleString() : '—'; tr.appendChild(tdTm);
+      const tdAc = document.createElement('td');
+      const btn = document.createElement('button');
+      btn.className = 'btn-danger btn-sm';
+      btn.textContent = lang === 'zh' ? '移除' : 'Delete';
+      btn.addEventListener('click', async () => {
+        if (!confirm(lang === 'zh' ? `確定要移除裝置 ID ${o.id6} 嗎？該主機下次連線需重新註冊` : `Delete device ID ${o.id6}?`)) return;
+        try {
+          await api(`/api/owners/${encodeURIComponent(o.id6)}`, 'DELETE');
+          toast((lang === 'zh' ? '已移除 ID ' : 'Deleted ID ') + o.id6);
+          refreshAll();
+        } catch (e) { toast(e.message); }
+      });
+      tdAc.appendChild(btn); tr.appendChild(tdAc);
+      body.appendChild(tr);
+    });
+  }
+
+  function updateOsTabButtons() {
+    document.querySelectorAll('[data-os]').forEach((b) => {
+      b.className = 'btn-sm ' + (b.getAttribute('data-os') === currentOsTab ? 'btn-primary' : '');
+    });
+  }
+
+  function makeCodeSection(title, code) {
+    const wrap = document.createElement('div');
+    const h = document.createElement('div');
+    h.style.fontWeight = '700'; h.style.fontSize = '13px'; h.style.marginTop = '8px';
+    h.textContent = title;
+    const pre = document.createElement('div');
+    pre.className = 'code-block';
+    const text = document.createTextNode(code);
+    const btn = document.createElement('button');
+    btn.className = 'btn-sm copy-floating';
+    btn.textContent = lang === 'zh' ? '複製' : 'Copy';
+    btn.addEventListener('click', () => copyText(code));
+    pre.appendChild(btn);
+    pre.appendChild(text);
+    wrap.appendChild(h);
+    wrap.appendChild(pre);
+    return wrap;
+  }
+
+  function renderDeployCommands() {
+    const udpPort = (latestStatus && latestStatus.relay.udp_port) || 7701;
+    const webPort = (latestStatus && latestStatus.web_port_active) || 7702;
+    const container = $('deployContent');
+    container.replaceChildren();
+
+    if (currentOsTab === 'windows') {
+      container.appendChild(makeCodeSection(
+        lang === 'zh' ? '1. 放行 Windows 防火牆（以系統管理員 PowerShell 執行）' : '1. Allow Windows Firewall (Admin PowerShell)',
+        `New-NetFirewallRule -DisplayName "MistRelay UDP ${udpPort}" -Direction Inbound -Protocol UDP -LocalPort ${udpPort} -Action Allow`
+      ));
+      container.appendChild(makeCodeSection(
+        lang === 'zh' ? '2. 日常使用方式' : '2. Daily Usage',
+        lang === 'zh'
+          ? `直接雙擊 MistRelay.exe 即可背景常駐系統列並自動打開管理頁面\n若 Windows SmartScreen 顯示「已保護您的電腦」，點「其他資訊 → 仍要執行」即可\n若要在伺服器背景無頭執行：\n.\\MistRelay.exe --headless --port ${udpPort}`
+          : `Double-click MistRelay.exe to run in system tray with dashboard.\nIf Windows SmartScreen prompts, click More info -> Run anyway.\nHeadless mode:\n.\\MistRelay.exe --headless --port ${udpPort}`
+      ));
+    } else if (currentOsTab === 'linux') {
+      container.appendChild(makeCodeSection(
+        lang === 'zh' ? '1. 放行防火牆 UDP 連接埠（UFW / firewalld 擇一）' : '1. Open Firewall UDP Port (UFW or firewalld)',
+        `# Ubuntu / Debian (UFW)\nsudo ufw allow ${udpPort}/udp\n\n# CentOS / Rocky / Fedora (firewalld)\nsudo firewall-cmd --permanent --add-port=${udpPort}/udp && sudo firewall-cmd --reload`
+      ));
+      container.appendChild(makeCodeSection(
+        lang === 'zh' ? '2. 一鍵設定 systemd 開機自動常駐' : '2. Install systemd Service',
+        `sudo cp mist-relay /usr/local/bin/mist-relay && sudo chmod +x /usr/local/bin/mist-relay\nsudo bash ./install-linux-systemd.sh ${udpPort} ${webPort}`
+      ));
+      container.appendChild(makeCodeSection(
+        lang === 'zh' ? '3. 從自己電腦安全查看 VPS 的 Web 管理介面（不需對外開管理埠）' : '3. Access VPS Dashboard Securely via SSH Tunnel',
+        `ssh -L ${webPort}:127.0.0.1:${webPort} root@你的VPS_IP\n# 接著在本機瀏覽器打開 http://127.0.0.1:${webPort}`
+      ));
+    } else {
+      container.appendChild(makeCodeSection(
+        lang === 'zh' ? '1. 啟動方式' : '1. Launch on macOS',
+        lang === 'zh'
+          ? `直接打開 MistRelay.app 就會自動啟動 UDP ${udpPort} 並打開瀏覽器管理頁面\n若是首次開啟被 Gatekeeper 提醒，可於終端執行：\nxattr -cr /Applications/MistRelay.app`
+          : `Open MistRelay.app to start UDP ${udpPort} and launch the dashboard.\nIf blocked by Gatekeeper on unsigned local builds:\nxattr -cr /Applications/MistRelay.app`
+      ));
+      container.appendChild(makeCodeSection(
+        lang === 'zh' ? '2. 命令列無頭模式（選用）' : '2. Headless CLI Mode (Optional)',
+        `/Applications/MistRelay.app/Contents/MacOS/mist-relay --headless --port ${udpPort}`
+      ));
+    }
+  }
+
+  function renderLogs() {
+    const filter = $('logFilter').value;
+    const box = $('logBox');
+    box.replaceChildren();
+    logEntries
+      .filter((e) => filter === 'ALL' || e.level === filter)
+      .slice(-200)
+      .forEach((e) => {
+        const line = document.createElement('div');
+        line.className = 'log-line';
+        const ts = document.createElement('span');
+        ts.className = 'log-ts';
+        ts.textContent = new Date(e.ts_ms).toLocaleTimeString();
+        const lvl = document.createElement('span');
+        lvl.className = 'log-lvl ' + e.level;
+        lvl.textContent = e.level;
+        const msg = document.createElement('span');
+        msg.className = 'log-msg';
+        msg.textContent = `[${e.category}] ${e.message}`;
+        line.append(ts, lvl, msg);
+        box.appendChild(line);
+      });
+    box.scrollTop = box.scrollHeight;
+  }
+
+  function connectLogStream() {
+    if (sse) { sse.close(); sse = null; }
+    try {
+      sse = new EventSource('/api/logs/stream');
+      sse.onmessage = (ev) => {
+        try {
+          const entry = JSON.parse(ev.data);
+          logEntries.push(entry);
+          if (logEntries.length > 300) logEntries.shift();
+          renderLogs();
+        } catch (_) {}
+      };
+    } catch (_) {}
+  }
+
+  async function copyText(str) {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(str);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = str; document.body.appendChild(ta); ta.select();
+        document.execCommand('copy'); document.body.removeChild(ta);
+      }
+      toast(lang === 'zh' ? '已複製到剪貼簿' : 'Copied to clipboard');
+    } catch (_) {
+      toast(lang === 'zh' ? '複製失敗，請手動選取' : 'Copy failed');
+    }
+  }
+
+  async function refreshAll() {
+    try {
+      const st = await api('/api/status');
+      renderStatus(st);
+      if ($('panel-devices').classList.contains('active')) {
+        await refreshDevices();
+      }
+    } catch (_) {}
+  }
+
+  // Tab switching
+  document.querySelectorAll('.tab').forEach((tab) => {
+    tab.addEventListener('click', () => {
+      const target = tab.getAttribute('data-tab');
+      document.querySelectorAll('.tab').forEach((x) => x.classList.toggle('active', x === tab));
+      document.querySelectorAll('.panel').forEach((p) => p.classList.toggle('active', p.id === 'panel-' + target));
+      if (target === 'devices') refreshDevices();
+      if (target === 'deploy') renderDeployCommands();
+      if (target === 'overview' && latestStatus) drawChart(latestStatus.metrics.history || []);
+    });
+  });
+
+  document.querySelectorAll('[data-os]').forEach((b) => {
+    b.addEventListener('click', () => {
+      currentOsTab = b.getAttribute('data-os');
+      updateOsTabButtons();
+      renderDeployCommands();
+    });
+  });
+
+  $('btnGotoDeploy').addEventListener('click', () => {
+    document.querySelector('.tab[data-tab="deploy"]').click();
+  });
+
+  $('btnLang').addEventListener('click', () => {
+    lang = lang === 'zh' ? 'en' : 'zh';
+    localStorage.setItem('mist_relay_lang', lang);
+    applyLang();
+  });
+
+  $('btnCopyRelay').addEventListener('click', () => copyText($('relayAddrDisplay').textContent));
+  $('btnCopyRelay2').addEventListener('click', () => copyText($('relayAddrDisplay').textContent));
+
+  $('btnDetectIp').addEventListener('click', async () => {
+    const btn = $('btnDetectIp');
+    btn.disabled = true;
+    try {
+      const res = await api('/api/detect-public-ip', 'POST');
+      toast((lang === 'zh' ? '偵測到公網 IP：' : 'Public IP: ') + res.ip);
+      await refreshAll();
+    } catch (e) {
+      toast(e.message);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $('btnToggleRelay').addEventListener('click', async () => {
+    const running = latestStatus && latestStatus.relay.running;
+    try {
+      await api(running ? '/api/relay/stop' : '/api/relay/start', 'POST');
+      toast(running ? (lang === 'zh' ? '已停止中繼' : 'Relay stopped') : (lang === 'zh' ? '已啟動中繼' : 'Relay started'));
+      await refreshAll();
+    } catch (e) { toast(e.message); }
+  });
+
+  $('btnRestartRelay').addEventListener('click', async () => {
+    try {
+      await api('/api/relay/restart', 'POST');
+      toast(lang === 'zh' ? '已重啟中繼' : 'Relay restarted');
+      await refreshAll();
+    } catch (e) { toast(e.message); }
+  });
+
+  $('btnSelfTest').addEventListener('click', async () => {
+    const btn = $('btnSelfTest');
+    btn.disabled = true;
+    try {
+      const res = await api('/api/selftest', 'POST');
+      const box = $('selfTestResult');
+      box.style.display = 'block';
+      box.replaceChildren();
+      const head = document.createElement('div');
+      head.style.fontWeight = '700'; head.style.marginBottom = '6px';
+      head.style.color = res.ok ? '#047857' : '#b91c1c';
+      head.textContent = res.ok
+        ? (lang === 'zh' ? `測試全部通過！（總耗時 ${res.rtt_ms} ms）` : `All checks passed! (${res.rtt_ms} ms)`)
+        : (lang === 'zh' ? '測試未通過，請查看詳情' : 'Self-test failed');
+      box.appendChild(head);
+      (res.steps || []).forEach((s) => {
+        const row = document.createElement('div');
+        row.className = 'selftest-step';
+        const left = document.createElement('span');
+        left.textContent = (s.ok ? '[OK] ' : '[FAIL] ') + s.name;
+        left.style.color = s.ok ? '#0f172a' : '#b91c1c';
+        const right = document.createElement('span');
+        right.style.color = '#64748b';
+        right.textContent = s.detail;
+        row.append(left, right);
+        box.appendChild(row);
+      });
+    } catch (e) {
+      toast(e.message);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $('btnRefreshDevices').addEventListener('click', refreshDevices);
+  $('btnPruneOwners').addEventListener('click', async () => {
+    try {
+      const res = await api('/api/owners/prune', 'POST');
+      toast((lang === 'zh' ? '已清理過期記錄：' : 'Pruned: ') + (res.pruned || 0));
+      refreshDevices();
+    } catch (e) { toast(e.message); }
+  });
+
+  $('btnSaveConfig').addEventListener('click', async () => {
+    const body = {
+      udp_port: parseInt($('fUdpPort').value, 10),
+      udp_bind: $('fUdpBind').value.trim(),
+      public_host: $('fPublicHost').value.trim(),
+      web_bind: $('fRemoteWeb').checked ? '0.0.0.0' : '127.0.0.1',
+      web_port: parseInt($('fWebPort').value, 10),
+      auto_start_relay: $('fAutoStart').checked,
+      auto_open_browser: $('fAutoBrowser').checked,
+      pin_host_heartbeat_ip: $('fPinHbIp').checked,
+      max_owners: parseInt($('fMaxOwners').value, 10),
+      max_rooms: parseInt($('fMaxRooms').value, 10),
+      max_viewers_per_room: parseInt($('fMaxViewers').value, 10),
+      max_new_reg_per_ip: parseInt($('fMaxNewReg').value, 10),
+      max_owners_per_ip: parseInt($('fMaxOwnersIp').value, 10),
+      current_password: $('fCurPw').value || undefined,
+      new_password: $('fNewPw').value || undefined,
+      clear_password: $('fClearPw').checked
+    };
+    try {
+      const res = await api('/api/config', 'POST', body);
+      $('fCurPw').value = '';
+      $('fNewPw').value = '';
+      $('fClearPw').checked = false;
+      formHydrated = false;
+      toast(res.web_restart_required
+        ? (lang === 'zh' ? '已儲存！請重啟程式套用管理介面位址' : 'Saved! Restart app for Web bind changes')
+        : (lang === 'zh' ? '設定已儲存並套用' : 'Settings saved & applied'));
+      if (res.reauth_required) {
+        showLogin(true);
+      } else {
+        await refreshAll();
+      }
+    } catch (e) {
+      toast(e.message);
+    }
+  });
+
+  $('btnDoLogin').addEventListener('click', async () => {
+    try {
+      $('loginError').textContent = '';
+      await api('/api/auth/login', 'POST', { password: $('loginPassword').value });
+      showLogin(false);
+      await startSession();
+    } catch (e) {
+      $('loginError').textContent = e.message;
+    }
+  });
+  $('loginPassword').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') $('btnDoLogin').click();
+  });
+
+  $('btnLogout').addEventListener('click', async () => {
+    try { await api('/api/auth/logout', 'POST'); } catch (_) {}
+    if (sse) { sse.close(); sse = null; }
+    showLogin(true);
+  });
+
+  $('btnShutdown').addEventListener('click', async () => {
+    if (!confirm(lang === 'zh' ? '確定要關閉 MistRelay 嗎？所有透過此中繼的連線將會中斷' : 'Quit MistRelay? Active relayed sessions will disconnect.')) return;
+    try {
+      await api('/api/app/shutdown', 'POST');
+      toast(lang === 'zh' ? 'MistRelay 正在安全關閉...' : 'Shutting down MistRelay...');
+      clearInterval(pollTimer);
+      if (sse) sse.close();
+    } catch (e) { toast(e.message); }
+  });
+
+  $('logFilter').addEventListener('change', renderLogs);
+  $('btnClearLogs').addEventListener('click', () => { logEntries = []; renderLogs(); });
+
+  async function startSession() {
+    await refreshAll();
+    connectLogStream();
+    clearInterval(pollTimer);
+    pollTimer = setInterval(refreshAll, 2000);
+  }
+
+  async function boot() {
+    applyLang();
+    try {
+      const auth = await fetch('/api/auth/status').then((r) => r.json());
+      if (auth.password_required && !auth.authenticated) {
+        showLogin(true);
+        return;
+      }
+      await startSession();
+    } catch (e) {
+      toast(lang === 'zh' ? '無法連線至後端服務' : 'Cannot reach MistRelay backend');
+    }
+  }
+
+  boot();
+})();
+</script>
+</body>
+</html>

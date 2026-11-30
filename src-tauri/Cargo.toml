@@ -1,7 +1,7 @@
 [package]
 name = "mist-rdp"
-version = "0.2.20"
-description = "MistRDP — Cross-platform Rust + Web RDP client powered by IronRDP & Tauri v2"
+version = "0.6.4"
+description = "MistRDP — Cross-platform Rust + Web RDP & MistStream 120fps remote desktop (Client + Host)"
 authors = ["SHXJ"]
 license = "MIT"
 edition = "2024"
@@ -29,6 +29,7 @@ aes-gcm = "0.10"
 zeroize = { version = "1", features = ["derive"] }
 keyring = "4.2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+mist-stream = { path = "../crates/mist-stream" }
 
 # Pure Rust IronRDP stack + OS-native TLS (Windows Schannel / macOS SecureTransport, zero OpenSSL deps)
 ironrdp-core = "0.3"
@@ -55,6 +56,7 @@ windows-sys = { version = "0.59", features = [
   "Win32_UI_WindowsAndMessaging",
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_Shell",
+  "Win32_System_Registry",
   "Win32_System_LibraryLoader",
   "Win32_System_Threading",
   "Win32_System_Com",

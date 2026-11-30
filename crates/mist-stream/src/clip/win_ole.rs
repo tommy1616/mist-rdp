@@ -1,0 +1,1269 @@
+//! Windows clipboard integration:
+//! - Sequence number polling (`GetClipboardSequenceNumber`) to avoid contending for the clipboard lock
+//! - Text (CF_UNICODETEXT), Images (PNG + CF_DIB / CF_DIBV5), and File lists (CF_HDROP)
+//! - Deferred file rendering via COM `IDataObject` (`FileGroupDescriptorW` + `FileContents` `IStream`)
+//!   hosted on a dedicated OLE STA thread so Windows Explorer or any other process can paste files
+//!   on demand without pre-downloading them.
+
+use anyhow::{Context, Result, anyhow, bail};
+use std::ffi::c_void;
+use std::io::Write;
+use std::mem::{ManuallyDrop, size_of};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
+use windows::Win32::Foundation::{
+    CLIPBRD_E_CANT_OPEN, DATA_S_SAMEFORMATETC, DV_E_FORMATETC, DV_E_LINDEX, DV_E_TYMED, E_INVALIDARG, E_NOTIMPL,
+    E_POINTER, FILETIME, HANDLE, HGLOBAL, HWND, S_FALSE, S_OK,
+};
+use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
+use windows::Win32::System::Com::{
+    DVASPECT_CONTENT, FORMATETC, IAdviseSink, IDataObject, IDataObject_Impl, IEnumFORMATETC,
+    IEnumFORMATETC_Impl, IEnumSTATDATA, ISequentialStream_Impl, IStream, IStream_Impl, LOCKTYPE,
+    STATFLAG, STATSTG, STGC, STGM_READ, STGMEDIUM, STGMEDIUM_0, STGTY_STREAM, STREAM_SEEK,
+    STREAM_SEEK_CUR, STREAM_SEEK_END, STREAM_SEEK_SET, TYMED_HGLOBAL, TYMED_ISTREAM,
+};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+};
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
+use windows::Win32::System::Ole::{
+    DROPEFFECT_COPY, OleGetClipboard, OleInitialize, OleSetClipboard, OleUninitialize, ReleaseStgMedium,
+};
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Shell::{
+    CFSTR_PREFERREDDROPEFFECT, DragQueryFileW, FD_ATTRIBUTES, FD_FILESIZE, FD_PROGRESSUI, FD_UNICODE, FD_WRITESTIME, FILEDESCRIPTORW,
+    FILEGROUPDESCRIPTORW, HDROP,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
+    TranslateMessage, WM_APP, WM_QUIT,
+};
+use windows::core::{Ref, implement, w};
+
+use super::files::{FileFetcher, FileOffer, FileStreamReader, safe_join};
+use super::image::{dib_to_png, png_to_dib};
+use super::rich::{RichTextBundle, unwrap_cf_html, wrap_cf_html};
+
+const CF_DIB: u32 = 8;
+const CF_UNICODETEXT: u32 = 13;
+const CF_HDROP: u32 = 15;
+const CF_DIBV5: u32 = 17;
+
+pub fn get_clipboard_seq() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
+}
+
+fn cf_html() -> u32 {
+    unsafe { RegisterClipboardFormatW(w!("HTML Format")) }
+}
+
+fn cf_rtf() -> u32 {
+    unsafe { RegisterClipboardFormatW(w!("Rich Text Format")) }
+}
+
+fn cf_png() -> u32 {
+    unsafe { RegisterClipboardFormatW(w!("PNG")) }
+}
+
+fn cf_file_descriptor_w() -> u16 {
+    unsafe { RegisterClipboardFormatW(w!("FileGroupDescriptorW")) as u16 }
+}
+
+fn cf_file_contents() -> u16 {
+    unsafe { RegisterClipboardFormatW(w!("FileContents")) as u16 }
+}
+
+fn open_clip_retry() -> bool {
+    unsafe {
+        for _ in 0..8 {
+            if OpenClipboard(None).is_ok() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+}
+
+fn copy_hglobal_bytes(h: HANDLE) -> Option<Vec<u8>> {
+    unsafe {
+        let g = HGLOBAL(h.0);
+        let sz = GlobalSize(g);
+        if sz == 0 {
+            return None;
+        }
+        let p = GlobalLock(g) as *const u8;
+        if p.is_null() {
+            return None;
+        }
+        let data = std::slice::from_raw_parts(p, sz).to_vec();
+        let _ = GlobalUnlock(g);
+        Some(data)
+    }
+}
+
+fn alloc_hglobal(bytes: &[u8]) -> Result<HGLOBAL> {
+    unsafe {
+        let g = GlobalAlloc(GMEM_MOVEABLE, bytes.len()).context("GlobalAlloc failed")?;
+        let p = GlobalLock(g) as *mut u8;
+        if p.is_null() {
+            bail!("GlobalLock returned null");
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+        let _ = GlobalUnlock(g);
+        Ok(g)
+    }
+}
+
+pub fn get_text() -> Option<String> {
+    if !open_clip_retry() {
+        return None;
+    }
+    let r = unsafe {
+        (|| {
+            let h = GetClipboardData(CF_UNICODETEXT).ok()?;
+            let g = HGLOBAL(h.0);
+            let p = GlobalLock(g) as *const u16;
+            if p.is_null() {
+                return None;
+            }
+            let mut n = 0;
+            while *p.add(n) != 0 {
+                n += 1;
+            }
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
+            let _ = GlobalUnlock(g);
+            Some(s.replace("\r\n", "\n"))
+        })()
+    };
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    r
+}
+
+pub fn set_text(t: &str) -> bool {
+    let w: Vec<u16> = t
+        .replace("\r\n", "\n")
+        .replace('\n', "\r\n")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    if !open_clip_retry() {
+        return false;
+    }
+    let ok = unsafe {
+        (|| {
+            let g = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2).ok()?;
+            let p = GlobalLock(g) as *mut u16;
+            if p.is_null() {
+                return None;
+            }
+            std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
+            let _ = GlobalUnlock(g);
+            let _ = EmptyClipboard();
+            SetClipboardData(CF_UNICODETEXT, Some(HANDLE(g.0))).ok()?;
+            Some(())
+        })()
+        .is_some()
+    };
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    ok
+}
+
+/// Read an image from the Windows clipboard as PNG bytes (tries PNG format, then CF_DIBV5, then CF_DIB).
+pub fn get_image_png() -> Option<Vec<u8>> {
+    let png_fmt = cf_png();
+    unsafe {
+        let has_png = png_fmt != 0 && IsClipboardFormatAvailable(png_fmt).is_ok();
+        let has_dibv5 = IsClipboardFormatAvailable(CF_DIBV5).is_ok();
+        let has_dib = IsClipboardFormatAvailable(CF_DIB).is_ok();
+        if !has_png && !has_dibv5 && !has_dib {
+            return None;
+        }
+    }
+    if !open_clip_retry() {
+        return None;
+    }
+    let r = unsafe {
+        if png_fmt != 0 {
+            if let Ok(h) = GetClipboardData(png_fmt) {
+                if let Some(b) = copy_hglobal_bytes(h) {
+                    if b.starts_with(b"\x89PNG\r\n\x1a\n") {
+                        let _ = CloseClipboard();
+                        return Some(b);
+                    }
+                }
+            }
+        }
+        let dib = GetClipboardData(CF_DIBV5)
+            .ok()
+            .and_then(copy_hglobal_bytes)
+            .or_else(|| GetClipboardData(CF_DIB).ok().and_then(copy_hglobal_bytes));
+        dib.and_then(|d| dib_to_png(&d).ok())
+    };
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    r
+}
+
+/// Read an image strictly via CF_DIB (useful for testing DIB <-> PNG clipboard fidelity).
+pub fn get_image_png_from_dib_only() -> Option<Vec<u8>> {
+    if !open_clip_retry() {
+        return None;
+    }
+    let r = unsafe {
+        GetClipboardData(CF_DIB)
+            .ok()
+            .and_then(copy_hglobal_bytes)
+            .and_then(|d| dib_to_png(&d).ok())
+    };
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    r
+}
+
+/// Write PNG image bytes to the Windows clipboard as both CF_DIB (universal compatibility) and PNG.
+pub fn set_image_png(png_bytes: &[u8]) -> bool {
+    let Ok(dib) = png_to_dib(png_bytes) else {
+        return false;
+    };
+    let png_fmt = cf_png();
+    if !open_clip_retry() {
+        return false;
+    }
+    let ok = unsafe {
+        (|| -> Result<()> {
+            let g_dib = alloc_hglobal(&dib)?;
+            let _ = EmptyClipboard();
+            SetClipboardData(CF_DIB, Some(HANDLE(g_dib.0)))?;
+            if png_fmt != 0 {
+                if let Ok(g_png) = alloc_hglobal(png_bytes) {
+                    let _ = SetClipboardData(png_fmt, Some(HANDLE(g_png.0)));
+                }
+            }
+            Ok(())
+        })()
+        .is_ok()
+    };
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    ok
+}
+
+/// Read local file paths from `CF_HDROP` if the clipboard currently holds copied files.
+pub fn get_hdrop_paths() -> Option<Vec<PathBuf>> {
+    unsafe {
+        if IsClipboardFormatAvailable(CF_HDROP).is_err() {
+            return None;
+        }
+    }
+    if !open_clip_retry() {
+        return None;
+    }
+    let r = unsafe {
+        (|| {
+            let h = GetClipboardData(CF_HDROP).ok()?;
+            let hdrop = HDROP(h.0);
+            let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
+            if count == 0 {
+                return None;
+            }
+            let mut out = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                let len = DragQueryFileW(hdrop, i, None);
+                if len == 0 {
+                    continue;
+                }
+                let mut buf = vec![0u16; (len + 1) as usize];
+                let got = DragQueryFileW(hdrop, i, Some(&mut buf));
+                if got > 0 {
+                    out.push(PathBuf::from(String::from_utf16_lossy(&buf[..got as usize])));
+                }
+            }
+            if out.is_empty() { None } else { Some(out) }
+        })()
+    };
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    r
+}
+
+/// Read rich text (HTML and/or RTF) alongside plain-text fallback when HTML or RTF is on the clipboard.
+pub fn get_rich_text() -> Option<RichTextBundle> {
+    let html_fmt = cf_html();
+    let rtf_fmt = cf_rtf();
+    unsafe {
+        let has_html = html_fmt != 0 && IsClipboardFormatAvailable(html_fmt).is_ok();
+        let has_rtf = rtf_fmt != 0 && IsClipboardFormatAvailable(rtf_fmt).is_ok();
+        if !has_html && !has_rtf {
+            return None;
+        }
+    }
+    if !open_clip_retry() {
+        return None;
+    }
+    let res = unsafe {
+        let html = if html_fmt != 0 {
+            GetClipboardData(html_fmt)
+                .ok()
+                .and_then(copy_hglobal_bytes)
+                .and_then(|b| unwrap_cf_html(&b))
+        } else {
+            None
+        };
+        let rtf = if rtf_fmt != 0 {
+            GetClipboardData(rtf_fmt)
+                .ok()
+                .and_then(copy_hglobal_bytes)
+                .map(|mut b| {
+                    if let Some(nul) = b.iter().position(|&x| x == 0) {
+                        b.truncate(nul);
+                    }
+                    b
+                })
+                .filter(|b| !b.is_empty())
+        } else {
+            None
+        };
+        let plain = GetClipboardData(CF_UNICODETEXT)
+            .ok()
+            .and_then(|h| {
+                let g = HGLOBAL(h.0);
+                let p = GlobalLock(g) as *const u16;
+                if p.is_null() {
+                    return None;
+                }
+                let mut n = 0;
+                while *p.add(n) != 0 {
+                    n += 1;
+                }
+                let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
+                let _ = GlobalUnlock(g);
+                Some(s.replace("\r\n", "\n"))
+            })
+            .unwrap_or_default();
+        if html.is_none() && rtf.is_none() {
+            None
+        } else {
+            Some(RichTextBundle { plain, html, rtf })
+        }
+    };
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    res
+}
+
+/// Write plain text + HTML Format + Rich Text Format atomically to the Windows clipboard.
+pub fn set_rich_text(b: &RichTextBundle) -> bool {
+    let html_fmt = cf_html();
+    let rtf_fmt = cf_rtf();
+    let w: Vec<u16> = b
+        .plain
+        .replace("\r\n", "\n")
+        .replace('\n', "\r\n")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    if !open_clip_retry() {
+        return false;
+    }
+    let ok = unsafe {
+        (|| -> Result<()> {
+            let _ = EmptyClipboard();
+            let g_txt = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2)?;
+            let p = GlobalLock(g_txt) as *mut u16;
+            if p.is_null() {
+                bail!("GlobalLock failed");
+            }
+            std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
+            let _ = GlobalUnlock(g_txt);
+            SetClipboardData(CF_UNICODETEXT, Some(HANDLE(g_txt.0)))?;
+
+            if let Some(html) = b.html.as_deref() {
+                if html_fmt != 0 {
+                    let framed = wrap_cf_html(html);
+                    let g_html = alloc_hglobal(&framed)?;
+                    let _ = SetClipboardData(html_fmt, Some(HANDLE(g_html.0)));
+                }
+            }
+            if let Some(rtf) = b.rtf.as_deref() {
+                if rtf_fmt != 0 {
+                    let mut nul_rtf = rtf.to_vec();
+                    if nul_rtf.last() != Some(&0) {
+                        nul_rtf.push(0);
+                    }
+                    let g_rtf = alloc_hglobal(&nul_rtf)?;
+                    let _ = SetClipboardData(rtf_fmt, Some(HANDLE(g_rtf.0)));
+                }
+            }
+            Ok(())
+        })()
+        .is_ok()
+    };
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    ok
+}
+
+/// Place local file paths onto the Windows clipboard as `CF_HDROP` (used by tests to simulate Explorer Copy).
+pub fn set_hdrop_paths(paths: &[PathBuf]) -> bool {
+    // DROPFILES header is 20 bytes: pFiles(u32=20), pt.x(i32=0), pt.y(i32=0), fNC(i32=0), fWide(i32=1).
+    let mut wide: Vec<u16> = Vec::new();
+    for p in paths {
+        wide.extend(p.to_string_lossy().encode_utf16());
+        wide.push(0);
+    }
+    wide.push(0);
+    let mut raw = Vec::with_capacity(20 + wide.len() * 2);
+    raw.extend_from_slice(&20u32.to_le_bytes()); // pFiles
+    raw.extend_from_slice(&0i32.to_le_bytes());  // pt.x
+    raw.extend_from_slice(&0i32.to_le_bytes());  // pt.y
+    raw.extend_from_slice(&0i32.to_le_bytes());  // fNC
+    raw.extend_from_slice(&1i32.to_le_bytes());  // fWide = TRUE
+    for u in wide {
+        raw.extend_from_slice(&u.to_le_bytes());
+    }
+    if !open_clip_retry() {
+        return false;
+    }
+    let ok = unsafe {
+        (|| -> Result<()> {
+            let g = alloc_hglobal(&raw)?;
+            let _ = EmptyClipboard();
+            SetClipboardData(CF_HDROP, Some(HANDLE(g.0)))?;
+            Ok(())
+        })()
+        .is_ok()
+    };
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    ok
+}
+
+fn unix_sec_to_filetime(sec: i64) -> FILETIME {
+    // 11644473600 seconds between 1601-01-01 and 1970-01-01
+    let ticks = ((sec.max(0) as u64) + 11_644_473_600) * 10_000_000;
+    FILETIME {
+        dwLowDateTime: (ticks & 0xFFFF_FFFF) as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    }
+}
+
+fn build_file_group_descriptor_hglobal(offer: &FileOffer) -> Result<HGLOBAL> {
+    let count = offer.entries.len();
+    let hdr_off = std::mem::offset_of!(FILEGROUPDESCRIPTORW, fgd);
+    let total_bytes = hdr_off + count * size_of::<FILEDESCRIPTORW>();
+    let mut raw = vec![0u8; total_bytes.max(size_of::<FILEGROUPDESCRIPTORW>())];
+    raw[0..4].copy_from_slice(&(count as u32).to_le_bytes());
+
+    for (i, entry) in offer.entries.iter().enumerate() {
+        let mut fd: FILEDESCRIPTORW = unsafe { std::mem::zeroed() };
+        fd.dwFlags = (FD_ATTRIBUTES.0 | FD_FILESIZE.0 | FD_WRITESTIME.0 | FD_PROGRESSUI.0
+            | FD_UNICODE.0) as u32;
+        fd.dwFileAttributes = if entry.is_dir { FILE_ATTRIBUTE_DIRECTORY.0 } else { FILE_ATTRIBUTE_NORMAL.0 };
+        fd.nFileSizeHigh = (entry.size >> 32) as u32;
+        fd.nFileSizeLow = (entry.size & 0xFFFF_FFFF) as u32;
+        fd.ftLastWriteTime = unix_sec_to_filetime(entry.mtime_sec);
+        let win_rel = entry.rel_path.replace('/', "\\");
+        let mut name_buf = [0u16; 260];
+        let utf16: Vec<u16> = win_rel.encode_utf16().take(name_buf.len() - 1).collect();
+        name_buf[..utf16.len()].copy_from_slice(&utf16);
+        fd.cFileName = name_buf;
+
+        let dst_off = hdr_off + i * size_of::<FILEDESCRIPTORW>();
+        let src_bytes = unsafe {
+            std::slice::from_raw_parts((&fd as *const FILEDESCRIPTORW) as *const u8, size_of::<FILEDESCRIPTORW>())
+        };
+        raw[dst_off..dst_off + size_of::<FILEDESCRIPTORW>()].copy_from_slice(src_bytes);
+    }
+
+    alloc_hglobal(&raw)
+}
+
+// ---------------- COM IEnumFORMATETC ----------------
+
+#[implement(IEnumFORMATETC)]
+struct FormatEnum {
+    formats: Vec<FORMATETC>,
+    index: Mutex<usize>,
+}
+
+impl IEnumFORMATETC_Impl for FormatEnum_Impl {
+    fn Next(&self, celt: u32, rgelt: *mut FORMATETC, pceltfetched: *mut u32) -> windows::core::HRESULT {
+        if rgelt.is_null() {
+            return E_POINTER;
+        }
+        let mut idx = self.index.lock().unwrap();
+        let mut fetched = 0u32;
+        while fetched < celt && *idx < self.formats.len() {
+            unsafe {
+                *rgelt.add(fetched as usize) = self.formats[*idx];
+            }
+            *idx += 1;
+            fetched += 1;
+        }
+        if !pceltfetched.is_null() {
+            unsafe {
+                *pceltfetched = fetched;
+            }
+        }
+        if fetched == celt { S_OK } else { S_FALSE }
+    }
+
+    fn Skip(&self, celt: u32) -> windows::core::Result<()> {
+        let mut idx = self.index.lock().unwrap();
+        let target = (*idx).saturating_add(celt as usize);
+        if target <= self.formats.len() {
+            *idx = target;
+            Ok(())
+        } else {
+            *idx = self.formats.len();
+            Err(S_FALSE.into())
+        }
+    }
+
+    fn Reset(&self) -> windows::core::Result<()> {
+        *self.index.lock().unwrap() = 0;
+        Ok(())
+    }
+
+    fn Clone(&self) -> windows::core::Result<IEnumFORMATETC> {
+        let idx = *self.index.lock().unwrap();
+        Ok(FormatEnum { formats: self.formats.clone(), index: Mutex::new(idx) }.into())
+    }
+}
+
+// ---------------- COM IStream (on-demand streaming reader) ----------------
+
+struct LazyStreamState {
+    reader: Option<Box<dyn FileStreamReader>>,
+    pos: u64,
+    eof: bool,
+}
+
+#[implement(IStream)]
+struct LazyFileStream {
+    offer_id: u64,
+    file_index: u32,
+    size: u64,
+    fetcher: Arc<dyn FileFetcher>,
+    state: Mutex<LazyStreamState>,
+}
+
+impl LazyFileStream {
+    fn new(offer_id: u64, file_index: u32, size: u64, fetcher: Arc<dyn FileFetcher>) -> Self {
+        Self {
+            offer_id,
+            file_index,
+            size,
+            fetcher,
+            state: Mutex::new(LazyStreamState { reader: None, pos: 0, eof: false }),
+        }
+    }
+}
+
+impl ISequentialStream_Impl for LazyFileStream_Impl {
+    fn Read(&self, pv: *mut c_void, cb: u32, pcbread: *mut u32) -> windows::core::HRESULT {
+        if pv.is_null() {
+            return E_POINTER;
+        }
+        if cb == 0 {
+            if !pcbread.is_null() {
+                unsafe {
+                    *pcbread = 0;
+                }
+            }
+            return S_OK;
+        }
+        let mut st = self.state.lock().unwrap();
+        if st.eof {
+            if !pcbread.is_null() {
+                unsafe {
+                    *pcbread = 0;
+                }
+            }
+            return S_FALSE;
+        }
+        if st.reader.is_none() {
+            match self.fetcher.open_file(self.offer_id, self.file_index, st.pos) {
+                Ok(r) => st.reader = Some(r),
+                Err(_) => return windows::Win32::Foundation::E_FAIL,
+            }
+        }
+        let dst = unsafe { std::slice::from_raw_parts_mut(pv as *mut u8, cb as usize) };
+        let mut total = 0usize;
+        while total < dst.len() {
+            let res = st.reader.as_mut().unwrap().read_some(&mut dst[total..]);
+            match res {
+                Ok(0) => {
+                    st.eof = true;
+                    break;
+                }
+                Ok(n) => {
+                    total += n;
+                    st.pos += n as u64;
+                }
+                Err(_) => {
+                    if total == 0 {
+                        return windows::Win32::Foundation::E_FAIL;
+                    }
+                    break;
+                }
+            }
+        }
+        if !pcbread.is_null() {
+            unsafe {
+                *pcbread = total as u32;
+            }
+        }
+        if total < cb as usize { S_FALSE } else { S_OK }
+    }
+
+    fn Write(&self, _pv: *const c_void, _cb: u32, _pcbwritten: *mut u32) -> windows::core::HRESULT {
+        E_NOTIMPL
+    }
+}
+
+impl IStream_Impl for LazyFileStream_Impl {
+    fn Seek(&self, dlibmove: i64, dworigin: STREAM_SEEK, plibnewposition: *mut u64) -> windows::core::Result<()> {
+        let mut st = self.state.lock().unwrap();
+        let base: i64 = match dworigin {
+            STREAM_SEEK_SET => 0,
+            STREAM_SEEK_CUR => st.pos as i64,
+            STREAM_SEEK_END => self.size as i64,
+            _ => return Err(E_INVALIDARG.into()),
+        };
+        let target = base.checked_add(dlibmove).ok_or_else(|| windows::core::Error::from(E_INVALIDARG))?;
+        if target < 0 {
+            return Err(E_INVALIDARG.into());
+        }
+        let target = target as u64;
+        if target != st.pos {
+            st.reader = None;
+            st.pos = target;
+            st.eof = target >= self.size;
+        }
+        if !plibnewposition.is_null() {
+            unsafe {
+                *plibnewposition = st.pos;
+            }
+        }
+        Ok(())
+    }
+
+    fn SetSize(&self, _libnewsize: u64) -> windows::core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn CopyTo(&self, pstm: Ref<'_, IStream>, cb: u64, pcbread: *mut u64, pcbwritten: *mut u64) -> windows::core::Result<()> {
+        let Some(dst) = pstm.as_ref() else {
+            return Err(E_POINTER.into());
+        };
+        let mut rem = cb;
+        let mut total_r = 0u64;
+        let mut total_w = 0u64;
+        let mut buf = vec![0u8; 64 * 1024];
+        while rem > 0 {
+            let chunk = (rem as usize).min(buf.len()) as u32;
+            let mut got = 0u32;
+            let hr = self.Read(buf.as_mut_ptr() as *mut c_void, chunk, &mut got);
+            if hr.is_err() {
+                return Err(hr.into());
+            }
+            if got == 0 {
+                break;
+            }
+            total_r += got as u64;
+            let mut written = 0u32;
+            unsafe {
+                let whr = dst.Write(buf.as_ptr() as *const c_void, got, Some(&mut written));
+                if whr.is_err() {
+                    return Err(whr.into());
+                }
+            }
+            total_w += written as u64;
+            rem = rem.saturating_sub(got as u64);
+        }
+        if !pcbread.is_null() {
+            unsafe {
+                *pcbread = total_r;
+            }
+        }
+        if !pcbwritten.is_null() {
+            unsafe {
+                *pcbwritten = total_w;
+            }
+        }
+        Ok(())
+    }
+
+    fn Commit(&self, _grfcommitflags: &STGC) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn Revert(&self) -> windows::core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn LockRegion(&self, _liboffset: u64, _cb: u64, _dwlocktype: &LOCKTYPE) -> windows::core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn UnlockRegion(&self, _liboffset: u64, _cb: u64, _dwlocktype: u32) -> windows::core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn Stat(&self, pstatstg: *mut STATSTG, _grfstatflag: &STATFLAG) -> windows::core::Result<()> {
+        if pstatstg.is_null() {
+            return Err(E_POINTER.into());
+        }
+        unsafe {
+            *pstatstg = std::mem::zeroed();
+            (*pstatstg).r#type = STGTY_STREAM.0 as u32;
+            (*pstatstg).cbSize = self.size;
+            (*pstatstg).grfMode = STGM_READ;
+        }
+        Ok(())
+    }
+
+    fn Clone(&self) -> windows::core::Result<IStream> {
+        Err(E_NOTIMPL.into())
+    }
+}
+
+// ---------------- COM IDataObject ----------------
+
+#[implement(IDataObject)]
+struct RemoteFilesDataObject {
+    offer: FileOffer,
+    fetcher: Arc<dyn FileFetcher>,
+    cf_fgd: u16,
+    cf_contents: u16,
+    cf_drop_effect: u16,
+}
+
+impl RemoteFilesDataObject {
+    fn new(offer: FileOffer, fetcher: Arc<dyn FileFetcher>) -> Self {
+        Self {
+            offer,
+            fetcher,
+            cf_fgd: cf_file_descriptor_w(),
+            cf_contents: cf_file_contents(),
+            cf_drop_effect: unsafe { RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT) as u16 },
+        }
+    }
+
+    fn supported_formats(&self) -> Vec<FORMATETC> {
+        vec![
+            FORMATETC {
+                cfFormat: self.cf_fgd,
+                ptd: std::ptr::null_mut(),
+                dwAspect: DVASPECT_CONTENT.0,
+                lindex: -1,
+                tymed: TYMED_HGLOBAL.0 as u32,
+            },
+            FORMATETC {
+                cfFormat: self.cf_contents,
+                ptd: std::ptr::null_mut(),
+                dwAspect: DVASPECT_CONTENT.0,
+                lindex: -1,
+                tymed: TYMED_ISTREAM.0 as u32,
+            },
+            FORMATETC {
+                cfFormat: self.cf_drop_effect,
+                ptd: std::ptr::null_mut(),
+                dwAspect: DVASPECT_CONTENT.0,
+                lindex: -1,
+                tymed: TYMED_HGLOBAL.0 as u32,
+            },
+        ]
+    }
+}
+
+impl IDataObject_Impl for RemoteFilesDataObject_Impl {
+    fn GetData(&self, pformatetcin: *const FORMATETC) -> windows::core::Result<STGMEDIUM> {
+        if pformatetcin.is_null() {
+            return Err(E_POINTER.into());
+        }
+        let fe = unsafe { *pformatetcin };
+        if fe.dwAspect != DVASPECT_CONTENT.0 {
+            return Err(DV_E_FORMATETC.into());
+        }
+        if fe.cfFormat == self.cf_fgd || fe.cfFormat == self.cf_drop_effect {
+            if (fe.tymed & (TYMED_HGLOBAL.0 as u32)) == 0 {
+                return Err(DV_E_TYMED.into());
+            }
+            let data = if fe.cfFormat == self.cf_drop_effect {
+                alloc_hglobal(&DROPEFFECT_COPY.0.to_le_bytes())
+            } else {
+                build_file_group_descriptor_hglobal(&self.offer)
+            };
+            let hglobal = data
+                .map_err(|_| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+            return Ok(STGMEDIUM {
+                tymed: TYMED_HGLOBAL.0 as u32,
+                u: STGMEDIUM_0 { hGlobal: hglobal },
+                pUnkForRelease: ManuallyDrop::new(None),
+            });
+        }
+        if fe.cfFormat == self.cf_contents {
+            if (fe.tymed & (TYMED_ISTREAM.0 as u32)) == 0 {
+                return Err(DV_E_TYMED.into());
+            }
+            if fe.lindex < 0 || (fe.lindex as usize) >= self.offer.entries.len() {
+                return Err(DV_E_LINDEX.into());
+            }
+            let idx = fe.lindex as usize;
+            let entry = &self.offer.entries[idx];
+            if entry.is_dir {
+                return Err(DV_E_LINDEX.into());
+            }
+            let stream: IStream =
+                LazyFileStream::new(self.offer.offer_id, fe.lindex as u32, entry.size, self.fetcher.clone()).into();
+            return Ok(STGMEDIUM {
+                tymed: TYMED_ISTREAM.0 as u32,
+                u: STGMEDIUM_0 { pstm: ManuallyDrop::new(Some(stream)) },
+                pUnkForRelease: ManuallyDrop::new(None),
+            });
+        }
+        Err(DV_E_FORMATETC.into())
+    }
+
+    fn GetDataHere(&self, _pformatetc: *const FORMATETC, _pmedium: *mut STGMEDIUM) -> windows::core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn QueryGetData(&self, pformatetc: *const FORMATETC) -> windows::core::HRESULT {
+        if pformatetc.is_null() {
+            return E_POINTER;
+        }
+        let fe = unsafe { *pformatetc };
+        if fe.dwAspect != DVASPECT_CONTENT.0 {
+            return DV_E_FORMATETC;
+        }
+        if fe.cfFormat == self.cf_fgd || fe.cfFormat == self.cf_drop_effect {
+            return if (fe.tymed & (TYMED_HGLOBAL.0 as u32)) != 0 { S_OK } else { DV_E_TYMED };
+        }
+        if fe.cfFormat == self.cf_contents {
+            if (fe.tymed & (TYMED_ISTREAM.0 as u32)) == 0 {
+                return DV_E_TYMED;
+            }
+            if fe.lindex == -1 || (fe.lindex >= 0 && (fe.lindex as usize) < self.offer.entries.len()) {
+                return S_OK;
+            }
+            return DV_E_LINDEX;
+        }
+        DV_E_FORMATETC
+    }
+
+    fn GetCanonicalFormatEtc(&self, _pformatectin: *const FORMATETC, pformatetcout: *mut FORMATETC) -> windows::core::HRESULT {
+        if !pformatetcout.is_null() {
+            unsafe {
+                (*pformatetcout).ptd = std::ptr::null_mut();
+            }
+        }
+        DATA_S_SAMEFORMATETC
+    }
+
+    fn SetData(&self, _pformatetc: *const FORMATETC, _pmedium: *const STGMEDIUM, _frelease: windows::core::BOOL) -> windows::core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn EnumFormatEtc(&self, dwdirection: u32) -> windows::core::Result<IEnumFORMATETC> {
+        // DATADIR_GET == 1
+        if dwdirection != 1 {
+            return Err(E_NOTIMPL.into());
+        }
+        Ok(FormatEnum { formats: self.supported_formats(), index: Mutex::new(0) }.into())
+    }
+
+    fn DAdvise(&self, _pformatetc: *const FORMATETC, _advf: u32, _padvsink: Ref<'_, IAdviseSink>) -> windows::core::Result<u32> {
+        Err(windows::Win32::Foundation::OLE_E_ADVISENOTSUPPORTED.into())
+    }
+
+    fn DUnadvise(&self, _dwconnection: u32) -> windows::core::Result<()> {
+        Err(windows::Win32::Foundation::OLE_E_ADVISENOTSUPPORTED.into())
+    }
+
+    fn EnumDAdvise(&self) -> windows::core::Result<IEnumSTATDATA> {
+        Err(windows::Win32::Foundation::OLE_E_ADVISENOTSUPPORTED.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clip::files::FileEntry;
+
+    struct UnusedFetcher;
+
+    impl FileFetcher for UnusedFetcher {
+        fn open_file(&self, _: u64, _: u32, _: u64) -> Result<Box<dyn FileStreamReader>> {
+            bail!("file bytes should only be fetched when a stream is read");
+        }
+    }
+
+    #[test]
+    fn executable_offer_advertises_copy_and_a_deferred_file_stream() {
+        let offer = FileOffer {
+            offer_id: 1,
+            entries: vec![FileEntry {
+                rel_path: "測試.exe".into(),
+                size: 24,
+                is_dir: false,
+                mtime_sec: 0,
+            }],
+        };
+        let object = RemoteFilesDataObject::new(offer, Arc::new(UnusedFetcher));
+        let formats = object.supported_formats();
+        let cf_drop_effect = object.cf_drop_effect;
+        let cf_contents = object.cf_contents;
+        assert_ne!(cf_drop_effect, 0);
+        let data: IDataObject = object.into();
+
+        unsafe {
+            let effect = formats.iter().find(|spec| spec.cfFormat == cf_drop_effect).unwrap();
+            assert_eq!(data.QueryGetData(effect), S_OK);
+            let mut medium = data.GetData(effect).unwrap();
+            let bytes = copy_hglobal_bytes(HANDLE(medium.u.hGlobal.0)).unwrap();
+            ReleaseStgMedium(&mut medium);
+            assert_eq!(bytes[..4], DROPEFFECT_COPY.0.to_le_bytes());
+
+            let mut contents = *formats.iter().find(|spec| spec.cfFormat == cf_contents).unwrap();
+            contents.lindex = 0;
+            assert_eq!(data.QueryGetData(&contents), S_OK);
+            let mut medium = data.GetData(&contents).unwrap();
+            assert_eq!(medium.tymed, TYMED_ISTREAM.0 as u32);
+            ReleaseStgMedium(&mut medium);
+        }
+    }
+}
+
+// ---------------- Dedicated OLE STA clipboard host thread ----------------
+
+enum OleCmd {
+    SetFiles {
+        offer: FileOffer,
+        fetcher: Arc<dyn FileFetcher>,
+        reply: mpsc::SyncSender<Result<u32>>,
+    },
+    Clear {
+        reply: mpsc::SyncSender<Result<()>>,
+    },
+}
+
+/// Hosts `OleSetClipboard` on a dedicated STA thread pumping Win32 messages so cross-process COM
+/// paste operations (Explorer, or another process calling `OleGetClipboard`) work smoothly.
+pub struct OleFileClipboard {
+    tid: u32,
+    tx: mpsc::Sender<OleCmd>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+fn publish_file_clipboard(obj: &IDataObject) -> windows::core::Result<()> {
+    for _ in 0..7 {
+        match unsafe { OleSetClipboard(obj) } {
+            Err(e) if e.code() == CLIPBRD_E_CANT_OPEN => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+    unsafe { OleSetClipboard(obj) }
+}
+
+impl OleFileClipboard {
+    pub fn spawn() -> Result<Self> {
+        let (tx, rx) = mpsc::channel::<OleCmd>();
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<u32>>(1);
+
+        let join = std::thread::Builder::new()
+            .name("mist-ole-clip".into())
+            .spawn(move || unsafe {
+                if let Err(e) = OleInitialize(None) {
+                    let _ = ready_tx.send(Err(anyhow!("OleInitialize failed: {e}")));
+                    return;
+                }
+                let mut msg: MSG = std::mem::zeroed();
+                let _ = PeekMessageW(&mut msg, Some(HWND::default()), 0, 0, PM_NOREMOVE);
+                let tid = GetCurrentThreadId();
+                let _ = ready_tx.send(Ok(tid));
+
+                let mut active_obj: Option<IDataObject> = None;
+
+                while GetMessageW(&mut msg, Some(HWND::default()), 0, 0).as_bool() {
+                    if msg.message == WM_APP {
+                        while let Ok(cmd) = rx.try_recv() {
+                            match cmd {
+                                OleCmd::SetFiles { offer, fetcher, reply } => {
+                                    let obj: IDataObject = RemoteFilesDataObject::new(offer, fetcher).into();
+                                    let res = publish_file_clipboard(&obj)
+                                        .map(|_| {
+                                            active_obj = Some(obj);
+                                            GetClipboardSequenceNumber()
+                                        })
+                                        .map_err(|e| anyhow!("OleSetClipboard failed: {e}"));
+                                    let _ = reply.send(res);
+                                }
+                                OleCmd::Clear { reply } => {
+                                    let res = OleSetClipboard(None)
+                                        .map(|_| {
+                                            active_obj = None;
+                                        })
+                                        .map_err(|e| anyhow!("OleSetClipboard(None) failed: {e}"));
+                                    let _ = reply.send(res);
+                                }
+                            }
+                        }
+                    } else {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+
+                if active_obj.take().is_some() {
+                    let _ = OleSetClipboard(None);
+                }
+                OleUninitialize();
+            })
+            .context("failed to spawn OLE clipboard thread")?;
+
+        let tid = ready_rx.recv().map_err(|_| anyhow!("OLE thread exited prematurely"))??;
+        Ok(Self { tid, tx, join: Some(join) })
+    }
+
+    pub fn set_remote_files(&self, offer: FileOffer, fetcher: Arc<dyn FileFetcher>) -> Result<u32> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(OleCmd::SetFiles { offer, fetcher, reply })
+            .map_err(|_| anyhow!("OLE thread gone"))?;
+        unsafe {
+            let _ = PostThreadMessageW(self.tid, WM_APP, Default::default(), Default::default());
+        }
+        rx.recv().map_err(|_| anyhow!("OLE thread dropped reply"))?
+    }
+
+    pub fn clear(&self) -> Result<()> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx.send(OleCmd::Clear { reply }).map_err(|_| anyhow!("OLE thread gone"))?;
+        unsafe {
+            let _ = PostThreadMessageW(self.tid, WM_APP, Default::default(), Default::default());
+        }
+        rx.recv().map_err(|_| anyhow!("OLE thread dropped reply"))?
+    }
+}
+
+impl Drop for OleFileClipboard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = PostThreadMessageW(self.tid, WM_QUIT, Default::default(), Default::default());
+        }
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+// ---------------- Cross-process OLE paste consumer (same COM path as Windows Explorer) ----------------
+
+#[derive(Debug, Clone)]
+pub struct ParsedDescriptor {
+    pub rel_path: String,
+    pub size: u64,
+    pub is_dir: bool,
+}
+
+fn read_descriptors_from_data_object(obj: &IDataObject) -> Result<Vec<ParsedDescriptor>> {
+    unsafe {
+        let fe = FORMATETC {
+            cfFormat: cf_file_descriptor_w(),
+            ptd: std::ptr::null_mut(),
+            dwAspect: DVASPECT_CONTENT.0,
+            lindex: -1,
+            tymed: TYMED_HGLOBAL.0 as u32,
+        };
+        let mut med = obj.GetData(&fe).context("IDataObject::GetData(FileGroupDescriptorW) failed")?;
+        let res = (|| -> Result<Vec<ParsedDescriptor>> {
+            if (med.tymed & (TYMED_HGLOBAL.0 as u32)) == 0 {
+                bail!("unexpected tymed for FileGroupDescriptorW: {}", med.tymed);
+            }
+            let hg = med.u.hGlobal;
+            let sz = GlobalSize(hg);
+            let p = GlobalLock(hg) as *const u8;
+            if p.is_null() {
+                bail!("GlobalLock failed on FileGroupDescriptorW");
+            }
+            let bytes = std::slice::from_raw_parts(p, sz).to_vec();
+            let _ = GlobalUnlock(hg);
+
+            if bytes.len() < 4 {
+                bail!("FileGroupDescriptorW too small");
+            }
+            let count = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
+            let hdr_off = std::mem::offset_of!(FILEGROUPDESCRIPTORW, fgd);
+            let need = hdr_off + count * size_of::<FILEDESCRIPTORW>();
+            if bytes.len() < need {
+                bail!("FileGroupDescriptorW truncated: have {}, need {need}", bytes.len());
+            }
+            let mut out = Vec::with_capacity(count);
+            for i in 0..count {
+                let off = hdr_off + i * size_of::<FILEDESCRIPTORW>();
+                let mut fd: FILEDESCRIPTORW = std::mem::zeroed();
+                std::ptr::copy_nonoverlapping(
+                    bytes[off..].as_ptr(),
+                    (&mut fd as *mut FILEDESCRIPTORW) as *mut u8,
+                    size_of::<FILEDESCRIPTORW>(),
+                );
+                let name_buf = fd.cFileName;
+                let nul = name_buf.iter().position(|&c| c == 0).unwrap_or(name_buf.len());
+                let rel_path = String::from_utf16_lossy(&name_buf[..nul]).replace('\\', "/");
+                let size = ((fd.nFileSizeHigh as u64) << 32) | (fd.nFileSizeLow as u64);
+                let is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+                out.push(ParsedDescriptor { rel_path, size, is_dir });
+            }
+            Ok(out)
+        })();
+        ReleaseStgMedium(&mut med);
+        res
+    }
+}
+
+/// Inspect the virtual file list currently on the Windows clipboard via `OleGetClipboard`
+/// without triggering any file content transfer.
+pub fn inspect_virtual_files_from_clipboard() -> Result<Vec<ParsedDescriptor>> {
+    unsafe {
+        OleInitialize(None).context("OleInitialize failed")?;
+        let res = (|| {
+            let obj = OleGetClipboard().context("OleGetClipboard failed")?;
+            read_descriptors_from_data_object(&obj)
+        })();
+        OleUninitialize();
+        res
+    }
+}
+
+/// Open the first regular file via `CFSTR_FILECONTENTS` (`IStream`), read up to `max_bytes`,
+/// then drop the stream to exercise cancellation mid-transfer.
+pub fn partial_read_and_cancel_first_file(max_bytes: usize) -> Result<usize> {
+    unsafe {
+        OleInitialize(None).context("OleInitialize failed")?;
+        let res = (|| -> Result<usize> {
+            let obj = OleGetClipboard().context("OleGetClipboard failed")?;
+            let list = read_descriptors_from_data_object(&obj)?;
+            let (idx, _) = list
+                .iter()
+                .enumerate()
+                .find(|(_, d)| !d.is_dir && d.size > 0)
+                .ok_or_else(|| anyhow!("no non-empty file in clipboard"))?;
+            let fe = FORMATETC {
+                cfFormat: cf_file_contents(),
+                ptd: std::ptr::null_mut(),
+                dwAspect: DVASPECT_CONTENT.0,
+                lindex: idx as i32,
+                tymed: TYMED_ISTREAM.0 as u32,
+            };
+            let mut med = obj.GetData(&fe).context("GetData(FileContents) failed")?;
+            let read_total = (|| -> Result<usize> {
+                let stm = med
+                    .u
+                    .pstm
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("null IStream"))?;
+                let mut buf = vec![0u8; max_bytes.min(64 * 1024)];
+                let mut total = 0usize;
+                while total < max_bytes {
+                    let want = (max_bytes - total).min(buf.len()) as u32;
+                    let mut got = 0u32;
+                    let hr = stm.Read(buf.as_mut_ptr() as *mut c_void, want, Some(&mut got));
+                    if hr.is_err() {
+                        bail!("IStream::Read failed: {hr:?}");
+                    }
+                    total += got as usize;
+                    if got == 0 {
+                        break;
+                    }
+                }
+                Ok(total)
+            })();
+            ReleaseStgMedium(&mut med);
+            read_total
+        })();
+        OleUninitialize();
+        res
+    }
+}
+
+/// Paste all deferred virtual files from the Windows clipboard into `dest_dir` via `OleGetClipboard`
+/// + `CFSTR_FILEDESCRIPTORW` + `CFSTR_FILECONTENTS` (`IStream`), streaming directly to disk.
+pub fn paste_virtual_files_from_clipboard(dest_dir: &Path) -> Result<Vec<PathBuf>> {
+    std::fs::create_dir_all(dest_dir)?;
+    unsafe {
+        OleInitialize(None).context("OleInitialize failed")?;
+        let res = (|| -> Result<Vec<PathBuf>> {
+            let obj = OleGetClipboard().context("OleGetClipboard failed")?;
+            let list = read_descriptors_from_data_object(&obj)?;
+            let mut written_paths = Vec::with_capacity(list.len());
+            for (idx, desc) in list.iter().enumerate() {
+                let target = safe_join(dest_dir, &desc.rel_path)?;
+                if desc.is_dir {
+                    std::fs::create_dir_all(&target)?;
+                    written_paths.push(target);
+                    continue;
+                }
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let fe = FORMATETC {
+                    cfFormat: cf_file_contents(),
+                    ptd: std::ptr::null_mut(),
+                    dwAspect: DVASPECT_CONTENT.0,
+                    lindex: idx as i32,
+                    tymed: TYMED_ISTREAM.0 as u32,
+                };
+                let mut med = obj
+                    .GetData(&fe)
+                    .with_context(|| format!("GetData(FileContents, idx={idx}) failed"))?;
+                let copy_res = (|| -> Result<()> {
+                    let stm = med
+                        .u
+                        .pstm
+                        .as_ref()
+                        .ok_or_else(|| anyhow!("null IStream for idx={idx}"))?;
+                    let mut f = std::fs::File::create(&target)?;
+                    let mut buf = vec![0u8; 64 * 1024];
+                    loop {
+                        let mut got = 0u32;
+                        let hr = stm.Read(buf.as_mut_ptr() as *mut c_void, buf.len() as u32, Some(&mut got));
+                        if hr.is_err() {
+                            bail!("IStream::Read failed: {hr:?}");
+                        }
+                        if got == 0 {
+                            break;
+                        }
+                        f.write_all(&buf[..got as usize])?;
+                    }
+                    Ok(())
+                })();
+                ReleaseStgMedium(&mut med);
+                copy_res?;
+                written_paths.push(target);
+            }
+            Ok(written_paths)
+        })();
+        OleUninitialize();
+        res
+    }
+}

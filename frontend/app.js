@@ -158,7 +158,9 @@ function releaseActiveSessionModifiers() {
 }
 
 function setModalOpenFlag(open) {
-  invoke?.('set_modal_open', { open: Boolean(open) });
+  state.modalOpen = Boolean(open);
+  invoke?.('set_modal_open', { open: state.modalOpen });
+  if (typeof syncMistEmbedLayout === 'function') syncMistEmbedLayout();
 }
 
 function syncHookToggleUi(sess) {
@@ -347,6 +349,8 @@ function applyAutoResize() {
 }
 
 function scheduleAutoResize(delay = 350) {
+  const activeSess = state.sessions.get(state.activeTabId);
+  if (activeSess) refreshSessionPointerCursor(activeSess);
   clearTimeout(autoResizeTimer);
   autoResizeTimer = setTimeout(applyAutoResize, delay);
 }
@@ -424,6 +428,7 @@ async function loadWorkspace() {
   state.workspaceLoaded = true;
   if (!state.updateUiReady) { state.updateUiReady = true; initUpdateUi(); }
   renderVaultGate();
+  if (typeof refreshMistHostStatus === 'function') refreshMistHostStatus(true);
 }
 
 const wsTextDecoder = new TextDecoder();
@@ -452,8 +457,31 @@ function hashPointerBitmap(w, h, hotX, hotY, rgba) {
   return `${w}x${h}@${hotX},${hotY}:${(hash >>> 0).toString(16)}`;
 }
 
-function buildPointerCssCursor(w, h, hotX, hotY, rgba) {
-  const key = hashPointerBitmap(w, h, hotX, hotY, rgba);
+function getSessionPointerScale(sess) {
+  const dpr = window.devicePixelRatio || 1;
+  if (sess && sess.canvas && sess.fbW > 0 && sess.fbH > 0) {
+    const rect = sess.canvas.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0) {
+      const s = Math.min(rect.width / sess.fbW, rect.height / sess.fbH);
+      if (Number.isFinite(s) && s > 0) return s;
+    }
+  }
+  return 1 / dpr;
+}
+
+function buildPointerCssCursor(w, h, hotX, hotY, rgba, displayScale = 1) {
+  // Remote RDP pointer bitmaps are sized in framebuffer pixels (e.g. 64x64 at 200% Retina DPI).
+  // CSS cursor `url(...)` draws in CSS pixels, so we scale by canvas/framebuffer ratio to match
+  // the remote desktop scale and prevent 2x/4x bloated cursors on macOS Retina & Windows HiDPI.
+  const MAX_CSS_CURSOR = 64;
+  let scale = Math.max(0.35, Math.min(1.0, Number.isFinite(displayScale) && displayScale > 0 ? displayScale : 1));
+  if (w * scale > MAX_CSS_CURSOR || h * scale > MAX_CSS_CURSOR) {
+    scale = Math.min(MAX_CSS_CURSOR / w, MAX_CSS_CURSOR / h);
+  }
+  const outW = Math.max(1, Math.round(w * scale));
+  const outH = Math.max(1, Math.round(h * scale));
+
+  const key = `${hashPointerBitmap(w, h, hotX, hotY, rgba)}->${outW}x${outH}`;
   const cached = pointerCache.get(key);
   if (cached) {
     pointerCache.delete(key);
@@ -476,12 +504,9 @@ function buildPointerCssCursor(w, h, hotX, hotY, rgba) {
   let outHotX = Math.max(0, Math.min(w - 1, hotX));
   let outHotY = Math.max(0, Math.min(h - 1, hotY));
 
-  if (w > 128 || h > 128) {
-    const scale = Math.min(128 / w, 128 / h);
-    const outW = Math.max(1, Math.round(w * scale));
-    const outH = Math.max(1, Math.round(h * scale));
-    outHotX = Math.max(0, Math.min(outW - 1, Math.round(outHotX * scale)));
-    outHotY = Math.max(0, Math.min(outH - 1, Math.round(outHotY * scale)));
+  if (outW !== w || outH !== h) {
+    outHotX = Math.max(0, Math.min(outW - 1, Math.round(outHotX * (outW / w))));
+    outHotY = Math.max(0, Math.min(outH - 1, Math.round(outHotY * (outH / h))));
     if (!pointerScaleCanvas) {
       pointerScaleCanvas = document.createElement('canvas');
       pointerScaleCtx = pointerScaleCanvas.getContext('2d');
@@ -489,6 +514,8 @@ function buildPointerCssCursor(w, h, hotX, hotY, rgba) {
     pointerScaleCanvas.width = outW;
     pointerScaleCanvas.height = outH;
     pointerScaleCtx.clearRect(0, 0, outW, outH);
+    pointerScaleCtx.imageSmoothingEnabled = true;
+    pointerScaleCtx.imageSmoothingQuality = 'high';
     pointerScaleCtx.drawImage(pointerCanvas, 0, 0, outW, outH);
     targetCanvas = pointerScaleCanvas;
   }
@@ -506,6 +533,13 @@ function applySessionCursor(sess, cssCursor) {
   if (sess.lastCursor === cssCursor) return;
   sess.lastCursor = cssCursor;
   sess.canvas.style.cursor = cssCursor;
+}
+
+function refreshSessionPointerCursor(sess) {
+  if (!sess || !sess.lastPointerRaw) return;
+  const p = sess.lastPointerRaw;
+  const css = buildPointerCssCursor(p.w, p.h, p.hotX, p.hotY, p.rgba, getSessionPointerScale(sess));
+  applySessionCursor(sess, css);
 }
 
 function markDirtyRect(sess, x, y, w, h) {
@@ -637,8 +671,10 @@ function connectStreamWs() {
       let off = 3 + sidLen;
       const subkind = view.getUint8(off); off += 1;
       if (subkind === 0) {
+        sess.lastPointerRaw = null;
         applySessionCursor(sess, 'default');
       } else if (subkind === 1) {
+        sess.lastPointerRaw = null;
         applySessionCursor(sess, 'none');
       } else if (subkind === 2) {
         if (off + 8 > buf.byteLength) return;
@@ -648,11 +684,13 @@ function connectStreamWs() {
         const hotY = view.getUint16(off, true); off += 2;
         const expected = pw * ph * 4;
         if (pw === 0 || ph === 0 || off + expected > buf.byteLength) {
+          sess.lastPointerRaw = null;
           applySessionCursor(sess, 'none');
           return;
         }
         const rgba = new Uint8Array(buf, off, expected);
-        const css = buildPointerCssCursor(pw, ph, hotX, hotY, rgba);
+        sess.lastPointerRaw = { w: pw, h: ph, hotX, hotY, rgba: new Uint8Array(rgba) };
+        const css = buildPointerCssCursor(pw, ph, hotX, hotY, rgba, getSessionPointerScale(sess));
         applySessionCursor(sess, css);
       }
     }
@@ -735,6 +773,7 @@ function applyFullscreenUi(fs) {
   document.body.classList.toggle('is-fullscreen', state.isFullscreen);
   $('btnHudFullscreen').classList.toggle('on', state.isFullscreen);
   $('btnHudFullscreen').title = state.isFullscreen ? tr('exitFullscreen') : tr('fullscreen');
+  if (typeof syncMistEmbedLayout === 'function') syncMistEmbedLayout();
 }
 
 async function toggleFullscreen() {
@@ -783,19 +822,22 @@ function renderTabs() {
       const s = state.sessions.get(t.id);
       const cls = s?.state === 'connected' ? '' : s?.state === 'error' ? 'error' : 'connecting';
       dot = `<span class="tab-dot ${cls}"></span>`;
+    } else if (t.type === 'mist_stream') {
+      const ms = typeof mistState !== 'undefined' ? mistState.sessions?.get(t.id) : null;
+      const cls = ms?.state === 'connected' ? '' : ms?.state === 'error' ? 'error' : 'connecting';
+      dot = `<span class="tab-dot ${cls}"></span>`;
     } else {
       dot = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>`;
     }
+    const closable = t.type === 'rdp' || t.type === 'mist_stream';
     return `
       <div class="tab ${t.id === state.activeTabId ? 'active' : ''}" data-tab="${t.id}">
         ${dot}
         <span class="tab-label">${escapeHtml(t.title)}</span>
-        ${t.type === 'rdp' ? `<span class="tab-close" data-close-tab="${t.id}">×</span>` : ''}
+        ${closable ? `<span class="tab-close" data-close-tab="${t.id}">×</span>` : ''}
       </div>
     `;
   }).join('');
-
-
 }
 
 function selectTab(id) {
@@ -808,8 +850,10 @@ function selectTab(id) {
   state.activeTabId = id;
   renderTabs();
 
-  const isHome = id === 'home';
-  if (isHome) {
+  const tab = state.tabs.find((t) => t.id === id);
+  const isHome = !tab || tab.type === 'home';
+  const isMist = tab?.type === 'mist_stream';
+  if (isHome || isMist) {
     ensureExitFullscreen();
   }
   renderVaultGate();
@@ -822,6 +866,13 @@ function selectTab(id) {
     invoke?.('set_canvas_focused', { focused: false });
     invoke?.('set_active_rdp_tab', { sessionId: null });
     syncHookToggleUi(null);
+  } else if (isMist) {
+    invoke?.('set_canvas_focused', { focused: false });
+    invoke?.('set_active_rdp_tab', { sessionId: null });
+    syncHookToggleUi(null);
+    if (typeof renderActiveMistStage === 'function') {
+      renderActiveMistStage(id);
+    }
   } else {
     const sess = state.sessions.get(id);
     if (sess) {
@@ -838,6 +889,7 @@ function selectTab(id) {
       }, 20);
     }
   }
+  if (typeof syncMistEmbedLayout === 'function') syncMistEmbedLayout();
 }
 
 function renderActiveRdpChrome(sess) {
@@ -884,6 +936,18 @@ function renderActiveRdpChrome(sess) {
 }
 
 function initiateHostConnect(host) {
+  if (host.protocol === 'mist_stream' && typeof launchMistConnect === 'function') {
+    launchMistConnect({
+      host_id: host.id && host.id !== 'quick' ? host.id : null,
+      vault_id: host.vault_id || null,
+      target: host.address,
+      password: host.password || null,
+      relay: host.mist_relay || null,
+      label: host.name || host.address,
+      clipboard_enabled: host.clipboard_enabled ?? true
+    });
+    return;
+  }
   const [w, h] = resolveRequestedSize(host.width || 0, host.height || 0);
   const needUser = !host.username;
   const needPwd = !host.has_password;
@@ -983,6 +1047,16 @@ async function launchRdpSession(opts) {
   };
   state.sessions.set(sid, sess);
   state.tabs.push({ id: sid, type: 'rdp', title: opts.title });
+  if (typeof recordRecentSession === 'function') {
+    recordRecentSession({
+      protocol: 'rdp',
+      target: opts.host,
+      port: opts.port || 3389,
+      label: opts.title || opts.host,
+      hostId: opts.host_id || null,
+      vaultId: opts.vault_id || null
+    });
+  }
   selectTab(sid);
 
   await connectSessionTransport(sess, opts.width, opts.height);
@@ -1030,6 +1104,7 @@ async function reconnectSessionInPlace(sess) {
   sess.code = null;
   sess.message = `${sess.params.host}${sess.params.port !== 3389 ? ':' + sess.params.port : ''}`;
   sess.locksSynced = false;
+  sess.lastPointerRaw = null;
   applySessionCursor(sess, 'default');
   renderTabs();
   if (state.activeTabId === sess.id) {
@@ -1107,15 +1182,49 @@ function bindCanvasInput(canvas, sid) {
     sendMouse(sid, x, y, e.button, 'up', 0);
   });
 
+  let wheelAccY = 0;
+  let wheelAccX = 0;
+  let wheelLastTs = 0;
   canvas.addEventListener('wheel', (e) => {
     e.preventDefault();
+    const modeScale = e.deltaMode === 1 ? 33 : (e.deltaMode === 2 ? 300 : 1);
+    const dyPx = (e.deltaY || 0) * modeScale;
+    const dxPx = (e.deltaX || 0) * modeScale;
+    if (dyPx === 0 && dxPx === 0) return;
+
+    const now = performance.now();
+    if (now - wheelLastTs > 250) {
+      wheelAccY = 0;
+      wheelAccX = 0;
+    }
+    wheelLastTs = now;
+
     const [x, y] = mapCoords(e);
-    if (Math.abs(e.deltaY) >= Math.abs(e.deltaX)) {
-      const delta = e.deltaY > 0 ? -120 : 120;
-      sendMouse(sid, x, y, 0, 'wheel', delta);
-    } else if (e.deltaX !== 0) {
-      const delta = e.deltaX > 0 ? 120 : -120;
-      sendMouse(sid, x, y, 0, 'hwheel', delta);
+    // 100 CSS px ~= 120 Windows WHEEL_DELTA units (1 notch).
+    // High-frequency macOS trackpad deltas (1..8 px/frame) accumulate smoothly instead of
+    // firing a full +-120 notch per event; discrete Windows mouse wheels (~100 px) emit +-120 immediately.
+    const UNITS_PER_PX = 1.2;
+    const MIN_EMIT_UNITS = 15;
+    const MAX_STEP_UNITS = 240;
+
+    if (Math.abs(dyPx) >= Math.abs(dxPx)) {
+      const addY = -dyPx * UNITS_PER_PX;
+      if (wheelAccY !== 0 && Math.sign(wheelAccY) !== Math.sign(addY)) wheelAccY = 0;
+      wheelAccY += addY;
+      if (Math.abs(wheelAccY) >= MIN_EMIT_UNITS) {
+        const step = Math.max(-MAX_STEP_UNITS, Math.min(MAX_STEP_UNITS, Math.trunc(wheelAccY)));
+        wheelAccY -= step;
+        if (step !== 0) sendMouse(sid, x, y, 0, 'wheel', step);
+      }
+    } else {
+      const addX = dxPx * UNITS_PER_PX;
+      if (wheelAccX !== 0 && Math.sign(wheelAccX) !== Math.sign(addX)) wheelAccX = 0;
+      wheelAccX += addX;
+      if (Math.abs(wheelAccX) >= MIN_EMIT_UNITS) {
+        const step = Math.max(-MAX_STEP_UNITS, Math.min(MAX_STEP_UNITS, Math.trunc(wheelAccX)));
+        wheelAccX -= step;
+        if (step !== 0) sendMouse(sid, x, y, 0, 'hwheel', step);
+      }
     }
   }, { passive: false });
 
@@ -1255,23 +1364,32 @@ function bindCanvasInput(canvas, sid) {
 
 function wireUiEvents() {
   wireVaultUi();
+  if (typeof wireMistUi === 'function') wireMistUi();
+  const closeAnyTab = (id) => {
+    if (state.sessions.has(id)) {
+      closeRdpTab(id);
+    } else if (typeof closeMistTab === 'function') {
+      closeMistTab(id);
+    }
+  };
   const tabs = $('tabStrip');
   tabs.onclick = (event) => {
     const close = event.target.closest('[data-close-tab]');
     const tab = event.target.closest('[data-tab]');
-    if (close) closeRdpTab(close.dataset.closeTab);
+    if (close) closeAnyTab(close.dataset.closeTab);
     else if (tab) selectTab(tab.dataset.tab);
   };
   const middleTab = (event) => {
     const id = event.target.closest('[data-tab]')?.dataset.tab;
-    return event.button === 1 && state.sessions.has(id) ? id : null;
+    const isClosable = state.sessions.has(id) || (typeof mistState !== 'undefined' && mistState.sessions?.has(id));
+    return event.button === 1 && isClosable ? id : null;
   };
   tabs.onmousedown = (event) => { if (middleTab(event)) event.preventDefault(); };
   tabs.onauxclick = (event) => {
     const id = middleTab(event);
     if (id) {
       event.preventDefault();
-      closeRdpTab(id);
+      closeAnyTab(id);
     }
   };
 
@@ -1469,6 +1587,19 @@ function updateNavPanels() {
 function doQuickConnect() {
   const address = $('quickAddr').value.trim();
   if (!address) { notify(tr('enterHostAddress'), true); return; }
+  const autoMist = typeof isMistDeviceIdInput === 'function' && isMistDeviceIdInput(address);
+  if (autoMist && typeof setQuickProto === 'function' && mistState.quickProto !== 'mist_stream') {
+    setQuickProto('mist_stream', false);
+  }
+  if (autoMist || (typeof mistState !== 'undefined' && mistState.quickProto === 'mist_stream')) {
+    launchMistConnect({
+      target: address,
+      relay: $('quickMistRelay').value.trim(),
+      password: null,
+      label: formatMistDeviceId(address)
+    });
+    return;
+  }
   const portVal = parseInt($('quickPort').value.trim(), 10);
   const port = portVal > 0 && portVal <= 65535 ? portVal : 3389;
   const preset = RESOLUTION_PRESETS.find((p) => p.value === $('quickRes').value);
@@ -1523,8 +1654,15 @@ function openGroupDialog(action) {
 function openHostModal(host) {
   $('hostModalTitle').textContent = host ? tr('editHost') : tr('newHost');
   $('hostId').value = host ? host.id : '';
+  const proto = host?.protocol === 'mist_stream' ? 'mist_stream' : 'rdp';
+  if ($('hostProtocol')) $('hostProtocol').value = proto;
   $('hostName').value = host ? host.name : '';
-  $('hostAddr').value = host ? host.address : '';
+  $('hostAddr').value = host
+    ? (proto === 'mist_stream' && typeof formatMistDeviceId === 'function' ? formatMistDeviceId(host.address) : host.address)
+    : '';
+  if ($('hostMistRelay')) $('hostMistRelay').value = host?.mist_relay || '';
+  if ($('hostMistUnlock')) $('hostMistUnlock').value = '';
+  if ($('hostClearMistUnlock')) $('hostClearMistUnlock').checked = false;
   $('hostPort').value = host && host.port && host.port !== 3389 ? host.port : '';
   const vaults = unlockedVaults();
   const picker = $('hostVault');
@@ -1571,6 +1709,7 @@ function openHostModal(host) {
   $('toggleHostHook').classList.toggle('on', state.hostHook);
   $('toggleHostAudio').classList.toggle('on', state.hostAudio);
 
+  if (typeof syncHostModalProtocol === 'function') syncHostModalProtocol(proto, host);
   $('hostModal').classList.add('open');
   setModalOpenFlag(true);
   $('hostAddr').focus();
@@ -1620,7 +1759,11 @@ async function saveHostModal() {
         clipboard_enabled: state.hostClip,
         keyboard_hook_enabled: state.hostHook,
         audio_enabled: state.hostAudio,
-        shared_folder: sharedFolder
+        shared_folder: sharedFolder,
+        protocol: $('hostProtocol')?.value || 'rdp',
+        mist_relay: $('hostMistRelay')?.value.trim() || '',
+        mist_unlock_secret: $('hostMistUnlock')?.value || null,
+        clear_mist_unlock_secret: Boolean($('hostClearMistUnlock')?.checked)
       }
     });
     applyVaultData(data,vaultId);
@@ -1709,6 +1852,9 @@ window.addEventListener('i18n-changed', () => {
   renderTabs();
   updateAppSecurity({});
   renderVaultWorkspace();
+  if (typeof setQuickProto === 'function') setQuickProto(mistState.quickProto);
+  if (typeof renderMistHostCard === 'function') renderMistHostCard();
+  if (typeof renderRecentSessions === 'function') renderRecentSessions();
   const sess = state.sessions.get(state.activeTabId);
   if (sess) renderActiveRdpChrome(sess);
 });

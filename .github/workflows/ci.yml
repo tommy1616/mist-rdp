@@ -36,6 +36,8 @@ jobs:
         run: node --check frontend/app.js
       - name: Check vault-ui.js syntax
         run: node --check frontend/vault-ui.js
+      - name: Check mist-ui.js syntax
+        run: node --check frontend/mist-ui.js
       - name: Check app-security.js syntax
         run: node --check frontend/app-security.js
       - name: Check i18n and locale keys

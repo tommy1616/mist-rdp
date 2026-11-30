@@ -157,8 +157,13 @@
       <div class="main-pane">
         <!-- Quick Connect Bar -->
         <div class="quick-bar">
+          <div class="proto-toggle" id="quickProtoToggle" role="tablist">
+            <button type="button" class="proto-pill active" data-proto="rdp">RDP</button>
+            <button type="button" class="proto-pill" data-proto="mist_stream">MistStream</button>
+          </div>
           <input data-i18n-placeholder="hostIpDomain" id="quickAddr" class="quick-host" type="text" placeholder="主機 IP / 網域">
-          <span class="quick-sep">:</span>
+          <input data-i18n-placeholder="mistRelayPlaceholder" id="quickMistRelay" class="quick-host hidden" type="text" placeholder="IP 或網域，預設埠 7701">
+          <span class="quick-sep" id="quickSep">:</span>
           <input id="quickPort" class="quick-port" type="number" min="1" max="65535" placeholder="3389">
           <select id="quickRes" class="quick-select"></select>
           <button data-i18n="connect" class="btn btn-primary" id="btnQuickConnect">連線</button>
@@ -166,6 +171,44 @@
 
         <!-- Hosts Panel -->
         <div id="panelHosts" class="panel-stack">
+          <!-- Local Windows MistStream Host Card -->
+          <section class="mist-host-card hidden" id="mistHostCard">
+            <div class="mist-host-head">
+              <div class="mist-host-title-wrap">
+                <strong data-i18n="mistThisPcHost">此電腦（被控端）</strong>
+                <span class="mist-badge muted" id="mistHostStatusBadge">—</span>
+                <span class="tag" id="mistHostPwdTag">家門密碼：未設定</span>
+              </div>
+              <div class="mist-host-svc-actions">
+                <button data-i18n="mistEnableHost" type="button" class="btn btn-sm btn-primary hidden" id="btnMistSvcInstall">啟用被控服務</button>
+                <button data-i18n="mistStartService" type="button" class="btn btn-sm btn-primary hidden" id="btnMistSvcStart">啟動服務</button>
+                <button data-i18n="mistStopService" type="button" class="btn btn-sm hidden" id="btnMistSvcStop">停止服務</button>
+                <button data-i18n="mistHostSettings" type="button" class="btn btn-sm" id="btnMistHostSettings">家門密碼與進階</button>
+              </div>
+            </div>
+            <div class="mist-host-body">
+              <div class="mist-id-group">
+                <code class="mist-id-code" id="mistHostDeviceId">—</code>
+                <button data-i18n="mistCopyId" type="button" class="btn btn-sm" id="btnMistCopyId">複製 ID</button>
+              </div>
+              <div class="mist-policy-wrap">
+                <select id="mistHostPolicy" class="quick-select">
+                  <option data-i18n="mistPolicyBoth" value="consent_or_password">彈窗同意或家門密碼</option>
+                  <option data-i18n="mistPolicyPasswordOnly" value="password_only">僅限家門密碼</option>
+                  <option data-i18n="mistPolicyConsentOnly" value="consent_only">僅彈窗同意（忽略密碼）</option>
+                </select>
+              </div>
+            </div>
+            <div class="mist-active-viewer hidden" id="mistActiveViewerBanner"></div>
+          </section>
+          <!-- Recent Sessions Strip -->
+          <section class="recent-section hidden" id="recentSessionsSection">
+            <div class="recent-head">
+              <span class="recent-title" data-i18n="recentSessions">最近連線</span>
+              <button type="button" class="link-btn recent-clear-btn" id="btnClearRecent" data-i18n="clearRecent">清除紀錄</button>
+            </div>
+            <div class="recent-strip" id="recentSessionsList"></div>
+          </section>
           <div class="section-head">
             <div><div data-i18n="allHosts" class="section-title" id="hostsTitle">全部主機</div><p class="vault-caption" id="hostsCaption"></p></div>
             <div class="host-section-actions">
@@ -312,6 +355,21 @@
         </div>
       </div>
     </section>
+
+    <!-- Active MistStream 120fps Session (native D3D11 viewport embedded on Windows) -->
+    <section class="mist-stage hidden" id="viewMist">
+      <div class="session-overlay" id="mistStageOverlay">
+        <div class="overlay-card" id="mistStageCard">
+          <div class="spinner" id="mistStageSpinner"></div>
+          <h3 id="mistStageTitle">MistStream</h3>
+          <p id="mistStageMsg"></p>
+          <div class="overlay-actions" id="mistStageActions">
+            <button data-i18n="closeTab" type="button" class="btn" id="btnMistStageClose">關閉分頁</button>
+            <button data-i18n="reconnect" type="button" class="btn btn-primary hidden" id="btnMistStageRetry">重新連線</button>
+          </div>
+        </div>
+      </div>
+    </section>
   </main>
 </div>
 
@@ -320,7 +378,19 @@
   <div class="modal">
     <h3 data-i18n="newHost" id="hostModalTitle">新增主機</h3>
     <input type="hidden" id="hostId">
-    <div class="field"><label data-i18n="vault" for="hostVault">保管庫</label><select id="hostVault"></select></div>
+    <div class="field-row">
+      <div class="field" style="flex:1;">
+        <label data-i18n="vault" for="hostVault">保管庫</label>
+        <select id="hostVault"></select>
+      </div>
+      <div class="field" style="flex:1;">
+        <label data-i18n="protocol" for="hostProtocol">連線協定</label>
+        <select id="hostProtocol">
+          <option value="rdp">RDP</option>
+          <option value="mist_stream">MistStream (120fps 4:4:4)</option>
+        </select>
+      </div>
+    </div>
     <div class="field-row">
       <div class="field" style="flex:1.4;">
         <label data-i18n="name" for="hostName">名稱</label>
@@ -333,15 +403,15 @@
     </div>
     <div class="field-row">
       <div class="field" style="flex:2.2;">
-        <label data-i18n="address" for="hostAddr">位址</label>
+        <label data-i18n="address" for="hostAddr" id="hostAddrLabel">位址</label>
         <input data-i18n-placeholder="ipOrDomain" id="hostAddr" class="mono" placeholder="IP 或網域">
       </div>
-      <div class="field" style="flex:0.9;">
+      <div class="field" style="flex:0.9;" id="hostPortWrap">
         <label for="hostPort">Port</label>
         <input id="hostPort" class="mono" type="number" min="1" max="65535" placeholder="3389">
       </div>
     </div>
-    <div class="field-row">
+    <div class="field-row" id="hostRdpResShareRow">
       <div class="field" style="flex:1;">
         <label data-i18n="resolution" for="hostResPreset">解析度</label>
         <select id="hostResPreset"></select>
@@ -366,13 +436,25 @@
       <input data-i18n-placeholder="absolutePathOfA" id="hostSharePath" class="mono" placeholder="本機資料夾絕對路徑">
     </div>
     <div class="field-row">
-      <div class="field" style="flex:1;">
+      <div class="field" style="flex:1;" id="hostUserWrap">
         <label data-i18n="username" for="hostUser">帳號</label>
         <input data-i18n-placeholder="userOrDomainUser" id="hostUser" placeholder="使用者或 DOMAIN\user">
       </div>
       <div class="field" style="flex:1;">
-        <label data-i18n="password" for="hostPwd">密碼</label>
+        <label data-i18n="password" for="hostPwd" id="hostPwdLabel">密碼</label>
         <input id="hostPwd" type="password">
+      </div>
+    </div>
+    <div id="hostMistExtras" class="hidden" style="display:flex; flex-direction:column; gap:10px;">
+      <div class="field">
+        <label data-i18n="mistUnlockLabel" for="hostMistUnlock">Windows 自動解鎖密碼 / PIN（選填）</label>
+        <input data-i18n-placeholder="mistUnlockPlaceholder" id="hostMistUnlock" type="password" placeholder="連入鎖定畫面時自動輸入解鎖">
+        <p data-i18n="mistUnlockCaption" class="vault-caption">僅加密儲存在本機保管庫，絕不寫入被控端硬碟</p>
+        <label class="gate-dav-check hidden" id="hostClearMistUnlockWrap"><input id="hostClearMistUnlock" type="checkbox"> <span data-i18n="mistClearUnlock">清除已存自動解鎖密碼</span></label>
+      </div>
+      <div class="field">
+        <label data-i18n="mistRelayLabel" for="hostMistRelay">自訂中繼伺服器（選填）</label>
+        <input data-i18n-placeholder="mistRelayPlaceholder" id="hostMistRelay" class="mono" placeholder="IP 或網域，預設埠 7701">
       </div>
     </div>
     <div class="switch-grid-2col">
@@ -384,11 +466,11 @@
         <strong data-i18n="shareClipboard">剪貼簿共用</strong>
         <button type="button" class="toggle on" id="toggleHostClip"></button>
       </div>
-      <div class="switch-row compact">
+      <div class="switch-row compact" id="hostHookSwitchWrap">
         <strong data-i18n="captureSystemShortcuts">快捷鍵鎖定</strong>
         <button type="button" class="toggle on" id="toggleHostHook"></button>
       </div>
-      <div class="switch-row compact">
+      <div class="switch-row compact" id="hostAudioSwitchWrap">
         <strong data-i18n="audioRedirection">聲音回傳</strong>
         <button type="button" class="toggle on" id="toggleHostAudio"></button>
       </div>
@@ -477,7 +559,74 @@
   <script src="locales/en.js"></script>
   <script src="i18n.js"></script>
   <script src="app-security.js"></script>
+  <dialog class="group-dialog webdav-dialog" id="mistHostDialog" aria-labelledby="mistHostDialogTitle">
+    <form class="gate-form" id="mistHostForm">
+      <h2 data-i18n="mistHostSettings" id="mistHostDialogTitle">家門密碼與進階</h2>
+      <div class="field">
+        <label data-i18n="mistHomePwdSaved" for="mistDlgPwd">家門密碼</label>
+        <input id="mistDlgPwd" type="password" autocomplete="new-password">
+      </div>
+      <label class="gate-dav-check hidden" id="mistDlgClearPwdWrap"><input id="mistDlgClearPwd" type="checkbox"> <span data-i18n="mistClearHomePwd">清除家門密碼</span></label>
+      <div class="field">
+        <label data-i18n="mistRelayLabel" for="mistDlgRelay">自訂中繼伺服器（選填）</label>
+        <input data-i18n-placeholder="mistRelayPlaceholder" id="mistDlgRelay" class="mono" placeholder="IP 或網域，預設埠 7701">
+      </div>
+      <label class="gate-dav-check"><input id="mistDlgLockOnDisc" type="checkbox"> <span data-i18n="mistLockOnDisconnect">斷線時自動鎖定 Windows</span></label>
+      <label class="gate-dav-check"><input id="mistDlgBlockLocal" type="checkbox"> <span data-i18n="mistBlockLocalInput">遠端操控時鎖定本機鍵鼠</span></label>
+      <label class="gate-dav-check"><input id="mistDlg444" type="checkbox"> <span data-i18n="mistEnable444">啟用 True 4:4:4 高清文字</span></label>
+      <label class="gate-dav-check"><input id="mistDlgVdd" type="checkbox"> <span data-i18n="mistEnableVdd">自動建立 MistVDD 虛擬螢幕</span></label>
+      <div class="field" style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border);">
+        <button data-i18n="mistRegenId" type="button" class="btn btn-sm" id="btnMistDlgRegenId">衝突修復：重新產生 8 碼 ID</button>
+      </div>
+      <p id="mistDlgFeedback" class="gate-feedback" role="status"></p>
+      <div class="gate-actions">
+        <div class="vault-actions">
+          <button data-i18n="cancel" type="button" class="btn" id="btnMistDlgCancel">取消</button>
+          <button data-i18n="mistReinstallService" type="button" class="btn" id="btnMistDlgReinstall">安裝 / 更新服務</button>
+        </div>
+        <button data-i18n="save" type="submit" class="btn btn-primary" id="btnMistDlgSave">儲存</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog class="group-dialog webdav-dialog mist-auth-dialog" id="mistAuthDialog" aria-labelledby="mistAuthTitle">
+    <form class="gate-form" id="mistAuthForm">
+      <div class="mist-auth-head">
+        <div>
+          <h2 id="mistAuthTitle">MistStream</h2>
+          <p class="vault-caption mono" id="mistAuthTarget">—</p>
+        </div>
+        <span class="mist-badge warn" id="mistAuthBadge">連線中</span>
+      </div>
+      <div class="mist-auth-status-row" id="mistAuthWaitRow">
+        <div class="spinner mist-auth-spinner" id="mistAuthSpinner"></div>
+        <div class="mist-auth-status-text">
+          <div id="mistAuthStatusMsg">正在建立安全通道…</div>
+          <div class="vault-caption hidden" id="mistAuthCountdown"></div>
+        </div>
+      </div>
+      <div class="field hidden" id="mistAuthPwdWrap">
+        <label data-i18n="mistAuthPwdLabel" for="mistAuthPwd">家門密碼</label>
+        <input id="mistAuthPwd" type="password" autocomplete="current-password" data-i18n-placeholder="mistAuthPwdPlaceholder" placeholder="請輸入家門密碼，或等待對方點擊允許">
+      </div>
+      <details class="hidden" id="mistAuthUnlockWrap">
+        <summary data-i18n="mistUnlockLabel">Windows 自動解鎖密碼 / PIN（選填）</summary>
+        <div class="field" style="margin-top:6px;">
+          <input id="mistAuthUnlock" type="password" data-i18n-placeholder="mistUnlockPlaceholder" placeholder="連入鎖定畫面時自動輸入解鎖">
+        </div>
+      </details>
+      <label class="gate-dav-check hidden" id="mistAuthRememberWrap">
+        <input id="mistAuthRemember" type="checkbox">
+        <span data-i18n="mistAuthRememberPwd">記住此家門密碼到保管庫</span>
+      </label>
+      <div class="gate-error hidden" id="mistAuthError" role="alert"></div>
+      <div class="gate-actions">
+        <button data-i18n="cancel" type="button" class="btn" id="btnMistAuthCancel">取消</button>
+        <button data-i18n="mistAuthSubmit" type="submit" class="btn btn-primary hidden" id="btnMistAuthSubmit">驗證並連線</button>
+      </div>
+    </form>
+  </dialog>
   <script src="vault-ui.js"></script>
+  <script src="mist-ui.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

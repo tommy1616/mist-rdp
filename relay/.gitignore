@@ -1,0 +1,6 @@
+/target
+/dist
+*.log
+owners.json
+relay-config.json
+*.tmp.*

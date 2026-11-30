@@ -1,0 +1,3268 @@
+//! MistStream Host runtime (Windows):
+//! - Runs both unified `MistRDP.exe` v2 6-digit room mode (`--mist-host-worker` / `--mist-host-service` /
+//!   `--mist-host-install` / `--mist-host-start` / `--mist-host-stop` / `--mist-host-uninstall`)
+//!   AND legacy standalone `mist_host.exe` v1 mode.
+//! - Implements `BI_AUTH` dual authorization (Argon2id Home Password + per-IP rate limiting +
+//!   native Win32 consent popup on active user desktop + View-Only enforcement) and Approach 1
+//!   safe automatic Windows Lock Screen unlock with dark MistVDD privacy screen.
+
+use anyhow::{Context, Result};
+use openh264::OpenH264API;
+use openh264::encoder::{BitRate, Encoder as SwEncoder, EncoderConfig, FrameRate};
+use openh264::formats::{BgraSliceU8, YUVBuffer};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::System::Power::{
+    ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
+};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
+use zeroize::Zeroize;
+
+use crate::avc444::Avc444Splitter;
+use crate::capture::*;
+use crate::host_config::{
+    self, AccessPolicy, ActiveViewerInfo, AuthClientMsg, AuthEvent, AuthRateLimiter, AuthRequest,
+    HostConfig, HostRuntimeStatus, PublicHostConfig, RateLimitKey, ReconnectTokenStore,
+    SessionMeta,
+};
+use crate::keymap::{DecodedKeyAction, HostKeyState};
+use crate::mf_dec::enable_d3d11_multithread;
+use crate::net::*;
+use crate::nvenc::*;
+use crate::vdd::{self, VddSession};
+use crate::win_consent::{self, ConsentCancelToken, ConsentOutcome, ConsentRequest, SpawnedConsent};
+use crate::win_cursor;
+use crate::win_desktop;
+use crate::win_input::{InputCmd, InputInjector};
+use crate::win_privacy::LocalInputBlocker;
+use crate::win_service::{self, WorkerControlEvents, log_timestamp};
+use crate::win_session_bar::{SessionBarEvent, SessionBarHandle};
+use crate::win_unlock;
+
+#[link(name = "winmm")]
+unsafe extern "system" {
+    fn timeBeginPeriod(u_period: u32) -> u32;
+}
+
+macro_rules! hlog {
+    ($($arg:tt)*) => {{
+        println!("[{}] [host] {}", log_timestamp(), format_args!($($arg)*));
+    }};
+}
+
+macro_rules! herr {
+    ($($arg:tt)*) => {{
+        eprintln!("[{}] [host] {}", log_timestamp(), format_args!($($arg)*));
+    }};
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum DisconnectReason {
+    Normal = 0,
+    ReplacedByNewViewer = 1,
+    OtherSessionLogin = 2,
+    LocalTakeover = 3,
+    ServiceStop = 4,
+}
+
+impl DisconnectReason {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::ReplacedByNewViewer,
+            2 => Self::OtherSessionLogin,
+            3 => Self::LocalTakeover,
+            4 => Self::ServiceStop,
+            _ => Self::Normal,
+        }
+    }
+
+    fn quic_code(self) -> u32 {
+        match self {
+            Self::Normal => ERR_NORMAL_CLOSE,
+            Self::ReplacedByNewViewer => ERR_SESSION_REPLACED,
+            Self::OtherSessionLogin => ERR_OTHER_SESSION,
+            Self::LocalTakeover => ERR_LOCAL_TAKEOVER,
+            Self::ServiceStop => ERR_SERVICE_STOP,
+        }
+    }
+
+    fn should_lock_workstation(self) -> bool {
+        matches!(self, Self::Normal | Self::LocalTakeover)
+    }
+}
+
+#[derive(Default)]
+struct InputStats {
+    moves: Vec<u64>,
+    reliable: Vec<u64>,
+    key_events: u64,
+    unicode_chars: u64,
+    stuck_released: u64,
+    keyframe_reqs: u64,
+    resize_reqs: u64,
+}
+
+struct SessionDisplayState {
+    desired_size: Mutex<Option<(u32, u32)>>,
+    resize_gen: AtomicU64,
+    desktop_gen: Arc<AtomicU64>,
+    capture_rect: Mutex<(i32, i32, i32, i32)>,
+    /// `-1` = default/auto (MistVDD or primary), `>= 0` = explicit physical monitor index
+    selected_monitor_idx: AtomicI32,
+    monitor_gen: AtomicU64,
+    active_monitor_index: AtomicU32,
+    active_monitor_count: AtomicU32,
+    monitor_names: Mutex<Vec<String>>,
+    /// `QUALITY_HIGH_444` (0), `QUALITY_BALANCED` (1), `QUALITY_LOW_BW` (2)
+    quality_preset: AtomicI32,
+    quality_gen: AtomicU64,
+    meta_notify: Arc<tokio::sync::Notify>,
+}
+
+impl SessionDisplayState {
+    fn new(initial_444: bool) -> Self {
+        Self {
+            desired_size: Mutex::new(None),
+            resize_gen: AtomicU64::new(0),
+            desktop_gen: Arc::new(AtomicU64::new(0)),
+            capture_rect: Mutex::new((0, 0, 0, 0)),
+            selected_monitor_idx: AtomicI32::new(-1),
+            monitor_gen: AtomicU64::new(0),
+            active_monitor_index: AtomicU32::new(0),
+            active_monitor_count: AtomicU32::new(1),
+            monitor_names: Mutex::new(Vec::new()),
+            quality_preset: AtomicI32::new(if initial_444 {
+                QUALITY_HIGH_444
+            } else {
+                QUALITY_BALANCED
+            }),
+            quality_gen: AtomicU64::new(0),
+            meta_notify: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    fn snapshot_meta(&self, view_only: bool) -> SessionMeta {
+        SessionMeta {
+            monitor_count: self.active_monitor_count.load(Ordering::Acquire).max(1),
+            active_monitor: self.active_monitor_index.load(Ordering::Acquire),
+            monitor_names: self.monitor_names.lock().unwrap().clone(),
+            view_only,
+            quality: self.quality_preset.load(Ordering::Acquire),
+        }
+    }
+}
+
+fn quality_params(preset: i32, base_kbps: u32, base_fps: u32) -> (bool, u32, u32) {
+    match preset {
+        QUALITY_HIGH_444 => (true, base_kbps.max(25_000), base_fps.max(30)),
+        QUALITY_BALANCED => (false, base_kbps.min(14_000).max(8_000), base_fps.min(60).max(30)),
+        _ => (false, 4_000, 30),
+    }
+}
+
+struct CpuStaging {
+    tex: ID3D11Texture2D,
+    src_w: usize,
+    src_h: usize,
+    out_w: usize,
+    out_h: usize,
+    scale2: bool,
+    bgra: Vec<u8>,
+    yuv: YUVBuffer,
+}
+
+impl CpuStaging {
+    fn new(dev: &ID3D11Device, w: u32, h: u32) -> Result<Self> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut tex = None;
+        unsafe {
+            dev.CreateTexture2D(&desc, None, Some(&mut tex))?;
+        }
+        let tex = tex.context("create staging texture")?;
+        let scale2 = w > 1920;
+        let out_w = ((if scale2 { w / 2 } else { w }) & !1).max(2) as usize;
+        let out_h = ((if scale2 { h / 2 } else { h }) & !1).max(2) as usize;
+        Ok(Self {
+            tex,
+            src_w: w as usize,
+            src_h: h as usize,
+            out_w,
+            out_h,
+            scale2,
+            bgra: vec![0u8; out_w * out_h * 4],
+            yuv: YUVBuffer::new(out_w, out_h),
+        })
+    }
+
+    fn copy_from_gpu(&mut self, ctx: &ID3D11DeviceContext, src: &ID3D11Texture2D) -> Result<()> {
+        unsafe {
+            ctx.CopyResource(&self.tex, src);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            ctx.Map(&self.tex, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            let pitch = mapped.RowPitch as usize;
+            let base = mapped.pData as *const u8;
+            if !self.scale2 {
+                let row_bytes = self.out_w * 4;
+                for y in 0..self.out_h {
+                    let s = std::slice::from_raw_parts(base.add(y * pitch), row_bytes);
+                    self.bgra[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(s);
+                }
+            } else {
+                for y in 0..self.out_h {
+                    let sy = (y * 2).min(self.src_h - 1);
+                    let row = std::slice::from_raw_parts(base.add(sy * pitch), self.src_w * 4);
+                    let dst = &mut self.bgra[y * self.out_w * 4..(y + 1) * self.out_w * 4];
+                    for x in 0..self.out_w {
+                        let sx = (x * 2).min(self.src_w - 1);
+                        dst[x * 4..x * 4 + 4].copy_from_slice(&row[sx * 4..sx * 4 + 4]);
+                    }
+                }
+            }
+            ctx.Unmap(&self.tex, 0);
+        }
+        Ok(())
+    }
+
+    fn encode_sw(&mut self, sw: &mut SwEncoder, force_key: bool) -> Result<Vec<u8>> {
+        if force_key {
+            sw.force_intra_frame();
+        }
+        self.yuv
+            .read_bgra8(BgraSliceU8::new(&self.bgra, (self.out_w, self.out_h)));
+        let bs = sw
+            .encode(&self.yuv)
+            .map_err(|e| anyhow::anyhow!("openh264 encode: {e:?}"))?;
+        Ok(bs.to_vec())
+    }
+}
+
+struct CpuSynthetic {
+    w: usize,
+    h: usize,
+    bgra: Vec<u8>,
+    yuv: YUVBuffer,
+    n: u32,
+}
+
+impl CpuSynthetic {
+    fn new(w: u32, h: u32) -> Self {
+        let w = (w & !1).max(2) as usize;
+        let h = (h & !1).max(2) as usize;
+        let mut bgra = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let o = (y * w + x) * 4;
+                bgra[o] = 200;
+                bgra[o + 1] = ((y * 128) / h) as u8 + 100;
+                bgra[o + 2] = ((x * 128) / w) as u8 + 100;
+                bgra[o + 3] = 255;
+            }
+        }
+        Self {
+            w,
+            h,
+            bgra,
+            yuv: YUVBuffer::new(w, h),
+            n: 0,
+        }
+    }
+
+    fn step_and_encode(&mut self, sw: &mut SwEncoder, force_key: bool) -> Result<Vec<u8>> {
+        self.n += 1;
+        let n = self.n as usize;
+        let bw = 320.min(self.w);
+        let bh = 180.min(self.h);
+        let bx = (n * 9) % (self.w - bw).max(1);
+        let by = (n * 5) % (self.h - bh).max(1);
+        for y in 0..bh {
+            for x in 0..bw {
+                let o = ((by + y) * self.w + bx + x) * 4;
+                let v = ((x + n * 3) ^ (y * 2)) as u8;
+                self.bgra[o] = v;
+                self.bgra[o + 1] = v.wrapping_add(80);
+                self.bgra[o + 2] = 0x39;
+            }
+        }
+        if force_key {
+            sw.force_intra_frame();
+        }
+        self.yuv
+            .read_bgra8(BgraSliceU8::new(&self.bgra, (self.w, self.h)));
+        let bs = sw
+            .encode(&self.yuv)
+            .map_err(|e| anyhow::anyhow!("openh264 encode: {e:?}"))?;
+        Ok(bs.to_vec())
+    }
+}
+
+struct AuxEncWorker {
+    req_tx: Option<std::sync::mpsc::SyncSender<(u64, bool)>>,
+    res_rx: std::sync::mpsc::Receiver<Result<Vec<u8>>>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl AuxEncWorker {
+    fn spawn(mut enc: Encoder, reg: Registered) -> Result<Self> {
+        let (req_tx, req_rx) = std::sync::mpsc::sync_channel::<(u64, bool)>(1);
+        let (res_tx, res_rx) = std::sync::mpsc::sync_channel::<Result<Vec<u8>>>(1);
+        let join = std::thread::Builder::new()
+            .name("mist-aux-nvenc".into())
+            .spawn(move || {
+                while let Ok((n, force_key)) = req_rx.recv() {
+                    let out = enc.encode(&reg, n, force_key).map(|(bs, _)| bs);
+                    if res_tx.send(out).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            req_tx: Some(req_tx),
+            res_rx,
+            join: Some(join),
+        })
+    }
+}
+
+impl Drop for AuxEncWorker {
+    fn drop(&mut self) {
+        self.req_tx.take();
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+enum NvencBackend {
+    Avc444 {
+        in_tex: ID3D11Texture2D,
+        in_srv: ID3D11ShaderResourceView,
+        splitter: Avc444Splitter,
+        enc_main: Encoder,
+        reg_main: Registered,
+        aux_worker: AuxEncWorker,
+    },
+    Yuv420 {
+        in_tex: ID3D11Texture2D,
+        enc: Encoder,
+        reg: Registered,
+    },
+}
+
+impl NvencBackend {
+    fn try_new(
+        device: &ID3D11Device,
+        w: u32,
+        h: u32,
+        kbps: u32,
+        fps: u32,
+        prefer_444: bool,
+    ) -> Result<(Self, &'static str)> {
+        let _ = enable_d3d11_multithread(device);
+        let in_tex = create_bgra_texture(device, w, h)?;
+        if prefer_444 && (w & 1) == 0 && (h & 1) == 0 {
+            let try_444 = (|| -> Result<Self> {
+                let in_srv = Avc444Splitter::create_src_srv(device, &in_tex)?;
+                let splitter = Avc444Splitter::new(device, w, h)?;
+                let aux_kbps = (kbps / 2).max(4000);
+                let enc_main =
+                    Encoder::new(device, Settings::low_latency_nv12(Codec::H264, w, h, kbps, fps))?;
+                let enc_aux = Encoder::new(
+                    device,
+                    Settings::low_latency_nv12(Codec::H264, w, h, aux_kbps, fps),
+                )?;
+                let reg_main = enc_main.register_nv12(&splitter.main_nv12)?;
+                let reg_aux = enc_aux.register_nv12(&splitter.aux_nv12)?;
+                let aux_worker = AuxEncWorker::spawn(enc_aux, reg_aux)?;
+                Ok(Self::Avc444 {
+                    in_tex: in_tex.clone(),
+                    in_srv,
+                    splitter,
+                    enc_main,
+                    reg_main,
+                    aux_worker,
+                })
+            })();
+            match try_444 {
+                Ok(b) => return Ok((b, "AVC444v2 4:4:4 Parallel-NVENC P4 VBR BT.709")),
+                Err(e) => herr!("AVC444 init failed ({e}), falling back to 4:2:0 NVENC"),
+            }
+        }
+        let mut st = Settings::low_latency(Codec::H264, w, h);
+        st.bitrate_kbps = kbps;
+        st.fps = fps;
+        let enc = Encoder::new(device, st)?;
+        let reg = enc.register(&in_tex)?;
+        Ok((Self::Yuv420 { in_tex, enc, reg }, "H.264 4:2:0 P4 VBR BT.709"))
+    }
+
+    fn input_texture(&self) -> &ID3D11Texture2D {
+        match self {
+            Self::Avc444 { in_tex, .. } | Self::Yuv420 { in_tex, .. } => in_tex,
+        }
+    }
+
+    fn encode_packet(
+        &mut self,
+        ctx: &ID3D11DeviceContext,
+        n: u64,
+        t_cap: u64,
+        force_key: bool,
+    ) -> Result<Vec<u8>> {
+        match self {
+            Self::Avc444 {
+                in_srv,
+                splitter,
+                enc_main,
+                reg_main,
+                aux_worker,
+                ..
+            } => {
+                splitter.split(ctx, in_srv);
+                unsafe {
+                    ctx.Flush();
+                }
+                if let Some(ref tx) = aux_worker.req_tx {
+                    tx.send((n, force_key))
+                        .map_err(|_| anyhow::anyhow!("aux nvenc worker gone"))?;
+                }
+                let main_res = enc_main.encode(reg_main, n, force_key);
+                let aux_res = aux_worker
+                    .res_rx
+                    .recv()
+                    .map_err(|_| anyhow::anyhow!("aux nvenc worker stopped"))?;
+                let (bs_main, _) = main_res?;
+                let bs_aux = aux_res?;
+                Ok(pack_avc444(n, t_cap, now_us(), force_key, &bs_main, &bs_aux))
+            }
+            Self::Yuv420 { enc, reg, .. } => {
+                let (d, _) = enc.encode(reg, n, force_key)?;
+                Ok(pack(n, t_cap, now_us(), force_key, &d))
+            }
+        }
+    }
+}
+
+fn new_sw_encoder(kbps: u32, fps: u32) -> Result<SwEncoder> {
+    let cfg = EncoderConfig::new()
+        .bitrate(BitRate::from_bps(kbps.saturating_mul(1000)))
+        .max_frame_rate(FrameRate::from_hz(fps as f32))
+        .skip_frames(false);
+    SwEncoder::with_api_config(OpenH264API::from_source(), cfg)
+        .map_err(|e| anyhow::anyhow!("openh264 init: {e:?}"))
+}
+
+#[derive(Clone)]
+struct HostCfg {
+    w: u32,
+    h: u32,
+    kbps: u32,
+    fps: u32,
+    secs: u64,
+    keyint_secs: u64,
+    force_synthetic: bool,
+    force_sw: bool,
+    enable_444: bool,
+    view_only: bool,
+    enable_clip: bool,
+    enable_cursor: bool,
+    no_vdd: bool,
+    lock_on_disconnect: bool,
+    block_local_input: bool,
+    local_takeover: bool,
+    kick_existing: bool,
+}
+
+fn should_force_key(n: u64, fps: u32, keyint_secs: u64, req: &AtomicBool) -> bool {
+    if n == 0 || req.swap(false, Ordering::AcqRel) {
+        return true;
+    }
+    if keyint_secs > 0 {
+        let interval = (fps as u64).max(1) * keyint_secs;
+        return n % interval == 0;
+    }
+    false
+}
+
+fn run_capture_encode_loop(
+    cfg: HostCfg,
+    stop: Arc<AtomicBool>,
+    key_req: Arc<AtomicBool>,
+    disp: Arc<SessionDisplayState>,
+    tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    preopened_vdd: Option<VddSession>,
+) -> Result<()> {
+    let min_interval = Duration::from_micros(1_000_000 / cfg.fps.max(1) as u64);
+    let keepalive_interval = Duration::from_millis(250);
+    let start = Instant::now();
+    let mut n = 0u64;
+
+    let still_running = |stop: &AtomicBool| -> bool {
+        !stop.load(Ordering::Relaxed)
+            && (cfg.secs == 0 || start.elapsed() < Duration::from_secs(cfg.secs))
+    };
+
+    if !cfg.force_synthetic {
+        let mut active_desktop_name =
+            win_desktop::current_thread_desktop_name().unwrap_or_else(|| "Default".into());
+        if let Ok(Some(switched)) = win_desktop::sync_thread_to_input_desktop() {
+            hlog!("capture thread attached to desktop '{switched}'");
+            active_desktop_name = switched;
+            disp.desktop_gen.fetch_add(1, Ordering::AcqRel);
+        }
+
+        let vdd_session: Option<VddSession> = if let Some(existing) = preopened_vdd {
+            Some(existing)
+        } else if !cfg.no_vdd && vdd::is_installed() {
+            let wait_until = Instant::now() + Duration::from_millis(350);
+            while still_running(&stop)
+                && disp.desired_size.lock().unwrap().is_none()
+                && Instant::now() < wait_until
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            match VddSession::open() {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    herr!("MistVDD open failed ({e:#}), using physical monitor");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut applied_resize_gen = u64::MAX;
+        let mut applied_monitor_gen: u64;
+        let mut applied_quality_gen: u64;
+        let mut vdd_device_name: Option<String> = None;
+        let mut vdd_dxgi_miss = 0u32;
+        let mut dxgi_fail_streak = 0u32;
+
+        while still_running(&stop) {
+            if let Ok(Some(new_desk)) = win_desktop::sync_thread_to_input_desktop() {
+                let was_secure = win_desktop::is_secure_desktop_name(&active_desktop_name);
+                let now_secure = win_desktop::is_secure_desktop_name(&new_desk);
+                hlog!("capture desktop switched: '{active_desktop_name}' -> '{new_desk}'");
+                active_desktop_name = new_desk;
+                disp.desktop_gen.fetch_add(1, Ordering::AcqRel);
+                dxgi_fail_streak = 0;
+                if was_secure && !now_secure && vdd_session.is_some() {
+                    disp.resize_gen.fetch_add(1, Ordering::AcqRel);
+                }
+            }
+
+            let on_secure = win_desktop::is_secure_desktop_name(&active_desktop_name);
+
+            if let Some(ref vdd) = vdd_session {
+                let cur_gen = disp.resize_gen.load(Ordering::Acquire);
+                if vdd_device_name.is_none() || cur_gen != applied_resize_gen {
+                    let (req_w, req_h) = disp
+                        .desired_size
+                        .lock()
+                        .unwrap()
+                        .unwrap_or((cfg.w, cfg.h));
+                    match vdd.apply_mode(req_w, req_h, cfg.fps) {
+                        Ok(target) => {
+                            hlog!(
+                                "MistVDD active: {} ({}x{}@{}Hz, gen={})",
+                                target.device_name,
+                                target.width,
+                                target.height,
+                                target.refresh_hz,
+                                target.generation
+                            );
+                            vdd_device_name = Some(target.device_name);
+                            applied_resize_gen = cur_gen;
+                            vdd_dxgi_miss = 0;
+                        }
+                        Err(e) => {
+                            herr!(
+                                "MistVDD apply_mode({req_w}x{req_h}) failed ({e:#}), falling back to primary monitor"
+                            );
+                            vdd_device_name = None;
+                            applied_resize_gen = cur_gen;
+                        }
+                    }
+                }
+            }
+
+            let cur_mon_gen = disp.monitor_gen.load(Ordering::Acquire);
+            let cur_qual_gen = disp.quality_gen.load(Ordering::Acquire);
+            applied_monitor_gen = cur_mon_gen;
+            applied_quality_gen = cur_qual_gen;
+
+            let monitors = list_monitors();
+            let mon_count = (monitors.len() as u32).max(1);
+            let sel_mon = disp.selected_monitor_idx.load(Ordering::Acquire);
+            let explicit_dev: Option<String> = if sel_mon >= 0 && !monitors.is_empty() {
+                let idx = (sel_mon as usize) % monitors.len();
+                Some(monitors[idx].device_name.clone())
+            } else {
+                None
+            };
+
+            let want_dev_owned: Option<String> = if let Some(ed) = explicit_dev {
+                Some(ed)
+            } else if vdd_dxgi_miss < 6 {
+                vdd_device_name.clone()
+            } else {
+                None
+            };
+            let want_dev = want_dev_owned.as_deref();
+            let cap_res = Capture::new_for_device(want_dev, None).or_else(|e| {
+                if want_dev.is_some() {
+                    vdd_dxgi_miss += 1;
+                    if vdd_dxgi_miss >= 6 || sel_mon >= 0 {
+                        herr!(
+                            "DXGI could not attach to requested output ({e}), falling back to primary display"
+                        );
+                        return Capture::new(None);
+                    }
+                }
+                Err(e)
+            });
+
+            let preset = disp.quality_preset.load(Ordering::Acquire);
+            let (eff_444, eff_kbps, eff_fps) = quality_params(preset, cfg.kbps, cfg.fps);
+            let eff_min_interval = Duration::from_micros(1_000_000 / eff_fps.max(1) as u64);
+
+            match cap_res {
+                Ok(mut cap) => {
+                    dxgi_fail_streak = 0;
+                    *disp.capture_rect.lock().unwrap() = cap.desktop_rect;
+                    let active_idx = monitors
+                        .iter()
+                        .position(|m| m.device_name.eq_ignore_ascii_case(&cap.output_name))
+                        .unwrap_or(0) as u32;
+                    disp.active_monitor_count.store(mon_count, Ordering::Release);
+                    disp.active_monitor_index.store(active_idx, Ordering::Release);
+                    *disp.monitor_names.lock().unwrap() = monitors
+                        .iter()
+                        .map(|m| format!("{} ({}x{})", m.device_name, m.width, m.height))
+                        .collect();
+                    disp.meta_notify.notify_waiters();
+
+                    key_req.store(true, Ordering::Release);
+                    hlog!(
+                        "capture: DXGI Desktop Duplication ({}x{} on {} / {}, mon {}/{}, desktop={}, rect={:?})",
+                        cap.width,
+                        cap.height,
+                        cap.output_name,
+                        cap.adapter_name,
+                        active_idx + 1,
+                        mon_count,
+                        active_desktop_name,
+                        cap.desktop_rect
+                    );
+                    let can_nvenc =
+                        !cfg.force_sw && cap.adapter_name.to_lowercase().contains("nvidia");
+                    let nvenc = if can_nvenc {
+                        match NvencBackend::try_new(
+                            &cap.device,
+                            cap.width,
+                            cap.height,
+                            eff_kbps,
+                            eff_fps,
+                            eff_444,
+                        ) {
+                            Ok((backend, label)) => {
+                                hlog!(
+                                    "encoder: NVENC {label} ({}x{}, {} kbps, {} fps, preset={}, keyint={}s)",
+                                    cap.width,
+                                    cap.height,
+                                    eff_kbps,
+                                    eff_fps,
+                                    preset,
+                                    cfg.keyint_secs
+                                );
+                                Some(backend)
+                            }
+                            Err(e) => {
+                                herr!("NVENC unavailable ({e}), falling back to OpenH264 software encoder");
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+
+                    let mut last_desk_check = Instant::now();
+                    if let Some(mut backend) = nvenc {
+                        let mut have_frame = false;
+                        let mut dirty = false;
+                        let mut last_sent = Instant::now() - Duration::from_secs(1);
+                        let mut next_send_at = Instant::now();
+                        while still_running(&stop) {
+                            if (vdd_session.is_some()
+                                && disp.selected_monitor_idx.load(Ordering::Acquire) < 0
+                                && disp.resize_gen.load(Ordering::Acquire) != applied_resize_gen)
+                                || disp.monitor_gen.load(Ordering::Acquire) != applied_monitor_gen
+                                || disp.quality_gen.load(Ordering::Acquire) != applied_quality_gen
+                            {
+                                hlog!("display/monitor/quality change requested, reconfiguring...");
+                                break;
+                            }
+                            if last_desk_check.elapsed() >= Duration::from_millis(120) {
+                                last_desk_check = Instant::now();
+                                if let Some(cur_in) = win_desktop::query_input_desktop_name() {
+                                    if !cur_in.eq_ignore_ascii_case(&active_desktop_name) {
+                                        hlog!("input desktop changed ({active_desktop_name} -> {cur_in}), re-attaching capture");
+                                        break;
+                                    }
+                                }
+                            }
+                            let now = Instant::now();
+                            let key_pending = key_req.load(Ordering::Acquire);
+                            let wait_ms = if !have_frame {
+                                100
+                            } else if dirty || key_pending {
+                                if key_pending || now >= next_send_at {
+                                    0
+                                } else {
+                                    let rem_us = next_send_at.duration_since(now).as_micros();
+                                    if rem_us >= 1500 {
+                                        (rem_us / 1000) as u32
+                                    } else {
+                                        0
+                                    }
+                                }
+                            } else {
+                                8
+                            };
+
+                            match cap.next_frame(wait_ms) {
+                                Ok(Some(f)) => {
+                                    if f.present_qpc != 0 || !have_frame {
+                                        unsafe {
+                                            cap.ctx.CopyResource(backend.input_texture(), &f.tex);
+                                        }
+                                        have_frame = true;
+                                        dirty = true;
+                                    }
+                                    cap.release_frame();
+                                }
+                                Ok(None) => {}
+                                Err(e) => {
+                                    herr!("DXGI desktop changed/lost ({e}), re-acquiring...");
+                                    break;
+                                }
+                            }
+
+                            if !have_frame {
+                                continue;
+                            }
+                            let now = Instant::now();
+                            let need_key = key_req.load(Ordering::Acquire);
+                            let need_keepalive =
+                                now.duration_since(last_sent) >= keepalive_interval;
+                            if !dirty && !need_key && !need_keepalive {
+                                continue;
+                            }
+                            if !need_key && now < next_send_at {
+                                if next_send_at.duration_since(now) < Duration::from_micros(1500) {
+                                    std::thread::yield_now();
+                                }
+                                continue;
+                            }
+                            if let Ok(permit) = tx.try_reserve() {
+                                let t_cap = now_us();
+                                let force_key =
+                                    should_force_key(n, eff_fps, cfg.keyint_secs, &key_req);
+                                match backend.encode_packet(&cap.ctx, n, t_cap, force_key) {
+                                    Ok(pkt) => {
+                                        permit.send(pkt);
+                                        dirty = false;
+                                        let sent_now = Instant::now();
+                                        last_sent = sent_now;
+                                        next_send_at = if sent_now > next_send_at + eff_min_interval * 2
+                                        {
+                                            sent_now + eff_min_interval
+                                        } else {
+                                            next_send_at + eff_min_interval
+                                        };
+                                        n += 1;
+                                    }
+                                    Err(e) => {
+                                        herr!("NVENC error ({e}), re-acquiring capture/encoder...");
+                                        break;
+                                    }
+                                }
+                            } else {
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                        }
+                    } else {
+                        let mut staging = CpuStaging::new(&cap.device, cap.width, cap.height)?;
+                        let mut sw = new_sw_encoder(eff_kbps, eff_fps)?;
+                        hlog!(
+                            "encoder: OpenH264 software H.264 ({}x{} -> {}x{}, {} kbps, {} fps, preset={}, keyint={}s)",
+                            cap.width,
+                            cap.height,
+                            staging.out_w,
+                            staging.out_h,
+                            eff_kbps,
+                            eff_fps,
+                            preset,
+                            cfg.keyint_secs
+                        );
+                        let mut have_frame = false;
+                        let mut dirty = false;
+                        let mut last_sent = Instant::now() - Duration::from_secs(1);
+                        let mut next_send_at = Instant::now();
+                        while still_running(&stop) {
+                            if (vdd_session.is_some()
+                                && disp.selected_monitor_idx.load(Ordering::Acquire) < 0
+                                && disp.resize_gen.load(Ordering::Acquire) != applied_resize_gen)
+                                || disp.monitor_gen.load(Ordering::Acquire) != applied_monitor_gen
+                                || disp.quality_gen.load(Ordering::Acquire) != applied_quality_gen
+                            {
+                                hlog!("display/monitor/quality change requested, reconfiguring...");
+                                break;
+                            }
+                            if last_desk_check.elapsed() >= Duration::from_millis(120) {
+                                last_desk_check = Instant::now();
+                                if let Some(cur_in) = win_desktop::query_input_desktop_name() {
+                                    if !cur_in.eq_ignore_ascii_case(&active_desktop_name) {
+                                        break;
+                                    }
+                                }
+                            }
+                            let now = Instant::now();
+                            let key_pending = key_req.load(Ordering::Acquire);
+                            let wait_ms = if !have_frame {
+                                100
+                            } else if dirty || key_pending {
+                                if key_pending || now >= next_send_at {
+                                    0
+                                } else {
+                                    let rem_us = next_send_at.duration_since(now).as_micros();
+                                    if rem_us >= 1500 {
+                                        (rem_us / 1000) as u32
+                                    } else {
+                                        0
+                                    }
+                                }
+                            } else {
+                                8
+                            };
+                            match cap.next_frame(wait_ms) {
+                                Ok(Some(f)) => {
+                                    if f.present_qpc != 0 || !have_frame {
+                                        staging.copy_from_gpu(&cap.ctx, &f.tex)?;
+                                        have_frame = true;
+                                        dirty = true;
+                                    }
+                                    cap.release_frame();
+                                }
+                                Ok(None) => {}
+                                Err(e) => {
+                                    herr!("DXGI desktop changed/lost ({e}), re-acquiring...");
+                                    break;
+                                }
+                            }
+                            if !have_frame {
+                                continue;
+                            }
+                            let now = Instant::now();
+                            let need_key = key_req.load(Ordering::Acquire);
+                            let need_keepalive =
+                                now.duration_since(last_sent) >= keepalive_interval;
+                            if !dirty && !need_key && !need_keepalive {
+                                continue;
+                            }
+                            if !need_key && now < next_send_at {
+                                continue;
+                            }
+                            if let Ok(permit) = tx.try_reserve() {
+                                let t_cap = now_us();
+                                let force_key =
+                                    should_force_key(n, eff_fps, cfg.keyint_secs, &key_req);
+                                let d = staging.encode_sw(&mut sw, force_key)?;
+                                if !d.is_empty() {
+                                    let pkt = pack(n, t_cap, now_us(), force_key, &d);
+                                    permit.send(pkt);
+                                    dirty = false;
+                                    let sent_now = Instant::now();
+                                    last_sent = sent_now;
+                                    next_send_at = (next_send_at + eff_min_interval).max(sent_now);
+                                    n += 1;
+                                }
+                            } else {
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                        }
+                    }
+                    if still_running(&stop) {
+                        std::thread::sleep(Duration::from_millis(60));
+                    }
+                }
+                Err(e) => {
+                    dxgi_fail_streak += 1;
+                    if dxgi_fail_streak == 1 || dxgi_fail_streak % 20 == 0 {
+                        herr!(
+                            "DXGI unavailable on '{active_desktop_name}' ({e}), waiting/retrying (attempt {dxgi_fail_streak})..."
+                        );
+                    }
+                    let gdi_threshold = if on_secure { 2 } else { 4 };
+                    if dxgi_fail_streak >= gdi_threshold {
+                        if let Ok(mut gdi) = GdiCapture::new() {
+                            *disp.capture_rect.lock().unwrap() = gdi.desktop_rect;
+                            key_req.store(true, Ordering::Release);
+                            hlog!(
+                                "capture: GDI BitBlt fallback ({}x{}, desktop={active_desktop_name})",
+                                gdi.width,
+                                gdi.height
+                            );
+                            let nv_gdi = if !cfg.force_sw {
+                                create_device("NVIDIA").ok().and_then(|(dev, ctx, name)| {
+                                    let (backend, label) = NvencBackend::try_new(
+                                        &dev,
+                                        gdi.width,
+                                        gdi.height,
+                                        cfg.kbps,
+                                        cfg.fps,
+                                        cfg.enable_444,
+                                    )
+                                    .ok()?;
+                                    hlog!(
+                                        "encoder: GDI + NVENC {label} on {name} ({}x{}, {} kbps, {} fps)",
+                                        gdi.width,
+                                        gdi.height,
+                                        cfg.kbps,
+                                        cfg.fps
+                                    );
+                                    Some((ctx, backend))
+                                })
+                            } else {
+                                None
+                            };
+                            let mut next = Instant::now();
+                            let mut last_dxgi_probe = Instant::now();
+                            let mut last_desk_check = Instant::now();
+                            if let Some((ctx, mut backend)) = nv_gdi {
+                                while still_running(&stop) {
+                                    if vdd_session.is_some()
+                                        && disp.resize_gen.load(Ordering::Acquire)
+                                            != applied_resize_gen
+                                    {
+                                        break;
+                                    }
+                                    if last_desk_check.elapsed() >= Duration::from_millis(120) {
+                                        last_desk_check = Instant::now();
+                                        if let Some(cur_in) =
+                                            win_desktop::query_input_desktop_name()
+                                        {
+                                            if !cur_in.eq_ignore_ascii_case(&active_desktop_name) {
+                                                hlog!("GDI loop saw desktop switch ({active_desktop_name} -> {cur_in}), upgrading to DXGI");
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if gdi.capture().is_err() {
+                                        break;
+                                    }
+                                    if let Ok(permit) = tx.try_reserve() {
+                                        let t_cap = now_us();
+                                        gdi.upload_to_texture(&ctx, backend.input_texture());
+                                        let force_key = should_force_key(
+                                            n,
+                                            cfg.fps,
+                                            cfg.keyint_secs,
+                                            &key_req,
+                                        );
+                                        let pkt =
+                                            backend.encode_packet(&ctx, n, t_cap, force_key)?;
+                                        permit.send(pkt);
+                                        n += 1;
+                                    }
+                                    if last_dxgi_probe.elapsed() >= Duration::from_secs(2) {
+                                        last_dxgi_probe = Instant::now();
+                                        if Capture::new_for_device(
+                                            vdd_device_name.as_deref(),
+                                            None,
+                                        )
+                                        .or_else(|_| Capture::new(None))
+                                        .is_ok()
+                                        {
+                                            hlog!("DXGI became available again, upgrading from GDI!");
+                                            break;
+                                        }
+                                    }
+                                    next += min_interval;
+                                    let now = Instant::now();
+                                    if next > now {
+                                        std::thread::sleep(next - now);
+                                    } else {
+                                        next = now;
+                                    }
+                                }
+                            } else {
+                                let src_w = gdi.width as usize;
+                                let src_h = gdi.height as usize;
+                                let scale2 = gdi.width > 1920;
+                                let out_w = ((if scale2 { gdi.width / 2 } else { gdi.width }) & !1)
+                                    .max(2) as usize;
+                                let out_h =
+                                    ((if scale2 { gdi.height / 2 } else { gdi.height }) & !1)
+                                        .max(2) as usize;
+                                let mut scaled = if scale2 {
+                                    vec![0u8; out_w * out_h * 4]
+                                } else {
+                                    Vec::new()
+                                };
+                                let mut yuv = YUVBuffer::new(out_w, out_h);
+                                let mut sw = new_sw_encoder(cfg.kbps, cfg.fps)?;
+                                while still_running(&stop) {
+                                    if vdd_session.is_some()
+                                        && disp.resize_gen.load(Ordering::Acquire)
+                                            != applied_resize_gen
+                                    {
+                                        break;
+                                    }
+                                    if last_desk_check.elapsed() >= Duration::from_millis(120) {
+                                        last_desk_check = Instant::now();
+                                        if let Some(cur_in) =
+                                            win_desktop::query_input_desktop_name()
+                                        {
+                                            if !cur_in.eq_ignore_ascii_case(&active_desktop_name) {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if gdi.capture().is_err() {
+                                        break;
+                                    }
+                                    if let Ok(permit) = tx.try_reserve() {
+                                        let t_cap = now_us();
+                                        let raw = gdi.bgra_bytes();
+                                        let bgra_ref: &[u8] = if !scale2 {
+                                            raw
+                                        } else {
+                                            for y in 0..out_h {
+                                                let sy = (y * 2).min(src_h - 1);
+                                                let row =
+                                                    &raw[sy * src_w * 4..(sy + 1) * src_w * 4];
+                                                let dst = &mut scaled
+                                                    [y * out_w * 4..(y + 1) * out_w * 4];
+                                                for x in 0..out_w {
+                                                    let sx = (x * 2).min(src_w - 1);
+                                                    dst[x * 4..x * 4 + 4].copy_from_slice(
+                                                        &row[sx * 4..sx * 4 + 4],
+                                                    );
+                                                }
+                                            }
+                                            &scaled
+                                        };
+                                        let force_key = should_force_key(
+                                            n,
+                                            cfg.fps,
+                                            cfg.keyint_secs,
+                                            &key_req,
+                                        );
+                                        if force_key {
+                                            sw.force_intra_frame();
+                                        }
+                                        yuv.read_bgra8(BgraSliceU8::new(bgra_ref, (out_w, out_h)));
+                                        let bs = sw
+                                            .encode(&yuv)
+                                            .map_err(|e| anyhow::anyhow!("openh264 encode: {e:?}"))?;
+                                        let d = bs.to_vec();
+                                        if !d.is_empty() {
+                                            permit.send(pack(n, t_cap, now_us(), force_key, &d));
+                                            n += 1;
+                                        }
+                                    }
+                                    if last_dxgi_probe.elapsed() >= Duration::from_secs(2) {
+                                        last_dxgi_probe = Instant::now();
+                                        if Capture::new_for_device(
+                                            vdd_device_name.as_deref(),
+                                            None,
+                                        )
+                                        .or_else(|_| Capture::new(None))
+                                        .is_ok()
+                                        {
+                                            hlog!("DXGI became available again, upgrading from GDI!");
+                                            break;
+                                        }
+                                    }
+                                    next += min_interval;
+                                    let now = Instant::now();
+                                    if next > now {
+                                        std::thread::sleep(next - now);
+                                    } else {
+                                        next = now;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(if on_secure { 80 } else { 200 }));
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    // Synthetic benchmark mode (--synthetic)
+    let mut next = Instant::now();
+    let nv_synth = if !cfg.force_sw {
+        create_device("NVIDIA").ok().and_then(|(dev, ctx, name)| {
+            let src = Synthetic::new(dev.clone(), ctx.clone(), cfg.w, cfg.h).ok()?;
+            let (backend, label) =
+                NvencBackend::try_new(&dev, cfg.w, cfg.h, cfg.kbps, cfg.fps, cfg.enable_444).ok()?;
+            hlog!(
+                "synthetic + NVENC {label} on {name} ({}x{}, {} kbps, {} fps, keyint={}s)",
+                cfg.w,
+                cfg.h,
+                cfg.kbps,
+                cfg.fps,
+                cfg.keyint_secs
+            );
+            Some((ctx, src, backend))
+        })
+    } else {
+        None
+    };
+
+    if let Some((ctx, mut src, mut backend)) = nv_synth {
+        while still_running(&stop) {
+            if let Ok(permit) = tx.try_reserve() {
+                let t_cap = now_us();
+                src.step();
+                unsafe {
+                    ctx.CopyResource(backend.input_texture(), &src.tex);
+                }
+                let force_key = should_force_key(n, cfg.fps, cfg.keyint_secs, &key_req);
+                let pkt = backend.encode_packet(&ctx, n, t_cap, force_key)?;
+                permit.send(pkt);
+                n += 1;
+            }
+            next += min_interval;
+            let now = Instant::now();
+            if next > now {
+                let rem = next - now;
+                if rem >= Duration::from_micros(1500) {
+                    std::thread::sleep(rem - Duration::from_micros(500));
+                }
+                while Instant::now() < next {
+                    std::thread::yield_now();
+                }
+            } else {
+                next = now;
+            }
+        }
+    } else {
+        let mut src = CpuSynthetic::new(cfg.w, cfg.h);
+        let mut sw = new_sw_encoder(cfg.kbps, cfg.fps)?;
+        hlog!(
+            "synthetic + OpenH264 CPU ({}x{}, {} kbps, {} fps, keyint={}s)",
+            src.w,
+            src.h,
+            cfg.kbps,
+            cfg.fps,
+            cfg.keyint_secs
+        );
+        while still_running(&stop) {
+            if let Ok(permit) = tx.try_reserve() {
+                let t_cap = now_us();
+                let force_key = should_force_key(n, cfg.fps, cfg.keyint_secs, &key_req);
+                let d = src.step_and_encode(&mut sw, force_key)?;
+                if !d.is_empty() {
+                    let pkt = pack(n, t_cap, now_us(), force_key, &d);
+                    permit.send(pkt);
+                    n += 1;
+                }
+            }
+            next += min_interval;
+            let now = Instant::now();
+            if next > now {
+                std::thread::sleep(next - now);
+            } else {
+                next = now;
+            }
+        }
+    }
+    Ok(())
+}
+
+// =============================================================================
+// Authorization decision engine (pure & unit-testable)
+// =============================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AuthPrecheck {
+    /// Password verified! Immediately authorized (full control).
+    ApprovedByPassword,
+    /// Must prompt local user via consent popup.
+    NeedsConsentPopup,
+    /// Immediately denied with code + user-facing Traditional Chinese message.
+    Denied { code: &'static str, message: String },
+}
+
+/// Evaluate `AccessPolicy`, Home Password (Argon2id), and per-peer rate limiter BEFORE touching UI.
+pub fn evaluate_auth_precheck<K: Into<RateLimitKey>>(
+    cfg: &HostConfig,
+    rate_limiter: &mut AuthRateLimiter,
+    rl_key: K,
+    password: Option<&str>,
+) -> AuthPrecheck {
+    let rl_key = rl_key.into();
+    let pw = password.map(str::trim).filter(|s| !s.is_empty());
+
+    if let Some(candidate) = pw {
+        if let Some(rem) = rate_limiter.check_locked(rl_key) {
+            return AuthPrecheck::Denied {
+                code: "rate_limited",
+                message: format!("密碼錯誤次數過多，請於 {rem} 秒後再試"),
+            };
+        }
+        if cfg.access_policy == AccessPolicy::ConsentOnly {
+            return AuthPrecheck::Denied {
+                code: "policy_consent_only",
+                message: "此主機目前設定為「僅彈窗同意」，不接受家門密碼連線".into(),
+            };
+        }
+        if !cfg.has_password() {
+            return AuthPrecheck::Denied {
+                code: "no_password_configured",
+                message: "此主機尚未設定家門密碼".into(),
+            };
+        }
+        if cfg.verify_password(candidate) {
+            rate_limiter.record_success(rl_key);
+            AuthPrecheck::ApprovedByPassword
+        } else {
+            if let Some(lock_secs) = rate_limiter.record_failure(rl_key) {
+                AuthPrecheck::Denied {
+                    code: "rate_limited",
+                    message: format!("家門密碼連續錯誤過多，已鎖定 {lock_secs} 秒"),
+                }
+            } else {
+                AuthPrecheck::Denied {
+                    code: "wrong_password",
+                    message: "家門密碼錯誤".into(),
+                }
+            }
+        }
+    } else {
+        match cfg.access_policy {
+            AccessPolicy::PasswordOnly => AuthPrecheck::Denied {
+                code: "policy_password_only",
+                message: "此主機僅允許使用家門密碼連線".into(),
+            },
+            AccessPolicy::ConsentOrPassword | AccessPolicy::ConsentOnly => {
+                AuthPrecheck::NeedsConsentPopup
+            }
+        }
+    }
+}
+
+struct AuthorizedViewer {
+    conn: quinn::Connection,
+    peer_ip: IpAddr,
+    client_name: String,
+    view_only: bool,
+    used_password: bool,
+    unlock_secret: Option<String>,
+    auth_send: quinn::SendStream,
+}
+
+async fn send_denied_and_close(
+    conn: &quinn::Connection,
+    send: &mut quinn::SendStream,
+    code: &str,
+    message: String,
+    close_code: u32,
+) {
+    let _ = host_config::write_auth_msg(
+        send,
+        &AuthEvent::Denied {
+            code: code.to_string(),
+            message,
+        },
+    )
+    .await;
+    let _ = send.finish();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    conn.close(close_code.into(), code.as_bytes());
+}
+
+async fn authenticate_incoming_v2(
+    conn: quinn::Connection,
+    sh_lookup: HostShimHandle,
+    shared_cfg: Arc<RwLock<HostConfig>>,
+    rate_limiter: Arc<Mutex<AuthRateLimiter>>,
+    consent_sem: Arc<tokio::sync::Semaphore>,
+    reconnect_tokens: Arc<Mutex<ReconnectTokenStore>>,
+) -> Option<AuthorizedViewer> {
+    let accept_bi = tokio::time::timeout(Duration::from_secs(10), conn.accept_bi()).await;
+    let Ok(Ok((mut send, mut recv))) = accept_bi else {
+        conn.close(ERR_AUTH_TIMEOUT.into(), b"auth handshake timeout");
+        return None;
+    };
+
+    let mut tag = [0u8; 1];
+    if tokio::time::timeout(Duration::from_secs(5), recv.read_exact(&mut tag))
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .is_none()
+        || tag[0] != BI_AUTH
+    {
+        conn.close(ERR_AUTH_FAILED.into(), b"expected BI_AUTH");
+        return None;
+    }
+
+    let req: AuthRequest =
+        match tokio::time::timeout(Duration::from_secs(5), host_config::read_auth_msg(&mut recv))
+            .await
+        {
+            Ok(Ok(r)) => r,
+            _ => {
+                conn.close(ERR_AUTH_FAILED.into(), b"invalid auth request");
+                return None;
+            }
+        };
+
+    let client_name = if req.client_name.trim().is_empty() {
+        "遠端裝置".to_string()
+    } else {
+        req.client_name.trim().chars().take(64).collect()
+    };
+
+    // Resolve real peer IP AFTER BI_AUTH arrived (>= 1 RTT) so relay QP has already populated the slot.
+    let local_port = conn.remote_address().port();
+    let looked_up_ip = sh_lookup.lookup_peer_ip(local_port);
+    let peer_ip = looked_up_ip.unwrap_or_else(|| conn.remote_address().ip());
+    let rl_key = match looked_up_ip {
+        Some(ip) => RateLimitKey::Ip(ip),
+        None if conn.remote_address().ip().is_loopback() => RateLimitKey::LocalPort(local_port),
+        None => RateLimitKey::Ip(conn.remote_address().ip()),
+    };
+
+    let cfg_snap = shared_cfg.read().unwrap().clone();
+
+    // 0. Check short-lived Host-issued reconnect token first (seamless auto-reconnect after brief network drop).
+    if let Some(ref tok) = req.reconnect_token {
+        if let Some(grant) = reconnect_tokens.lock().unwrap().consume(tok) {
+            let policy_ok = match cfg_snap.access_policy {
+                AccessPolicy::ConsentOrPassword => true,
+                AccessPolicy::PasswordOnly => grant.used_password,
+                AccessPolicy::ConsentOnly => !grant.used_password,
+            };
+            if policy_ok {
+                hlog!(
+                    "auth OK via reconnect_token for '{}' ({peer_ip}, view_only={})",
+                    client_name,
+                    grant.view_only
+                );
+                return Some(AuthorizedViewer {
+                    conn,
+                    peer_ip,
+                    client_name,
+                    view_only: grant.view_only,
+                    used_password: grant.used_password,
+                    unlock_secret: req
+                        .unlock_secret
+                        .as_ref()
+                        .filter(|s| !s.is_empty())
+                        .cloned(),
+                    auth_send: send,
+                });
+            }
+        }
+    }
+
+    // 1. Check initial password if supplied (e.g. saved Vault password).
+    let has_initial_pwd = req
+        .password
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+
+    let mut initial_pwd_err: Option<(&'static str, String, bool, u64)> = None;
+    if has_initial_pwd {
+        let precheck = {
+            let mut rl = rate_limiter.lock().unwrap();
+            rl.prune_stale();
+            evaluate_auth_precheck(&cfg_snap, &mut rl, rl_key, req.password.as_deref())
+        };
+        match precheck {
+            AuthPrecheck::ApprovedByPassword => {
+                hlog!("auth OK via Home Password for '{client_name}' ({peer_ip})");
+                let unlock = req
+                    .unlock_secret
+                    .as_ref()
+                    .filter(|s| !s.is_empty())
+                    .cloned();
+                return Some(AuthorizedViewer {
+                    conn,
+                    peer_ip,
+                    client_name,
+                    view_only: false,
+                    used_password: true,
+                    unlock_secret: unlock,
+                    auth_send: send,
+                });
+            }
+            AuthPrecheck::Denied { code, message } => {
+                if !req.interactive {
+                    hlog!("auth DENIED ({code}) for '{client_name}' ({peer_ip}): {message}");
+                    send_denied_and_close(&conn, &mut send, code, message, ERR_AUTH_FAILED).await;
+                    return None;
+                }
+                let lock_secs = rate_limiter
+                    .lock()
+                    .unwrap()
+                    .check_locked(rl_key)
+                    .unwrap_or(0);
+                let retryable = code == "wrong_password";
+                initial_pwd_err = Some((code, message, retryable, lock_secs));
+            }
+            AuthPrecheck::NeedsConsentPopup => {}
+        }
+    } else if !req.interactive && cfg_snap.access_policy == AccessPolicy::PasswordOnly {
+        send_denied_and_close(
+            &conn,
+            &mut send,
+            "policy_password_only",
+            "此主機僅允許使用家門密碼連線".into(),
+            ERR_AUTH_FAILED,
+        )
+        .await;
+        return None;
+    }
+
+    // 2. Determine what auth methods are currently available on this Host.
+    let host_locked = win_unlock::is_workstation_locked();
+    let host_name = host_config::local_device_name();
+    let can_password =
+        cfg_snap.has_password() && cfg_snap.access_policy != AccessPolicy::ConsentOnly;
+    let can_consent = cfg_snap.access_policy != AccessPolicy::PasswordOnly && !host_locked;
+
+    // Non-interactive legacy flow (direct consent popup without Challenge/live password race)
+    if !req.interactive {
+        if !can_consent {
+            let (code, msg) = if host_locked {
+                (
+                    "host_locked_need_password",
+                    "對方電腦目前處於鎖定畫面，無法顯示確認視窗，請改用家門密碼連線".to_string(),
+                )
+            } else {
+                (
+                    "policy_password_only",
+                    "此主機僅允許使用家門密碼連線".to_string(),
+                )
+            };
+            send_denied_and_close(&conn, &mut send, code, msg, ERR_AUTH_FAILED).await;
+            return None;
+        }
+        let consent_limited = rate_limiter.lock().unwrap().check_consent_limited(rl_key);
+        if let Some(rem) = consent_limited {
+            send_denied_and_close(
+                &conn,
+                &mut send,
+                "consent_rate_limited",
+                format!("連線請求過於頻繁，請於 {rem} 秒後再試"),
+                ERR_AUTH_FAILED,
+            )
+            .await;
+            return None;
+        }
+        let Ok(_consent_guard) = consent_sem.try_acquire() else {
+            send_denied_and_close(
+                &conn,
+                &mut send,
+                "consent_busy",
+                "對方正在處理另一個連線請求，請稍後再試".into(),
+                ERR_AUTH_FAILED,
+            )
+            .await;
+            return None;
+        };
+        rate_limiter.lock().unwrap().record_consent_request(rl_key);
+        let timeout_secs = 30u32;
+        if host_config::write_auth_msg(&mut send, &AuthEvent::PendingConsent { timeout_secs })
+            .await
+            .is_err()
+        {
+            return None;
+        }
+        let creq = ConsentRequest {
+            client_name: client_name.clone(),
+            peer_ip: peer_ip.to_string(),
+            timeout_secs,
+        };
+        let outcome = tokio::task::spawn_blocking(move || {
+            win_consent::request_user_consent_blocking(&creq)
+        })
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or(ConsentOutcome::Denied);
+
+        return match outcome {
+            ConsentOutcome::ApprovedFullControl => {
+                rate_limiter.lock().unwrap().record_success(rl_key);
+                Some(AuthorizedViewer {
+                    conn,
+                    peer_ip,
+                    client_name,
+                    view_only: false,
+                    used_password: false,
+                    unlock_secret: None,
+                    auth_send: send,
+                })
+            }
+            ConsentOutcome::ApprovedViewOnly => {
+                rate_limiter.lock().unwrap().record_success(rl_key);
+                Some(AuthorizedViewer {
+                    conn,
+                    peer_ip,
+                    client_name,
+                    view_only: true,
+                    used_password: false,
+                    unlock_secret: None,
+                    auth_send: send,
+                })
+            }
+            ConsentOutcome::Timeout => {
+                rate_limiter.lock().unwrap().record_consent_denied(rl_key);
+                send_denied_and_close(
+                    &conn,
+                    &mut send,
+                    "consent_timeout",
+                    "等待對方同意逾時".into(),
+                    ERR_AUTH_TIMEOUT,
+                )
+                .await;
+                None
+            }
+            ConsentOutcome::HostLockedOrNoUser => {
+                send_denied_and_close(
+                    &conn,
+                    &mut send,
+                    "host_locked_need_password",
+                    "對方電腦目前處於鎖定畫面，無法顯示確認視窗，請改用家門密碼連線".into(),
+                    ERR_AUTH_FAILED,
+                )
+                .await;
+                None
+            }
+            ConsentOutcome::Denied | ConsentOutcome::Cancelled => {
+                rate_limiter.lock().unwrap().record_consent_denied(rl_key);
+                send_denied_and_close(
+                    &conn,
+                    &mut send,
+                    "user_denied",
+                    "對方已拒絕您的連線請求".into(),
+                    ERR_AUTH_FAILED,
+                )
+                .await;
+                None
+            }
+        };
+    }
+
+    // 3. Interactive AnyDesk-style auth flow:
+    //    Send Challenge immediately, concurrently open cancelable Host consent popup (when allowed),
+    //    and race Host Allow/Deny against live Home Password submission or Cancel!
+    if !can_password && !can_consent {
+        let (code, msg) = if cfg_snap.access_policy == AccessPolicy::PasswordOnly
+            && !cfg_snap.has_password()
+        {
+            (
+                "no_password_configured",
+                "對方主機設為僅家門密碼連線，但尚未設定家門密碼".to_string(),
+            )
+        } else if host_locked {
+            (
+                "host_locked_need_password",
+                "對方電腦目前處於鎖定畫面，且未啟用家門密碼，無法顯示同意視窗".to_string(),
+            )
+        } else {
+            (
+                "auth_unavailable",
+                "對方主機目前無法接受此連線請求".to_string(),
+            )
+        };
+        send_denied_and_close(&conn, &mut send, code, msg, ERR_AUTH_FAILED).await;
+        return None;
+    }
+
+    // Try acquiring consent popup slot if consent is allowed
+    let mut consent_guard = None;
+    let mut consent_cancel: Option<ConsentCancelToken> = None;
+    let mut consent_rx: Option<tokio::sync::oneshot::Receiver<ConsentOutcome>> = None;
+    let mut effective_can_consent = false;
+    let timeout_secs = 60u32;
+
+    if can_consent {
+        let consent_limited = rate_limiter.lock().unwrap().check_consent_limited(rl_key);
+        if let Some(rem) = consent_limited {
+            if !can_password {
+                send_denied_and_close(
+                    &conn,
+                    &mut send,
+                    "consent_rate_limited",
+                    format!("連線請求過於頻繁，請於 {rem} 秒後再試"),
+                    ERR_AUTH_FAILED,
+                )
+                .await;
+                return None;
+            }
+        } else if let Ok(permit) = consent_sem.try_acquire() {
+            let creq = ConsentRequest {
+                client_name: client_name.clone(),
+                peer_ip: peer_ip.to_string(),
+                timeout_secs,
+            };
+            match win_consent::spawn_user_consent(creq) {
+                SpawnedConsent::Running(handle) => {
+                    rate_limiter.lock().unwrap().record_consent_request(rl_key);
+                    let (tok, rx) = handle.into_parts();
+                    consent_guard = Some(permit);
+                    consent_cancel = Some(tok);
+                    consent_rx = Some(rx);
+                    effective_can_consent = true;
+                }
+                SpawnedConsent::Immediate(ConsentOutcome::HostLockedOrNoUser) => {
+                    if !can_password {
+                        send_denied_and_close(
+                            &conn,
+                            &mut send,
+                            "host_locked_need_password",
+                            "對方電腦目前處於鎖定畫面，無法顯示確認視窗，請改用家門密碼連線".into(),
+                            ERR_AUTH_FAILED,
+                        )
+                        .await;
+                        return None;
+                    }
+                }
+                SpawnedConsent::Immediate(_) => {}
+            }
+        } else if !can_password {
+            send_denied_and_close(
+                &conn,
+                &mut send,
+                "consent_busy",
+                "對方正在處理另一個連線請求，請稍後再試".into(),
+                ERR_AUTH_FAILED,
+            )
+            .await;
+            return None;
+        }
+    }
+
+    hlog!(
+        "interactive auth challenge for '{client_name}' ({peer_ip}): can_password={can_password}, can_consent={effective_can_consent}, locked={host_locked}"
+    );
+
+    if host_config::write_auth_msg(
+        &mut send,
+        &AuthEvent::Challenge {
+            can_password,
+            can_consent: effective_can_consent,
+            host_locked,
+            timeout_secs,
+            host_name: host_name.clone(),
+        },
+    )
+    .await
+    .is_err()
+    {
+        return None;
+    }
+
+    if effective_can_consent {
+        if host_config::write_auth_msg(&mut send, &AuthEvent::PendingConsent { timeout_secs })
+            .await
+            .is_err()
+        {
+            return None;
+        }
+    }
+
+    if let Some((code, message, retryable, lockout_secs)) = initial_pwd_err {
+        if host_config::write_auth_msg(
+            &mut send,
+            &AuthEvent::PasswordRejected {
+                code: code.to_string(),
+                message,
+                retryable,
+                lockout_secs,
+            },
+        )
+        .await
+        .is_err()
+        {
+            return None;
+        }
+    }
+
+    // Dedicated cancel-safe reader so selecting against `consent_wait` / `sleep_until`
+    // never drops partial bytes from `quinn::RecvStream::read_exact`.
+    let (mut client_msg_rx, _client_reader_guard) =
+        host_config::spawn_auth_msg_reader::<AuthClientMsg>(recv);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs as u64 + 5);
+    loop {
+        let consent_wait = async {
+            if let Some(ref mut rx) = consent_rx {
+                rx.await.ok()
+            } else {
+                std::future::pending::<Option<ConsentOutcome>>().await
+            }
+        };
+
+        tokio::select! {
+            outcome_opt = consent_wait => {
+                consent_rx = None;
+                let _ = consent_guard.take();
+                let outcome = outcome_opt.unwrap_or(ConsentOutcome::Denied);
+                match outcome {
+                    ConsentOutcome::ApprovedFullControl => {
+                        rate_limiter.lock().unwrap().record_success(rl_key);
+                        hlog!("auth APPROVED (Full Control) by local user for '{client_name}' ({peer_ip})");
+                        return Some(AuthorizedViewer {
+                            conn,
+                            peer_ip,
+                            client_name,
+                            view_only: false,
+                            used_password: false,
+                            unlock_secret: None,
+                            auth_send: send,
+                        });
+                    }
+                    ConsentOutcome::ApprovedViewOnly => {
+                        rate_limiter.lock().unwrap().record_success(rl_key);
+                        hlog!("auth APPROVED (View-Only) by local user for '{client_name}' ({peer_ip})");
+                        return Some(AuthorizedViewer {
+                            conn,
+                            peer_ip,
+                            client_name,
+                            view_only: true,
+                            used_password: false,
+                            unlock_secret: None,
+                            auth_send: send,
+                        });
+                    }
+                    ConsentOutcome::Denied => {
+                        rate_limiter.lock().unwrap().record_consent_denied(rl_key);
+                        hlog!("auth DENIED by local user for '{client_name}' ({peer_ip})");
+                        send_denied_and_close(
+                            &conn,
+                            &mut send,
+                            "user_denied",
+                            "對方已拒絕您的連線請求".into(),
+                            ERR_AUTH_FAILED,
+                        )
+                        .await;
+                        return None;
+                    }
+                    ConsentOutcome::Timeout => {
+                        rate_limiter.lock().unwrap().record_consent_denied(rl_key);
+                        hlog!("auth TIMEOUT waiting for local user consent for '{client_name}' ({peer_ip})");
+                        send_denied_and_close(
+                            &conn,
+                            &mut send,
+                            "consent_timeout",
+                            format!("等待對方同意逾時（{timeout_secs} 秒）"),
+                            ERR_AUTH_TIMEOUT,
+                        )
+                        .await;
+                        return None;
+                    }
+                    ConsentOutcome::HostLockedOrNoUser => {
+                        if !can_password {
+                            send_denied_and_close(
+                                &conn,
+                                &mut send,
+                                "host_locked_need_password",
+                                "對方電腦目前處於鎖定畫面，無法顯示確認視窗，請改用家門密碼連線".into(),
+                                ERR_AUTH_FAILED,
+                            )
+                            .await;
+                            return None;
+                        }
+                    }
+                    ConsentOutcome::Cancelled => {}
+                }
+            }
+            msg_opt = client_msg_rx.recv() => {
+                let msg_res = msg_opt.unwrap_or_else(|| Err(anyhow::anyhow!("auth stream closed")));
+                match msg_res {
+                    Ok(AuthClientMsg::SubmitPassword { ref password, ref unlock_secret }) => {
+                        let latest_cfg = shared_cfg.read().unwrap().clone();
+                        let res = {
+                            let mut rl = rate_limiter.lock().unwrap();
+                            rl.prune_stale();
+                            evaluate_auth_precheck(&latest_cfg, &mut rl, rl_key, Some(&password))
+                        };
+                        match res {
+                            AuthPrecheck::ApprovedByPassword => {
+                                if let Some(tok) = consent_cancel.take() {
+                                    tok.cancel();
+                                }
+                                let _ = consent_guard.take();
+                                hlog!("auth APPROVED via live interactive Home Password for '{client_name}' ({peer_ip})");
+                                let unlock = unlock_secret.clone().filter(|s| !s.is_empty());
+                                return Some(AuthorizedViewer {
+                                    conn,
+                                    peer_ip,
+                                    client_name,
+                                    view_only: false,
+                                    used_password: true,
+                                    unlock_secret: unlock,
+                                    auth_send: send,
+                                });
+                            }
+                            AuthPrecheck::Denied { code, message } => {
+                                let lock_secs = rate_limiter
+                                    .lock()
+                                    .unwrap()
+                                    .check_locked(rl_key)
+                                    .unwrap_or(0);
+                                let retryable = code == "wrong_password";
+                                hlog!("interactive password rejected ({code}) for '{client_name}' ({peer_ip})");
+                                if host_config::write_auth_msg(
+                                    &mut send,
+                                    &AuthEvent::PasswordRejected {
+                                        code: code.to_string(),
+                                        message: message.clone(),
+                                        retryable,
+                                        lockout_secs: lock_secs,
+                                    },
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    if let Some(tok) = consent_cancel.take() {
+                                        tok.cancel();
+                                    }
+                                    return None;
+                                }
+                                // If locked out and no consent popup is running, end auth cleanly
+                                if !retryable && consent_rx.is_none() && code != "wrong_password" {
+                                    send_denied_and_close(&conn, &mut send, code, message, ERR_AUTH_FAILED).await;
+                                    return None;
+                                }
+                            }
+                            AuthPrecheck::NeedsConsentPopup => {}
+                        }
+                    }
+                    Ok(AuthClientMsg::Cancel) | Err(_) => {
+                        if let Some(tok) = consent_cancel.take() {
+                            tok.cancel();
+                        }
+                        hlog!("interactive auth cancelled/disconnected by '{client_name}' ({peer_ip})");
+                        conn.close(ERR_NORMAL_CLOSE.into(), b"auth_cancelled");
+                        return None;
+                    }
+                }
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                if let Some(tok) = consent_cancel.take() {
+                    tok.cancel();
+                }
+                send_denied_and_close(
+                    &conn,
+                    &mut send,
+                    "auth_timeout",
+                    "等待驗證逾時，請重新連線".into(),
+                    ERR_AUTH_TIMEOUT,
+                )
+                .await;
+                return None;
+            }
+        }
+    }
+}
+
+async fn handle_session(
+    conn: quinn::Connection,
+    cfg: HostCfg,
+    cancel_reason: Arc<AtomicU8>,
+    cancel_notify: Arc<tokio::sync::Notify>,
+    svc_events: Option<Arc<WorkerControlEvents>>,
+    preopened_vdd: Option<VddSession>,
+    session_bar_info: Option<(String, String)>,
+    live_view_only: Arc<AtomicBool>,
+) -> Result<()> {
+    hlog!(
+        "peer connected: {} (input={}, privacy={}, lock_on_exit={}, clip={}, cursor={}, 444={}, vdd={}, fps={})",
+        conn.remote_address(),
+        if cfg.view_only { "view-only" } else { "SendInput" },
+        if cfg.block_local_input && !cfg.view_only && !cfg.force_synthetic { "on" } else { "off" },
+        if cfg.lock_on_disconnect && !cfg.view_only && !cfg.force_synthetic { "on" } else { "off" },
+        if cfg.enable_clip { "on" } else { "off" },
+        if cfg.enable_cursor { "on" } else { "off" },
+        if cfg.enable_444 { "on" } else { "off" },
+        if cfg.no_vdd {
+            "disabled"
+        } else if vdd::is_installed() {
+            "MistVDD"
+        } else {
+            "physical"
+        },
+        cfg.fps,
+    );
+
+    unsafe {
+        let _ = SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+    }
+
+    let local_blocker: Arc<Mutex<Option<LocalInputBlocker>>> = Arc::new(Mutex::new(
+        if cfg.block_local_input && !live_view_only.load(Ordering::Acquire) && !cfg.force_synthetic {
+            match LocalInputBlocker::start() {
+                Ok(b) => {
+                    hlog!("local physical keyboard/mouse input blocked during remote session");
+                    Some(b)
+                }
+                Err(e) => {
+                    herr!("could not start local input blocker ({e:#}), continuing without input block");
+                    None
+                }
+            }
+        } else {
+            None
+        },
+    ));
+
+    let disp = Arc::new(SessionDisplayState::new(cfg.enable_444));
+    // Always spawn lightweight InputInjector so the Host floating control bar can toggle
+    // View-Only <-> Full Control live mid-session without restarting the stream.
+    let injector = Some(InputInjector::spawn(disp.desktop_gen.clone()));
+    if !live_view_only.load(Ordering::Acquire) {
+        if let Some(ref inj) = injector {
+            inj.send(InputCmd::WakeNudge);
+        }
+    }
+
+    let last_remote_secure_ms = Arc::new(AtomicU64::new(0));
+
+    let clip = crate::clip::Clip::with_paused_flag(live_view_only.clone());
+    let allow_clip_cfg = cfg.enable_clip;
+    if allow_clip_cfg {
+        clip.spawn_sender(conn.clone());
+    }
+
+    let video_ready = Arc::new(tokio::sync::Notify::new());
+    let key_req = Arc::new(AtomicBool::new(false));
+
+    let bi_task = {
+        let (cs, clip, ready, vo) = (
+            conn.clone(),
+            clip.clone(),
+            video_ready.clone(),
+            live_view_only.clone(),
+        );
+        tokio::spawn(async move {
+            while let Ok((mut s, mut r)) = cs.accept_bi().await {
+                let (clip, ready, vo) = (clip.clone(), ready.clone(), vo.clone());
+                tokio::spawn(async move {
+                    let mut tag = [0u8; 1];
+                    if r.read_exact(&mut tag).await.is_err() {
+                        return;
+                    }
+                    match tag[0] {
+                        BI_CLOCK_SYNC => {
+                            let mut b = [0u8; 8];
+                            if r.read_exact(&mut b).await.is_ok() {
+                                let _ = s.write_all(&now_us().to_le_bytes()).await;
+                                let _ = s.finish();
+                            }
+                        }
+                        BI_START_VIDEO => {
+                            let _ = s.write_all(b"K").await;
+                            let _ = s.finish();
+                            ready.notify_one();
+                        }
+                        BI_FILE_FETCH if allow_clip_cfg && !vo.load(Ordering::Acquire) => {
+                            clip.handle_file_fetch(s, r).await;
+                        }
+                        _ => {}
+                    }
+                });
+            }
+        })
+    };
+
+    let in_stats: Arc<Mutex<InputStats>> = Default::default();
+
+    let dg_task = {
+        let (c, st, disp, inj, vo) = (
+            conn.clone(),
+            in_stats.clone(),
+            disp.clone(),
+            injector.clone(),
+            live_view_only.clone(),
+        );
+        tokio::spawn(async move {
+            while let Ok(d) = c.read_datagram().await {
+                if d.len() >= EV {
+                    let (kind, t, a, bv) = unpack_ev(&d);
+                    st.lock().unwrap().moves.push(now_us().saturating_sub(t));
+                    if kind == EV_MOVE && !vo.load(Ordering::Acquire) {
+                        if let Some(ref inj) = inj {
+                            let rect = *disp.capture_rect.lock().unwrap();
+                            inj.send(InputCmd::MouseMoveInRect {
+                                norm_x: a,
+                                norm_y: bv,
+                                rect,
+                            });
+                        }
+                    }
+                }
+            }
+        })
+    };
+
+    let uni_task = {
+        let (c, st, clip, key_req, disp, inj, last_sec, vo) = (
+            conn.clone(),
+            in_stats.clone(),
+            clip.clone(),
+            key_req.clone(),
+            disp.clone(),
+            injector.clone(),
+            last_remote_secure_ms.clone(),
+            live_view_only.clone(),
+        );
+        tokio::spawn(async move {
+            while let Ok(mut s) = c.accept_uni().await {
+                let (c, st, clip, key_req, disp, inj, last_sec, vo) = (
+                    c.clone(),
+                    st.clone(),
+                    clip.clone(),
+                    key_req.clone(),
+                    disp.clone(),
+                    inj.clone(),
+                    last_sec.clone(),
+                    vo.clone(),
+                );
+                tokio::spawn(async move {
+                    let mut tag = [0u8; 1];
+                    if s.read_exact(&mut tag).await.is_err() {
+                        return;
+                    }
+                    if tag[0] == UNI_CLIP {
+                        if allow_clip_cfg {
+                            clip.spawn_receiver(c, s);
+                        }
+                        return;
+                    }
+                    if tag[0] != UNI_INPUT {
+                        return;
+                    }
+                    let mut host_keys = HostKeyState::default();
+                    let mut win_held = false;
+                    let mut b = [0u8; EV];
+                    while s.read_exact(&mut b).await.is_ok() {
+                        let (kind, t, a, bv) = unpack_ev(&b);
+                        {
+                            let mut guard = st.lock().unwrap();
+                            guard.reliable.push(now_us().saturating_sub(t));
+                        }
+                        match kind {
+                            EV_REQUEST_KEYFRAME => {
+                                key_req.store(true, Ordering::Release);
+                                st.lock().unwrap().keyframe_reqs += 1;
+                            }
+                            EV_SWITCH_MONITOR => {
+                                let mons = list_monitors();
+                                if !mons.is_empty() {
+                                    let cur = disp.active_monitor_index.load(Ordering::Acquire) as i32;
+                                    let next = if a < 0 {
+                                        (cur + 1) % (mons.len() as i32)
+                                    } else {
+                                        a.clamp(0, (mons.len() as i32) - 1)
+                                    };
+                                    disp.selected_monitor_idx.store(next, Ordering::Release);
+                                    disp.monitor_gen.fetch_add(1, Ordering::AcqRel);
+                                    key_req.store(true, Ordering::Release);
+                                    hlog!("viewer switched monitor to #{next} ({})", mons[next as usize].device_name);
+                                }
+                            }
+                            EV_SET_QUALITY => {
+                                let q = a.clamp(QUALITY_HIGH_444, QUALITY_LOW_BW);
+                                if disp.quality_preset.swap(q, Ordering::AcqRel) != q {
+                                    disp.quality_gen.fetch_add(1, Ordering::AcqRel);
+                                    key_req.store(true, Ordering::Release);
+                                    disp.meta_notify.notify_waiters();
+                                    hlog!("viewer switched quality preset to {q}");
+                                }
+                            }
+                            EV_RESIZE => {
+                                if !vo.load(Ordering::Acquire) && a >= 320 && bv >= 240 {
+                                    let (rw, rh) = vdd::clamp_vdd_dims(a as u32, bv as u32);
+                                    let mut guard = disp.desired_size.lock().unwrap();
+                                    if *guard != Some((rw, rh)) {
+                                        *guard = Some((rw, rh));
+                                        disp.resize_gen.fetch_add(1, Ordering::AcqRel);
+                                        st.lock().unwrap().resize_reqs += 1;
+                                        hlog!("viewer requested display size: {rw}x{rh}");
+                                    }
+                                }
+                            }
+                            EV_BUTTON => {
+                                if !vo.load(Ordering::Acquire) {
+                                    if let Some(ref inj) = inj {
+                                        inj.send(InputCmd::MouseButton {
+                                            button: a,
+                                            down: bv != 0,
+                                        });
+                                    }
+                                }
+                            }
+                            EV_WHEEL => {
+                                if !vo.load(Ordering::Acquire) {
+                                    if let Some(ref inj) = inj {
+                                        inj.send(InputCmd::MouseWheel {
+                                            delta_y: a,
+                                            delta_x: bv,
+                                        });
+                                    }
+                                }
+                            }
+                            EV_SPECIAL_COMBO => {
+                                if !vo.load(Ordering::Acquire) {
+                                    if let Some(ref inj) = inj {
+                                        if a == COMBO_LOCK_WORKSTATION || a == COMBO_CTRL_ALT_DEL {
+                                            last_sec
+                                                .store(host_config::epoch_ms(), Ordering::Release);
+                                        }
+                                        inj.send(InputCmd::SpecialCombo(a));
+                                    }
+                                }
+                            }
+                            EV_KEY | EV_UNICODE | EV_RELEASE_ALL => {
+                                if vo.load(Ordering::Acquire) {
+                                    let rel = host_keys.on_disconnect();
+                                    if !rel.is_empty() {
+                                        win_held = false;
+                                        if let Some(ref inj) = inj {
+                                            inj.send(InputCmd::ReleaseAll(rel));
+                                        }
+                                    }
+                                    continue;
+                                }
+                                if let Some(action) = host_keys.on_event(kind, a, bv) {
+                                    match action {
+                                        DecodedKeyAction::Key { scan, down } => {
+                                            st.lock().unwrap().key_events += 1;
+                                            if scan.ext && (scan.code == 0x5B || scan.code == 0x5C)
+                                            {
+                                                win_held = down;
+                                            }
+                                            if down && win_held && !scan.ext && scan.code == 0x26 {
+                                                last_sec.store(
+                                                    host_config::epoch_ms(),
+                                                    Ordering::Release,
+                                                );
+                                            }
+                                            if let Some(ref inj) = inj {
+                                                inj.send(InputCmd::Key { scan, down });
+                                            }
+                                        }
+                                        DecodedKeyAction::Unicode(ch) => {
+                                            st.lock().unwrap().unicode_chars += 1;
+                                            if let Some(ref inj) = inj {
+                                                inj.send(InputCmd::Unicode(ch));
+                                            }
+                                        }
+                                        DecodedKeyAction::Released(rel) => {
+                                            win_held = false;
+                                            st.lock().unwrap().stuck_released += rel.len() as u64;
+                                            if let Some(ref inj) = inj {
+                                                inj.send(InputCmd::ReleaseAll(rel));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let rel = host_keys.on_disconnect();
+                    if !rel.is_empty() {
+                        st.lock().unwrap().stuck_released += rel.len() as u64;
+                        if let Some(ref inj) = inj {
+                            inj.send(InputCmd::ReleaseAll(rel));
+                        }
+                    }
+                });
+            }
+        })
+    };
+
+    let monitor_stop = Arc::new(AtomicBool::new(false));
+    let monitor_task = if !cfg.force_synthetic {
+        let conn_m = conn.clone();
+        let cancel_reason_m = cancel_reason.clone();
+        let cancel_notify_m = cancel_notify.clone();
+        let disp_m = disp.clone();
+        let last_sec_m = last_remote_secure_ms.clone();
+        let m_stop = monitor_stop.clone();
+        let svc_ev = svc_events.clone();
+        let allow_local_takeover = cfg.local_takeover && cfg.block_local_input && !cfg.view_only;
+        Some(tokio::spawn(async move {
+            let initial_sess = win_desktop::current_session_state();
+            let started_on_console = initial_sess.map(|s| s.is_active_console()).unwrap_or(false);
+            let mut prev_secure = win_desktop::query_input_desktop_name()
+                .map(|n| win_desktop::is_secure_desktop_name(&n))
+                .unwrap_or(false);
+
+            if let Some(ref ev) = svc_ev {
+                let _ = ev.poll_kick();
+            }
+
+            while !m_stop.load(Ordering::Relaxed) && conn_m.close_reason().is_none() {
+                if let Some(ref ev) = svc_ev {
+                    if ev.is_stop_requested() {
+                        hlog!("service stop requested -> closing active viewer");
+                        cancel_reason_m
+                            .store(DisconnectReason::ServiceStop as u8, Ordering::Release);
+                        conn_m.close(
+                            ERR_SERVICE_STOP.into(),
+                            close_code_label(ERR_SERVICE_STOP).as_bytes(),
+                        );
+                        cancel_notify_m.notify_waiters();
+                        break;
+                    }
+                    if ev.poll_kick() {
+                        hlog!("service signaled session change -> kicking viewer");
+                        cancel_reason_m
+                            .store(DisconnectReason::OtherSessionLogin as u8, Ordering::Release);
+                        conn_m.close(
+                            ERR_OTHER_SESSION.into(),
+                            close_code_label(ERR_OTHER_SESSION).as_bytes(),
+                        );
+                        cancel_notify_m.notify_waiters();
+                        break;
+                    }
+                }
+
+                if started_on_console {
+                    if let Some(snap) = win_desktop::current_session_state() {
+                        if !snap.is_active_console() {
+                            hlog!("console session lost -> kicking viewer");
+                            cancel_reason_m.store(
+                                DisconnectReason::OtherSessionLogin as u8,
+                                Ordering::Release,
+                            );
+                            conn_m.close(
+                                ERR_OTHER_SESSION.into(),
+                                close_code_label(ERR_OTHER_SESSION).as_bytes(),
+                            );
+                            cancel_notify_m.notify_waiters();
+                            break;
+                        }
+                    }
+                }
+
+                if let Some(desk_name) = win_desktop::query_input_desktop_name() {
+                    let now_secure = win_desktop::is_secure_desktop_name(&desk_name);
+                    if now_secure != prev_secure {
+                        disp_m.desktop_gen.fetch_add(1, Ordering::AcqRel);
+                        if !prev_secure && now_secure {
+                            tokio::time::sleep(Duration::from_millis(450)).await;
+                            let recent_remote = host_config::epoch_ms()
+                                .saturating_sub(last_sec_m.load(Ordering::Acquire))
+                                < 4000;
+                            let is_uac = win_desktop::is_uac_consent_running();
+                            let is_locked = win_desktop::current_session_state()
+                                .map(|s| s.is_locked)
+                                .unwrap_or(false);
+                            if is_uac {
+                                hlog!("UAC secure desktop active -> streaming to viewer");
+                            } else if recent_remote || is_locked {
+                                hlog!("Lock/SAS secure desktop active -> streaming to viewer");
+                            } else if allow_local_takeover {
+                                hlog!("physical Ctrl+Alt+Del detected -> local takeover");
+                                cancel_reason_m.store(
+                                    DisconnectReason::LocalTakeover as u8,
+                                    Ordering::Release,
+                                );
+                                conn_m.close(
+                                    ERR_LOCAL_TAKEOVER.into(),
+                                    close_code_label(ERR_LOCAL_TAKEOVER).as_bytes(),
+                                );
+                                cancel_notify_m.notify_waiters();
+                                break;
+                            }
+                        }
+                        prev_secure = now_secure;
+                    }
+                }
+
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+        }))
+    } else {
+        None
+    };
+
+    let _ = tokio::time::timeout(Duration::from_millis(1500), video_ready.notified()).await;
+    if conn.close_reason().is_some() {
+        monitor_stop.store(true, Ordering::Release);
+        if let Some(t) = monitor_task {
+            t.abort();
+        }
+        bi_task.abort();
+        dg_task.abort();
+        uni_task.abort();
+        unsafe {
+            let _ = SetThreadExecutionState(ES_CONTINUOUS);
+        }
+        return Ok(());
+    }
+
+    let cursor_stop = Arc::new(AtomicBool::new(false));
+    let cursor_task = if cfg.enable_cursor {
+        let c = conn.clone();
+        let c_stop = cursor_stop.clone();
+        let disp_c = disp.clone();
+        Some(tokio::spawn(async move {
+            let Ok(mut s) = c.open_uni().await else { return };
+            let _ = s.set_priority(5);
+            if s.write_all(&[UNI_CURSOR]).await.is_err() {
+                return;
+            }
+            let (cur_tx, mut cur_rx) = tokio::sync::mpsc::channel::<win_cursor::CursorShape>(4);
+            let stop_thr = c_stop.clone();
+            std::thread::Builder::new()
+                .name("mist-cursor-poll".into())
+                .spawn(move || {
+                    let mut seen_gen = u64::MAX;
+                    let mut last_key: Option<(isize, u64)> = None;
+                    let _ = win_desktop::sync_thread_to_input_desktop();
+                    while !stop_thr.load(Ordering::Relaxed) {
+                        let g = disp_c.desktop_gen.load(Ordering::Acquire);
+                        if g != seen_gen {
+                            let _ = win_desktop::sync_thread_to_input_desktop();
+                            seen_gen = g;
+                        }
+                        if let Some((handle_id, shape)) = win_cursor::capture_current_cursor() {
+                            let key = (handle_id, shape.content_hash());
+                            if last_key != Some(key) {
+                                if cur_tx.blocking_send(shape).is_err() {
+                                    break;
+                                }
+                                last_key = Some(key);
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(33));
+                    }
+                })
+                .ok();
+            while let Some(shape) = cur_rx.recv().await {
+                if c.close_reason().is_some() || shape.write_to(&mut s).await.is_err() {
+                    break;
+                }
+            }
+            c_stop.store(true, Ordering::Release);
+        }))
+    } else {
+        None
+    };
+
+    let meta_stop = Arc::new(AtomicBool::new(false));
+    let meta_task = {
+        let c = conn.clone();
+        let disp_m = disp.clone();
+        let vo_m = live_view_only.clone();
+        let m_stop = meta_stop.clone();
+        tokio::spawn(async move {
+            let Ok(mut s) = c.open_uni().await else { return };
+            let _ = s.set_priority(4);
+            if s.write_all(&[UNI_SESSION_META]).await.is_err() {
+                return;
+            }
+            let mut last_sent: Option<SessionMeta> = None;
+            loop {
+                if m_stop.load(Ordering::Acquire) || c.close_reason().is_some() {
+                    break;
+                }
+                let snap = disp_m.snapshot_meta(vo_m.load(Ordering::Acquire));
+                if last_sent.as_ref() != Some(&snap) {
+                    if host_config::write_auth_msg(&mut s, &snap).await.is_err() {
+                        break;
+                    }
+                    last_sent = Some(snap);
+                }
+                tokio::select! {
+                    _ = disp_m.meta_notify.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(800)) => {}
+                }
+            }
+        })
+    };
+
+    // Host Active-Session Floating Control Bar on active user desktop
+    let session_bar_task = if !cfg.force_synthetic {
+        if let Some((ref cname, ref cip)) = session_bar_info {
+            let init_vo = live_view_only.load(Ordering::Acquire);
+            SessionBarHandle::spawn(cname, cip, init_vo).map(|mut bar| {
+                let conn_b = conn.clone();
+                let cr_b = cancel_reason.clone();
+                let cn_b = cancel_notify.clone();
+                let vo_b = live_view_only.clone();
+                let disp_b = disp.clone();
+                let inj_b = injector.clone();
+                let blocker_b = local_blocker.clone();
+                let block_local_cfg = cfg.block_local_input;
+                tokio::spawn(async move {
+                    while let Some(ev) = bar.recv().await {
+                        match ev {
+                            SessionBarEvent::ToggleViewOnly => {
+                                let next_vo = !vo_b.load(Ordering::Acquire);
+                                vo_b.store(next_vo, Ordering::Release);
+                                bar.set_view_only(next_vo);
+                                if next_vo {
+                                    *blocker_b.lock().unwrap() = None;
+                                    if let Some(ref inj) = inj_b {
+                                        inj.send(InputCmd::ReleaseAll(vec![
+                                            crate::keymap::Scan { code: 0x1D, ext: false },
+                                            crate::keymap::Scan { code: 0x1D, ext: true },
+                                            crate::keymap::Scan { code: 0x2A, ext: false },
+                                            crate::keymap::Scan { code: 0x36, ext: false },
+                                            crate::keymap::Scan { code: 0x38, ext: false },
+                                            crate::keymap::Scan { code: 0x38, ext: true },
+                                            crate::keymap::Scan { code: 0x5B, ext: true },
+                                            crate::keymap::Scan { code: 0x5C, ext: true },
+                                        ]));
+                                    }
+                                } else if block_local_cfg {
+                                    let mut guard = blocker_b.lock().unwrap();
+                                    if guard.is_none() {
+                                        match LocalInputBlocker::start() {
+                                            Ok(b) => *guard = Some(b),
+                                            Err(e) => herr!("re-enable local input blocker failed: {e:#}"),
+                                        }
+                                    }
+                                }
+                                disp_b.meta_notify.notify_waiters();
+                                hlog!(
+                                    "host floating bar toggled session mode -> {}",
+                                    if next_vo { "View-Only" } else { "Full Control" }
+                                );
+                            }
+                            SessionBarEvent::Disconnect => {
+                                hlog!("host user clicked Disconnect on floating session bar");
+                                cr_b.store(DisconnectReason::LocalTakeover as u8, Ordering::Release);
+                                conn_b.close(
+                                    ERR_LOCAL_TAKEOVER.into(),
+                                    close_code_label(ERR_LOCAL_TAKEOVER).as_bytes(),
+                                );
+                                cn_b.notify_waiters();
+                                break;
+                            }
+                        }
+                    }
+                    drop(bar);
+                })
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
+    let stop_enc = stop.clone();
+    let cfg_enc = cfg.clone();
+    let key_req_enc = key_req.clone();
+    let disp_enc = disp.clone();
+    let enc_join = std::thread::Builder::new()
+        .name("mist-capture-enc".into())
+        .spawn(move || {
+            if let Err(e) =
+                run_capture_encode_loop(cfg_enc, stop_enc, key_req_enc, disp_enc, tx, preopened_vdd)
+            {
+                herr!("capture/encode exited with error: {e:#}");
+            }
+        })?;
+
+    let mut sent_frames = 0u64;
+    if let Ok(mut vid_stream) = conn.open_uni().await {
+        let _ = vid_stream.set_priority(0);
+        if vid_stream.write_all(&[UNI_VIDEO]).await.is_ok() {
+            loop {
+                tokio::select! {
+                    _ = conn.closed() => {
+                        stop.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    _ = cancel_notify.notified() => {
+                        stop.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    maybe_pkt = rx.recv() => {
+                        let Some(pkt) = maybe_pkt else { break };
+                        let hdr = (pkt.len() as u32).to_le_bytes();
+                        if vid_stream.write_all(&hdr).await.is_err()
+                            || vid_stream.write_all(&pkt).await.is_err()
+                        {
+                            break;
+                        }
+                        sent_frames += 1;
+                    }
+                }
+            }
+            let _ = vid_stream.finish();
+        }
+    }
+
+    let reason = DisconnectReason::from_u8(cancel_reason.load(Ordering::Acquire));
+    let quic_reason = conn.close_reason();
+
+    if cfg.lock_on_disconnect
+        && !cfg.view_only
+        && !cfg.force_synthetic
+        && reason.should_lock_workstation()
+    {
+        let locked = win_desktop::lock_active_session();
+        hlog!("auto-lock workstation on disconnect ({reason:?}): ok={locked}");
+        if locked {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+    }
+
+    stop.store(true, Ordering::Release);
+    cursor_stop.store(true, Ordering::Release);
+    meta_stop.store(true, Ordering::Release);
+    monitor_stop.store(true, Ordering::Release);
+    drop(rx);
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = enc_join.join();
+    })
+    .await;
+
+    if cfg.secs > 0 {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    if let Some(t) = cursor_task {
+        t.abort();
+    }
+    meta_task.abort();
+    if let Some(t) = session_bar_task {
+        t.abort();
+    }
+    if let Some(t) = monitor_task {
+        t.abort();
+    }
+    bi_task.abort();
+    dg_task.abort();
+    uni_task.abort();
+    unsafe {
+        let _ = SetThreadExecutionState(ES_CONTINUOUS);
+    }
+    *local_blocker.lock().unwrap() = None;
+
+    let stats = std::mem::take(&mut *in_stats.lock().unwrap());
+    hlog!(
+        "session ended ({reason:?}, quic={quic_reason:?}): sent {sent_frames} frames (idr_reqs={}, resizes={})",
+        stats.keyframe_reqs,
+        stats.resize_reqs
+    );
+    Ok(())
+}
+
+struct ActiveSessionHandle {
+    conn: quinn::Connection,
+    cancel_reason: Arc<AtomicU8>,
+    cancel_notify: Arc<tokio::sync::Notify>,
+    join: tokio::task::JoinHandle<()>,
+    viewer_info: ActiveViewerInfo,
+    live_view_only: Arc<AtomicBool>,
+}
+
+impl ActiveSessionHandle {
+    async fn kick_and_wait(self, reason: DisconnectReason) {
+        self.cancel_reason.store(reason as u8, Ordering::Release);
+        let code = reason.quic_code();
+        self.conn
+            .close(code.into(), close_code_label(code).as_bytes());
+        self.cancel_notify.notify_waiters();
+        let _ = tokio::time::timeout(Duration::from_secs(4), self.join).await;
+    }
+}
+
+/// Legacy v1 accept loop (no BI_AUTH; keeps standalone Alpha 6 100% compatible).
+async fn run_accept_loop_v1(
+    ep: quinn::Endpoint,
+    cfg: HostCfg,
+    stay: bool,
+    svc_events: Option<Arc<WorkerControlEvents>>,
+) -> Result<()> {
+    let mut active: Option<ActiveSessionHandle> = None;
+
+    loop {
+        if let Some(ref ev) = svc_events {
+            if ev.is_stop_requested() {
+                hlog!("service stop event signaled; shutting down worker");
+                if let Some(act) = active.take() {
+                    act.kick_and_wait(DisconnectReason::ServiceStop).await;
+                }
+                break;
+            }
+        }
+
+        if active.as_ref().is_some_and(|a| a.join.is_finished()) {
+            let finished = active.take().unwrap();
+            let _ = finished.join.await;
+            if !stay {
+                break;
+            }
+            hlog!("waiting for next viewer connection...");
+        }
+
+        let accept_res = tokio::time::timeout(Duration::from_millis(250), ep.accept()).await;
+        let inc = match accept_res {
+            Ok(Some(inc)) => inc,
+            Ok(None) => break,
+            Err(_) => continue,
+        };
+
+        match inc.await {
+            Ok(conn) => {
+                if let Some(prev) = active.take() {
+                    if !prev.join.is_finished() {
+                        if cfg.kick_existing {
+                            prev.kick_and_wait(DisconnectReason::ReplacedByNewViewer)
+                                .await;
+                        } else {
+                            conn.close(ERR_SESSION_REPLACED.into(), b"host busy");
+                            active = Some(prev);
+                            continue;
+                        }
+                    } else {
+                        let _ = prev.join.await;
+                    }
+                }
+
+                let peer_ip = conn.remote_address().ip().to_string();
+                let cancel_reason = Arc::new(AtomicU8::new(DisconnectReason::Normal as u8));
+                let cancel_notify = Arc::new(tokio::sync::Notify::new());
+                let conn_clone = conn.clone();
+                let cfg_clone = cfg.clone();
+                let cr_clone = cancel_reason.clone();
+                let cn_clone = cancel_notify.clone();
+                let svc_clone = svc_events.clone();
+                let live_vo = Arc::new(AtomicBool::new(cfg.view_only));
+                let vo_clone = live_vo.clone();
+                let join = tokio::spawn(async move {
+                    if let Err(e) = handle_session(
+                        conn_clone,
+                        cfg_clone,
+                        cr_clone,
+                        cn_clone,
+                        svc_clone,
+                        None,
+                        None,
+                        vo_clone,
+                    )
+                    .await
+                    {
+                        herr!("session error: {e:#}");
+                    }
+                });
+                active = Some(ActiveSessionHandle {
+                    conn,
+                    cancel_reason,
+                    cancel_notify,
+                    join,
+                    viewer_info: ActiveViewerInfo {
+                        peer_ip,
+                        client_name: "Legacy Viewer".into(),
+                        view_only: cfg.view_only,
+                        connected_at_ms: host_config::epoch_ms(),
+                    },
+                    live_view_only: live_vo,
+                });
+            }
+            Err(e) => herr!("accept error: {e}"),
+        }
+    }
+
+    if let Some(act) = active.take() {
+        act.kick_and_wait(DisconnectReason::ServiceStop).await;
+    }
+    Ok(())
+}
+
+/// Unified v2 MistRDP Host loop:
+/// - Hot-reloads `C:\ProgramData\MistStream\host.json` (ID, policy, password hash, relay, video opts)
+/// - Maintains `shim_host_v2` registration + `status.json` heartbeat
+/// - Runs non-blocking `BI_AUTH` gate before kicking any active session
+/// - Supports dark-screen Approach 1 auto-unlock when Home Password + unlock_secret provided
+async fn run_v2_host_loop(service_managed: bool) -> Result<()> {
+    host_config::ensure_data_dir_secure(&host_config::data_dir());
+    let initial_cfg = host_config::load_or_init_host_config()?;
+    let _ = host_config::save_public_host_config(&PublicHostConfig::from(&initial_cfg));
+    let shared_cfg = Arc::new(RwLock::new(initial_cfg.clone()));
+    let rate_limiter = Arc::new(Mutex::new(AuthRateLimiter::new()));
+    let consent_sem = Arc::new(tokio::sync::Semaphore::new(1));
+    let pending_auth_sem = Arc::new(tokio::sync::Semaphore::new(16));
+    let reconnect_tokens = Arc::new(Mutex::new(ReconnectTokenStore::new()));
+
+    let svc_events = if service_managed {
+        Some(Arc::new(WorkerControlEvents::open()))
+    } else {
+        None
+    };
+
+    let ep = server_endpoint("127.0.0.1:0".parse()?)?;
+    let qa = ep.local_addr()?;
+
+    let mut cur_id = initial_cfg.device_id.clone();
+    let mut cur_secret = initial_cfg.host_secret.clone();
+    let mut cur_relay = initial_cfg.relay.clone();
+
+    async fn start_shim(relay_str: &str, id: &str, secret_hex: &str, qa: SocketAddr) -> Result<Option<HostShimHandle>> {
+        if relay_str.trim().is_empty() {
+            return Ok(None);
+        }
+        let relay_addr = resolve_relay(relay_str).await?;
+        let id_bytes = host_config::device_id_bytes(id).unwrap_or(*b"00000000");
+        let secret_bytes = host_config::decode_secret_hex(secret_hex).unwrap_or([0u8; 16]);
+        shim_host_v2(relay_addr, id_bytes, secret_bytes, qa).await.map(Some)
+    }
+
+    let mut shim_handle = match start_shim(&cur_relay, &cur_id, &cur_secret, qa).await {
+        Ok(handle) => handle,
+        Err(e) => {
+            herr!("無法啟動中繼連線: {e:#}");
+            None
+        }
+    };
+    hlog!(
+        "MistRDP Unified Host v{} ready | ID: {} | Relay: {} | Policy: {:?} | Service: {}",
+        env!("CARGO_PKG_VERSION"),
+        host_config::format_device_id(&cur_id),
+        cur_relay,
+        initial_cfg.access_policy,
+        if service_managed { "SYSTEM" } else { "Standalone" }
+    );
+
+    let (auth_tx, mut auth_rx) = tokio::sync::mpsc::channel::<AuthorizedViewer>(8);
+    let mut active: Option<ActiveSessionHandle> = None;
+    let mut last_cfg_poll = Instant::now() - Duration::from_secs(5);
+    let mut last_status_write = Instant::now() - Duration::from_secs(5);
+    let vdd_ok = vdd::is_installed();
+    let pid = std::process::id();
+
+    let write_status = |id: &str,
+                        relay: &str,
+                        sh: &Option<HostShimHandle>,
+                        act: &Option<ActiveSessionHandle>| {
+        let st = sh.as_ref().map(HostShimHandle::status);
+        let snap = HostRuntimeStatus {
+            device_id: id.to_string(),
+            relay: relay.to_string(),
+            relay_online: st.as_ref().is_some_and(|st| st.is_relay_online()),
+            id_in_use: st.as_ref().is_some_and(|st| st.is_id_in_use()),
+            active_viewer: act.as_ref().map(|a| {
+                let mut info = a.viewer_info.clone();
+                info.view_only = a.live_view_only.load(Ordering::Acquire);
+                info
+            }),
+            updated_at_ms: host_config::epoch_ms(),
+            worker_pid: pid,
+            vdd_installed: vdd_ok,
+            is_system_service: service_managed,
+            host_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        };
+        let _ = host_config::save_host_status(&snap);
+    };
+
+    loop {
+        if let Some(ref ev) = svc_events {
+            if ev.is_stop_requested() {
+                hlog!("service stop event signaled; shutting down v2 host worker");
+                reconnect_tokens.lock().unwrap().clear();
+    if let Some(act) = active.take() {
+                    act.kick_and_wait(DisconnectReason::ServiceStop).await;
+                }
+                break;
+            }
+        }
+
+        if active.as_ref().is_some_and(|a| a.join.is_finished()) {
+            let finished = active.take().unwrap();
+            let _ = finished.join.await;
+            write_status(&cur_id, &cur_relay, &shim_handle, &active);
+            hlog!("session finished; waiting for next viewer...");
+        }
+
+        // Hot-reload host.json every 2 seconds
+        if last_cfg_poll.elapsed() >= Duration::from_secs(2) {
+            last_cfg_poll = Instant::now();
+            if let Ok(fresh) = host_config::load_host_config_from(&host_config::host_config_path())
+            {
+                let need_reshim = fresh.device_id != cur_id
+                    || fresh.host_secret != cur_secret
+                    || fresh.relay != cur_relay
+                    || (shim_handle.is_none() && !fresh.relay.trim().is_empty());
+                {
+                    let mut cfg_w = shared_cfg.write().unwrap();
+                    if cfg_w.password_hash != fresh.password_hash
+                        || cfg_w.access_policy != fresh.access_policy
+                    {
+                        reconnect_tokens.lock().unwrap().clear();
+                    }
+                    *cfg_w = fresh.clone();
+                }
+                if need_reshim {
+                    hlog!(
+                        "host.json changed (ID {} -> {}, relay {}); restarting v2 relay shim",
+                        cur_id,
+                        fresh.device_id,
+                        fresh.relay
+                    );
+                    match start_shim(&fresh.relay, &fresh.device_id, &fresh.host_secret, qa).await {
+                        Ok(new_sh) => {
+                            if let Some(old) = shim_handle.take() {
+                                old.stop();
+                            }
+                            shim_handle = new_sh;
+                            cur_id.clone_from(&fresh.device_id);
+                            cur_secret.clone_from(&fresh.host_secret);
+                            cur_relay.clone_from(&fresh.relay);
+                        }
+                        Err(e) => herr!("無法套用中繼設定，保留原連線: {e:#}"),
+                    }
+                    write_status(&cur_id, &cur_relay, &shim_handle, &active);
+                }
+            }
+        }
+
+        // Hardware-bound 8-digit Device ID is NEVER auto-regenerated on transient relay collisions.
+
+        if last_status_write.elapsed() >= Duration::from_secs(2) {
+            last_status_write = Instant::now();
+            write_status(&cur_id, &cur_relay, &shim_handle, &active);
+        }
+
+        tokio::select! {
+            Some(mut viewer) = auth_rx.recv() => {
+                // Only kick previous active viewer AFTER new viewer passed authentication!
+                if let Some(prev) = active.take() {
+                    if !prev.join.is_finished() {
+                        hlog!(
+                            "authenticated viewer '{}' ({}) replacing active viewer '{}' ({})",
+                            viewer.client_name,
+                            viewer.peer_ip,
+                            prev.viewer_info.client_name,
+                            prev.viewer_info.peer_ip
+                        );
+                        prev.kick_and_wait(DisconnectReason::ReplacedByNewViewer).await;
+                    } else {
+                        let _ = prev.join.await;
+                    }
+                }
+
+                let hc = shared_cfg.read().unwrap().clone();
+                let mut preopened_vdd: Option<VddSession> = None;
+
+                // Approach 1 safe auto-unlock: ONLY when authorized via Home Password + full control + locked.
+                if viewer.used_password && !viewer.view_only {
+                    if let Some(mut secret) = viewer.unlock_secret.take() {
+                        if !secret.is_empty() && win_unlock::is_workstation_locked() {
+                            hlog!("host is locked -> engaging MistVDD dark screen & attempting auto-unlock");
+                            let _ = host_config::write_auth_msg(&mut viewer.auth_send, &AuthEvent::Unlocking).await;
+                            if hc.enable_vdd && vdd::is_installed() {
+                                if let Ok(v) = VddSession::open() {
+                                    let _ = v.apply_mode(1920, 1080, hc.fps);
+                                    preopened_vdd = Some(v);
+                                }
+                            }
+                            let tmp_gen = Arc::new(AtomicU64::new(0));
+                            let inj = InputInjector::spawn(tmp_gen);
+                            let unlock_res = tokio::task::spawn_blocking(move || {
+                                let out = win_unlock::try_auto_unlock_blocking(&secret, &inj);
+                                secret.zeroize();
+                                out
+                            })
+                            .await
+                            .unwrap_or(win_unlock::UnlockOutcome::StillLocked);
+                            hlog!("auto-unlock result: {unlock_res:?}");
+                        } else {
+                            secret.zeroize();
+                        }
+                    }
+                }
+
+                let rtok = reconnect_tokens.lock().unwrap().issue(
+                    viewer.view_only,
+                    viewer.used_password,
+                    viewer.client_name.clone(),
+                );
+                let host_name = host_config::local_device_name();
+                let send_ok = host_config::write_auth_msg(
+                    &mut viewer.auth_send,
+                    &AuthEvent::Approved {
+                        view_only: viewer.view_only,
+                        host_name,
+                        reconnect_token: Some(rtok),
+                    },
+                )
+                .await
+                .is_ok();
+                let _ = viewer.auth_send.finish();
+                if !send_ok {
+                    continue;
+                }
+
+                let session_cfg = HostCfg {
+                    w: 1920,
+                    h: 1080,
+                    kbps: hc.bitrate_kbps,
+                    fps: hc.fps,
+                    secs: 0,
+                    keyint_secs: 0,
+                    force_synthetic: false,
+                    force_sw: false,
+                    enable_444: hc.enable_444,
+                    view_only: viewer.view_only,
+                    enable_clip: true,
+                    enable_cursor: true,
+                    no_vdd: !hc.enable_vdd,
+                    lock_on_disconnect: hc.lock_on_disconnect,
+                    block_local_input: hc.block_local_input,
+                    local_takeover: true,
+                    kick_existing: true,
+                };
+
+                let viewer_info = ActiveViewerInfo {
+                    peer_ip: viewer.peer_ip.to_string(),
+                    client_name: viewer.client_name.clone(),
+                    view_only: viewer.view_only,
+                    connected_at_ms: host_config::epoch_ms(),
+                };
+                let cancel_reason = Arc::new(AtomicU8::new(DisconnectReason::Normal as u8));
+                let cancel_notify = Arc::new(tokio::sync::Notify::new());
+                let conn_clone = viewer.conn.clone();
+                let cr_clone = cancel_reason.clone();
+                let cn_clone = cancel_notify.clone();
+                let svc_clone = svc_events.clone();
+                let live_vo = Arc::new(AtomicBool::new(viewer.view_only));
+                let vo_clone = live_vo.clone();
+                let bar_info = Some((viewer_info.client_name.clone(), viewer_info.peer_ip.clone()));
+                let join = tokio::spawn(async move {
+                    if let Err(e) = handle_session(
+                        conn_clone,
+                        session_cfg,
+                        cr_clone,
+                        cn_clone,
+                        svc_clone,
+                        preopened_vdd,
+                        bar_info,
+                        vo_clone,
+                    )
+                    .await
+                    {
+                        herr!("session error: {e:#}");
+                    }
+                });
+
+                active = Some(ActiveSessionHandle {
+                    conn: viewer.conn,
+                    cancel_reason,
+                    cancel_notify,
+                    join,
+                    viewer_info,
+                    live_view_only: live_vo,
+                });
+                write_status(&cur_id, &cur_relay, &shim_handle, &active);
+            }
+            accept_res = tokio::time::timeout(Duration::from_millis(250), ep.accept()) => {
+                if let Ok(Some(inc)) = accept_res {
+                    let Ok(permit) = pending_auth_sem.clone().try_acquire_owned() else {
+                        inc.refuse();
+                        continue;
+                    };
+                    let Some(sh_lookup) = shim_handle.clone() else {
+                        inc.refuse();
+                        continue;
+                    };
+                    let cfg_auth = shared_cfg.clone();
+                    let rl_auth = rate_limiter.clone();
+                    let cs_sem = consent_sem.clone();
+                    let rt_auth = reconnect_tokens.clone();
+                    let tx_auth = auth_tx.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        match inc.await {
+                            Ok(conn) => {
+                                if let Some(auth_viewer) =
+                                    authenticate_incoming_v2(conn, sh_lookup, cfg_auth, rl_auth, cs_sem, rt_auth).await
+                                {
+                                    let _ = tx_auth.send(auth_viewer).await;
+                                }
+                            }
+                            Err(e) => herr!("accept error: {e}"),
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    if let Some(act) = active.take() {
+        act.kick_and_wait(DisconnectReason::ServiceStop).await;
+    }
+    if let Some(shim) = shim_handle {
+        shim.stop();
+    }
+    let _ = host_config::save_host_status(&HostRuntimeStatus {
+        device_id: cur_id,
+        relay: cur_relay,
+        relay_online: false,
+        id_in_use: false,
+        active_viewer: None,
+        updated_at_ms: host_config::epoch_ms(),
+        worker_pid: 0,
+        vdd_installed: vdd_ok,
+        is_system_service: service_managed,
+        host_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+    });
+    Ok(())
+}
+
+/// Entry point for unified MistRDP Host CLI subcommands:
+/// `--mist-host-install`, `--mist-host-uninstall`, `--mist-host-start`, `--mist-host-stop`,
+/// `--mist-host-service`, `--mist-host-worker`.
+pub fn run_unified_host_cli(args: &[String]) -> Result<()> {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = timeBeginPeriod(1);
+    }
+    let has = |k: &str| args.iter().any(|x| x == k);
+
+    if has("--mist-host-install") {
+        let fwd = win_service::extract_forwarded_args(args);
+        return win_service::install_unified_mistrdp_service(&fwd, true);
+    }
+    if has("--mist-host-uninstall") {
+        return win_service::uninstall_service();
+    }
+    if has("--mist-host-start") {
+        return win_service::start_service();
+    }
+    if has("--mist-host-stop") {
+        return win_service::stop_service();
+    }
+    if has("--mist-host-service") {
+        let fwd = win_service::extract_forwarded_args(args);
+        return win_service::run_service_dispatcher_mode(fwd, true);
+    }
+
+    // `--mist-host-worker` (either service-managed or standalone)
+    let service_managed = has("--service-managed");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(run_v2_host_loop(service_managed))
+}
+
+/// Legacy standalone `mist_host.exe` CLI entry point (preserves Alpha 6 flags + supports `--v2`).
+pub fn run_legacy_host_cli(args: Vec<String>) -> Result<()> {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = timeBeginPeriod(1);
+    }
+    let has = |k: &str| args.iter().any(|x| x == k);
+
+    if has("--v2") {
+        return run_unified_host_cli(&args);
+    }
+    if has("--install-service") {
+        let fwd = win_service::extract_forwarded_args(&args);
+        return win_service::install_service(&fwd, has("--start-service"));
+    }
+    if has("--uninstall-service") {
+        return win_service::uninstall_service();
+    }
+    if has("--service") {
+        let fwd = win_service::extract_forwarded_args(&args);
+        return win_service::run_service_dispatcher(fwd);
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(run_legacy_host_async(args))
+}
+
+async fn run_legacy_host_async(a: Vec<String>) -> Result<()> {
+    let has = |k: &str| a.iter().any(|x| x == k);
+    let get = |k: &str, d: &str| {
+        a.iter()
+            .position(|x| x == k)
+            .and_then(|i| a.get(i + 1).cloned())
+            .unwrap_or(d.into())
+    };
+
+    let w: u32 = get("--w", "1920").parse()?;
+    let h: u32 = get("--h", "1080").parse()?;
+    let kbps: u32 = get("--bitrate", "20000").parse()?;
+    let fps: u32 = get("--fps", "120").parse()?;
+    let keyint_secs: u64 = get("--keyint", "0").parse()?;
+    let addr: SocketAddr = get("--listen", "0.0.0.0:7700").parse()?;
+    let dial = get("--dial", "");
+    let relay = get("--relay", "");
+    let force_synthetic = has("--synthetic");
+    let force_sw = has("--sw");
+    let enable_444 = !has("--420") && std::env::var("MIST_420").is_err();
+    let view_only = has("--view-only") || std::env::var("MIST_VIEW_ONLY").is_ok();
+    let enable_clip = !has("--no-clip") && std::env::var("MIST_NO_CLIP").is_err();
+    let enable_cursor = !has("--no-cursor") && std::env::var("MIST_NO_CURSOR").is_err();
+    let no_vdd = has("--no-vdd") || std::env::var("MIST_NO_VDD").is_ok();
+    let service_managed = has("--service-managed");
+    let lock_on_disconnect = !has("--no-lock-on-disconnect")
+        && !has("--no-lock")
+        && std::env::var("MIST_NO_LOCK").is_err();
+    let block_local_input = !has("--no-privacy")
+        && !has("--no-block-local")
+        && std::env::var("MIST_NO_PRIVACY").is_err();
+    let local_takeover = !has("--no-local-takeover");
+    let kick_existing = !has("--no-kick-existing");
+
+    let stay = has("--stay") || service_managed || (!relay.is_empty() && !has("--seconds"));
+    let secs: u64 = if has("--seconds") {
+        get("--seconds", "20").parse()?
+    } else if stay {
+        0
+    } else {
+        20
+    };
+
+    let cfg = HostCfg {
+        w,
+        h,
+        kbps,
+        fps,
+        secs,
+        keyint_secs,
+        force_synthetic,
+        force_sw,
+        enable_444,
+        view_only,
+        enable_clip,
+        enable_cursor,
+        no_vdd,
+        lock_on_disconnect,
+        block_local_input,
+        local_takeover,
+        kick_existing,
+    };
+
+    let svc_events = if service_managed {
+        Some(Arc::new(WorkerControlEvents::open()))
+    } else {
+        None
+    };
+
+    if !relay.is_empty() {
+        let ep = server_endpoint("127.0.0.1:0".parse()?)?;
+        let qa = ep.local_addr()?;
+        shim(resolve_relay(&relay).await?, b'H', Some(qa)).await?;
+        hlog!("MistStream Host legacy v1 ready via relay {relay}");
+        run_accept_loop_v1(ep, cfg, stay, svc_events).await?;
+    } else if dial.is_empty() {
+        let ep = server_endpoint(addr)?;
+        hlog!("listening on {addr}, {w}x{h} {kbps}kbps {fps}fps");
+        run_accept_loop_v1(ep, cfg, stay, svc_events).await?;
+    } else {
+        hlog!("dialing viewer at {dial}, {w}x{h} {kbps}kbps {fps}fps");
+        let conn = client_endpoint()?.connect(dial.parse()?, "mist")?.await?;
+        let cr = Arc::new(AtomicU8::new(DisconnectReason::Normal as u8));
+        let cn = Arc::new(tokio::sync::Notify::new());
+        handle_session(conn, cfg, cr, cn, svc_events, None, None, Arc::new(AtomicBool::new(false))).await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn auth_precheck_enforces_all_three_policies_and_rate_limit() {
+        let ip = IpAddr::V4(Ipv4Addr::new(10, 20, 30, 40));
+        let mut rl = AuthRateLimiter::new();
+        let mut cfg = HostConfig::new_default();
+        cfg.set_password("CorrectHorse123").unwrap();
+
+        // 1. ConsentOrPassword
+        cfg.access_policy = AccessPolicy::ConsentOrPassword;
+        assert_eq!(
+            evaluate_auth_precheck(&cfg, &mut rl, ip, None),
+            AuthPrecheck::NeedsConsentPopup
+        );
+        assert_eq!(
+            evaluate_auth_precheck(&cfg, &mut rl, ip, Some("CorrectHorse123")),
+            AuthPrecheck::ApprovedByPassword
+        );
+
+        // 2. PasswordOnly -> rejects passwordless immediately
+        cfg.access_policy = AccessPolicy::PasswordOnly;
+        match evaluate_auth_precheck(&cfg, &mut rl, ip, None) {
+            AuthPrecheck::Denied { code, .. } => assert_eq!(code, "policy_password_only"),
+            other => panic!("expected policy_password_only, got {other:?}"),
+        }
+
+        // 3. ConsentOnly -> rejects password attempts
+        cfg.access_policy = AccessPolicy::ConsentOnly;
+        match evaluate_auth_precheck(&cfg, &mut rl, ip, Some("CorrectHorse123")) {
+            AuthPrecheck::Denied { code, .. } => assert_eq!(code, "policy_consent_only"),
+            other => panic!("expected policy_consent_only, got {other:?}"),
+        }
+        assert_eq!(
+            evaluate_auth_precheck(&cfg, &mut rl, ip, None),
+            AuthPrecheck::NeedsConsentPopup
+        );
+
+        // 4. 5 wrong passwords -> rate_limited lockout
+        cfg.access_policy = AccessPolicy::PasswordOnly;
+        for _ in 0..4 {
+            match evaluate_auth_precheck(&cfg, &mut rl, ip, Some("bad")) {
+                AuthPrecheck::Denied { code, .. } => assert_eq!(code, "wrong_password"),
+                other => panic!("expected wrong_password, got {other:?}"),
+            }
+        }
+        match evaluate_auth_precheck(&cfg, &mut rl, ip, Some("bad")) {
+            AuthPrecheck::Denied { code, .. } => assert_eq!(code, "rate_limited"),
+            other => panic!("expected rate_limited on 5th fail, got {other:?}"),
+        }
+        // Even correct password is blocked while locked out!
+        match evaluate_auth_precheck(&cfg, &mut rl, ip, Some("CorrectHorse123")) {
+            AuthPrecheck::Denied { code, .. } => assert_eq!(code, "rate_limited"),
+            other => panic!("expected rate_limited during lockout, got {other:?}"),
+        }
+    }
+}
