@@ -196,9 +196,79 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  relay-desktop:
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            kind: windows
+          - runner: macos-15
+            kind: macos
+    runs-on: ${{ matrix.runner }}
+    env:
+      VERSION: ${{ needs.check.outputs.relay_version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build and test the Windows relay
+        if: matrix.kind == 'windows'
+        shell: pwsh
+        working-directory: relay
+        run: |
+          cargo test --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Path ../dist | Out-Null
+          Copy-Item target/release/mist-relay.exe "../dist/MistRelay-v${env:VERSION}-windows-x64.exe"
+      - name: Build and package the macOS relay
+        if: matrix.kind == 'macos'
+        working-directory: relay
+        run: |
+          test "$(uname -m)" = arm64
+          cargo test --locked
+          cargo build --locked --release
+          stage="$(mktemp -d)"
+          app="$stage/MistRelay.app"
+          mkdir -p ../dist "$app/Contents/MacOS" "$app/Contents/Resources"
+          install -m 755 target/release/mist-relay "$app/Contents/MacOS/mist-relay"
+          install -m 644 assets/icon.icns "$app/Contents/Resources/icon.icns"
+          python3 - "$app/Contents/Info.plist" <<'PY'
+          import os, plistlib, sys
+          version = os.environ["VERSION"]
+          with open(sys.argv[1], "wb") as f:
+              plistlib.dump({
+                  "CFBundleExecutable": "mist-relay",
+                  "CFBundleIdentifier": "pw.shxj.mistrelay",
+                  "CFBundleName": "MistRelay",
+                  "CFBundlePackageType": "APPL",
+                  "CFBundleIconFile": "icon.icns",
+                  "CFBundleShortVersionString": version,
+                  "CFBundleVersion": version,
+                  "NSHighResolutionCapable": True,
+              }, f)
+          PY
+          codesign --force --sign - "$app"
+          codesign --verify --deep --strict "$app"
+          ditto -c -k --keepParent "$app" "../dist/MistRelay-v${VERSION}-macos-arm64.zip"
+          dmg="../dist/MistRelay-v${VERSION}-macos-arm64.dmg"
+          ln -s /Applications "$stage/Applications"
+          hdiutil create -volname MistRelay -srcfolder "$stage" -format UDZO "$dmg"
+          hdiutil verify "$dmg"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-relay-${{ matrix.kind }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 1
+
   draft:
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [check, windows, macos, relay]
+    needs: [check, windows, macos, relay, relay-desktop]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -216,5 +286,5 @@ jobs:
           cd dist
           sha256sum *.exe *.zip *.dmg *.tar.gz > SHA256SUMS.txt
           files=(./*.exe ./*.zip ./*.dmg ./*.tar.gz ./SHA256SUMS.txt)
-          notes="Windows x64, macOS Apple Silicon and Linux relay packages. The macOS app uses an ad-hoc signature and is not notarized."
+          notes="MistRDP for Windows x64 and macOS Apple Silicon; MistRelay for Windows x64, macOS Apple Silicon and Linux. The macOS app uses an ad-hoc signature and is not notarized."
           gh release create "$GITHUB_REF_NAME" --verify-tag --draft --generate-notes --title "MistRDP $GITHUB_REF_NAME" --notes "$notes" "${files[@]}"
