@@ -46,6 +46,8 @@ MistStream 的裝置 ID 連線需要自架中繼。從 GitHub Releases 取得 Mi
 
 在被控端的「家門密碼與進階」，以及連線端的 MistStream 快速連線或「編輯主機」，填入同一個中繼地址。欄位接受公網 IPv4 或網域，預設使用 UDP 7701，選用其他埠時可填 `relay.example.com:8801`
 
+<img src="docs/screenshots/mist-relay-zh-TW.png" alt="MistStream 中繼設定（示範資料）">
+
 ## 下載
 
 到 [Releases](https://github.com/tommy1616/mist-rdp/releases/latest) 下載：

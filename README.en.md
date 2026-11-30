@@ -46,6 +46,8 @@ MistStream device-ID connections use a self-hosted relay. Download the appropria
 
 Enter the same public IPv4 address or hostname in MistStream advanced settings on the host and Quick Connect or **Edit host** on the client. The port defaults to UDP 7701. To use another port, enter an address such as `relay.example.com:8801`. Then connect using the MistStream device ID.
 
+<img src="docs/screenshots/mist-relay-zh-TW.png" alt="MistStream relay settings with sample data (Traditional Chinese UI)">
+
 ## Download
 
 Get the files from [Releases](https://github.com/tommy1616/mist-rdp/releases/latest):
