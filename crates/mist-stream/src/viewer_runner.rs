@@ -55,6 +55,32 @@ unsafe extern "system" {
     fn timeBeginPeriod(u_period: u32) -> u32;
 }
 
+/// Keep the session alive while the window is hidden, minimized or occluded:
+/// opt out of Windows EcoQoS / timer-resolution throttling and block system sleep.
+fn keep_alive_in_background() {
+    use windows::Win32::System::Power::{ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetProcessInformation,
+    };
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+            | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        StateMask: 0,
+    };
+    unsafe {
+        let _ = SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            &state as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        );
+        let _ = SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+    }
+}
+
 const WM_APP_FRAME: u32 = WM_APP + 1;
 const WM_APP_CURSOR: u32 = WM_APP + 2;
 const WM_APP_STATUS: u32 = WM_APP + 3;
@@ -628,6 +654,14 @@ fn apply_embed_window_state(force_activate: bool) -> bool {
             viewer_hud::sync_hud_position();
             if !was_visible {
                 send_client_resize(hwnd, false);
+                // Back from the background: ask for a fresh keyframe so the picture is current at once.
+                let _ = with_ui_ctx(|ctx| {
+                    let th = ctx.shared.host_now_us();
+                    let _ = ctx
+                        .shared
+                        .out_tx
+                        .send(OutEvent::Reliable(pack_request_keyframe_ev(th)));
+                });
             }
         }
     }
@@ -2715,6 +2749,7 @@ fn run_viewer_with_cmds(
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = timeBeginPeriod(1);
     }
+    keep_alive_in_background();
 
     let hidden = opts.hidden;
     let force_sw = opts.force_sw;
