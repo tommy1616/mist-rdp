@@ -132,12 +132,14 @@ jobs:
           codesign --verify --deep --strict "$app"
           ditto -c -k --keepParent "$app" "dist/MistRDP-v${VERSION}-macos-arm64.zip"
           dmg="dist/MistRDP-v${VERSION}-macos-arm64.dmg"
+          ln -s /Applications "$stage/Applications"
           hdiutil create -volname MistRDP -srcfolder "$stage" -format UDZO "$dmg"
           hdiutil verify "$dmg"
           mount="$(mktemp -d)"
           hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$dmg"
           trap 'hdiutil detach "$mount"' EXIT
           test -x "$mount/MistRDP.app/Contents/MacOS/mist-rdp"
+          test -L "$mount/Applications"
       - uses: actions/upload-artifact@v4
         with:
           name: release-macos
