@@ -1,6 +1,6 @@
 [package]
 name = "mist-rdp"
-version = "0.6.4"
+version = "0.7.0"
 description = "MistRDP — Cross-platform Rust + Web RDP & MistStream 120fps remote desktop (Client + Host)"
 authors = ["SHXJ"]
 license = "MIT"
