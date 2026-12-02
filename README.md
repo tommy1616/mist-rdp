@@ -6,7 +6,7 @@
 
 **繁體中文** · [English](README.en.md)
 
-跨平台（Windows／macOS Apple Silicon）多分頁遠端桌面用戶端，使用 **Rust + Tauri v2 + 純 Rust IronRDP** 打造。
+跨平台（Windows／macOS Apple Silicon）多分頁遠端桌面用戶端，使用 **Rust + Tauri v2 + 純 Rust IronRDP** 打造，並整合 **MistStream 120fps 4:4:4 低延遲串流**。
 內建**零知識加密保管庫**，並可透過自己的 WebDAV 在多台裝置之間同步。
 
 [下載](https://github.com/tommy1616/mist-rdp/releases/latest) · [快捷鍵](#快捷鍵) · [安全模型](SECURITY.md)
@@ -18,9 +18,9 @@
 ## 為什麼選 MistRDP
 
 - **單一檔案、免安裝**：Windows 為可攜式 `.exe`，不需要 OpenSSL、不需要額外執行環境（使用系統內建的 WebView2）。
-- **純 Rust 的 RDP 引擎**：以 IronRDP 實作，沒有 C／OpenSSL 依賴，記憶體安全，建置單純。
+- **純 Rust 的 RDP 引擎 + MistStream 串流**：標準遠端桌面以 IronRDP 實作（無 C／OpenSSL 依賴）；另整合自研 MistStream（QUIC + NVENC／VideoToolbox，最高 120fps 4:4:4），同一視窗同時管理兩種協定。
 - **和原生 mstsc 一樣順手的快捷鍵**：`Win`、`Alt+Tab`、`Alt+F4`、`Ctrl+Esc` 都能轉送到遠端，連 `Ctrl+Alt+End`、`Ctrl+Alt+Break` 等 mstsc 專屬組合鍵都支援。
-- **多分頁同時連線**：一個視窗管理多台主機，分頁可用滑鼠中鍵直接關閉。
+- **多分頁同時連線**：一個視窗管理多台主機，RDP 分頁顯示綠點、MistStream 分頁顯示藍點，一眼分辨連線模式；分頁可用滑鼠中鍵直接關閉。
 - **保管庫零知識**：主機與密碼只以 Argon2id + AES-256-GCM 加密後存放，WebDAV 伺服器永遠只看到密文。
 - **自己的資料自己管（BYOS）**：用你自己的 WebDAV／NAS 同步，不需要註冊帳號，也沒有雲端服務可以被關閉。
 - **適合公司與團隊使用**：自己架一台 WebDAV 伺服器（NAS、Nextcloud、Apache／nginx 等皆可）就能讓團隊共用主機清單，資料全在內網或自家主機，不經過第三方雲端；伺服器只存密文，管理者也看不到密碼。
@@ -32,7 +32,7 @@
 
 ## 截圖
 
-| 首頁（多保管庫看板） | 設定 |
+| 首頁（多保管庫看板與多分頁） | 設定（含預設 MistStream 中繼與連線測試） |
 |---|---|
 | <img src="docs/screenshots/hosts-zh-TW.png" alt="首頁"> | <img src="docs/screenshots/settings-zh-TW.png" alt="設定"> |
 | **App 鎖定** | **English UI** |
@@ -42,11 +42,15 @@
 
 ## 自架 MistStream 中繼
 
-MistStream 的裝置 ID 連線需要自架中繼。從 GitHub Releases 取得 MistRelay 的 Linux 套件，解壓後執行 `sudo bash ./install-linux-systemd.sh`，並在 VPS 防火牆放行 UDP 7701。[MistRelay 的部署文件](relay/README.md)說明如何驗證服務及查看管理頁
+MistStream 的裝置 ID 連線需要自架中繼。從 GitHub Releases 取得 MistRelay 的 Linux 套件，解壓後執行 `sudo bash ./install-linux-systemd.sh`，並在 VPS 防火牆放行 UDP 7701。[MistRelay 的部署文件](relay/README.md)說明如何驗證服務及查看管理頁。
 
-在被控端的「家門密碼與進階」，以及連線端的 MistStream 快速連線或「編輯主機」，填入同一個中繼地址。欄位接受公網 IPv4 或網域，預設使用 UDP 7701，選用其他埠時可填 `relay.example.com:8801`
+在「**設定 → MistStream 預設中繼伺服器**」填寫一次中繼地址即可，欄位接受公網 IPv4 或網域（預設 UDP 7701，使用其他埠時可填 `relay.example.com:8801`），並可隨加密保管庫同步到多台裝置：
 
-<img src="docs/screenshots/mist-relay-zh-TW.png" alt="MistStream 中繼設定（示範資料）">
+- **多台電腦共用同一個中繼**：新增或編輯主機時把自訂中繼留空，即自動套用預設中繼；快速連線與最近連線也會優先採用預設中繼。若個別主機需要連往其他中繼，仍可在「編輯主機」單獨覆寫。
+- **內建連線測試與一鍵同步**：設定頁、被控端「家門密碼與進階」、主機編輯與提示視窗皆提供「**測試連線**」按鈕，直接發送 UDP 探測確認中繼可達與延遲；Windows 端另可在設定頁一鍵「同步至本機被控端」。
+- **未設定時自動引導**：若尚未設定預設中繼即嘗試以裝置 ID 連線，介面會自動彈出提示視窗，讓你填入並可選擇儲存為預設中繼後直接連線。
+
+<img src="docs/screenshots/mist-relay-zh-TW.png" alt="MistStream 中繼設定與連線測試（示範資料）">
 
 ## 下載
 
@@ -98,14 +102,15 @@ MistRDP 有兩種快捷鍵模式，可在遠端連線中按標題列右側的按
 |---|---|
 | 滑鼠中鍵（滾輪）點分頁 | 關閉該遠端連線 |
 | 雙擊主機卡片 | 連線 |
-| 頂部輸入列 `Enter` | 快速連線（可選解析度） |
+| 頂部輸入列 `Enter` | 快速連線（可選 RDP 或 MistStream） |
 | 左下角「鎖定」 | 立即鎖定 App |
 
 切換分頁或視窗失焦時，MistRDP 會自動放開 `Ctrl／Alt／Shift／Win`，避免按鍵卡在遠端。
 
 ## 功能總覽
 
-- **多分頁 RDP**：同時連多台 Windows 主機，切換分頁不會中斷連線。
+- **多分頁 RDP 與 MistStream**：同時連多台遠端主機，切換分頁不會中斷連線；分頁狀態點以綠色標示 RDP、藍色標示 MistStream。
+- **MistStream 低延遲串流**：QUIC 傳輸 + NVENC／VideoToolbox 硬體編解碼，支援 120fps 與 4:4:4 色彩；動態畫質自適應在 NVENC 端採用線上即時重設（`nvEncReconfigureEncoder`，切換耗時 < 1 ms）與低緩衝背壓控制，弱網升降階快速平滑不卡頓。
 - **自動隱藏工具列與真全螢幕**：連線中頂端工具列收成小膠囊（可釘選）；全螢幕隱藏自訂標題列，並與系統全螢幕保持同步。
 - **動態解析度**：以 `DRDYNVC` Display Control 讓遠端畫面隨視窗或全螢幕大小自動調整；也可固定 1280×720 到 4K。
 - **畫質切換**：無損 32-bit 與 RemoteFX 省頻寬模式一鍵切換。
@@ -118,7 +123,7 @@ MistRDP 有兩種快捷鍵模式，可在遠端連線中按標題列右側的按
   - 可建立或連線多個 WebDAV 保管庫，並可個別測試連線。
   - App 解鎖期間，已解鎖的 WebDAV 保管庫每 10 秒同步一次，每個保管庫同一時間只跑一個同步。
   - 首次建立使用 `If-None-Match: *`，更新使用強 `ETag` 搭配 `If-Match`，版本衝突時會重新取得並合併後重試。
-  - 主機與群組在裝置上合併；刪除的項目以墓碑保留，離線很久的裝置回來也不會讓已刪除的資料復活。
+  - 主機、群組與預設 MistStream 中繼設定都在裝置上合併；刪除的項目以墓碑保留，離線很久的裝置回來也不會讓已刪除的資料復活。
 - **本機保管庫位置**：Windows 為 `%ProgramData%\MistRDP\mist-rdp.vault.json`。若目標為空，會自動複製舊的加密保管庫，**舊檔保留、不會覆蓋**；舊版 WebDAV 連線會變成獨立的遠端保管庫。
 - **App 主密碼**只以雜湊存在本機的 `app-security.json`，**不會同步**到 WebDAV。
 - **多語言（i18n）**：內建繁體中文與 English，在「設定 → 語言」即時切換；新增語言只需複製 `frontend/locales/en.js` 翻譯後註冊即可，詳見[貢獻指南](CONTRIBUTING.md)。
@@ -138,20 +143,24 @@ MistRDP 有兩種快捷鍵模式，可在遠端連線中按標題列右側的按
 
 ```text
 mist-rdp/
-├── .github/workflows/ci.yml   # Windows + macOS CI（cargo test + JS 語法檢查）
+├── .github/workflows/         # CI 與跨平台 Release 建置流程
+├── crates/mist-stream/        # MistStream QUIC 串流引擎（NVENC／D3D11／VideoToolbox／自適應畫質）
+├── relay/                     # MistRelay 自架中繼伺服器（Linux systemd 部署）
 ├── docs/screenshots/          # README 截圖（範例資料）
 ├── frontend/                  # Web UI（HTML / CSS / JS，無打包工具）
 │   ├── index.html
 │   ├── style.css
 │   ├── i18n.js                # tr() 與語言切換
 │   ├── locales/               # zh-TW.js、en.js 語言包
-│   ├── app.js                 # 主程式與遠端工作階段
+│   ├── app.js                 # 主程式與 RDP 遠端工作階段
+│   ├── mist-ui.js             # MistStream 介面、預設中繼、連線測試與最近連線
 │   ├── vault-ui.js            # 多保管庫介面與同步排程
 │   └── app-security.js        # App 鎖定介面
 ├── src-tauri/                 # Tauri v2 + IronRDP Rust 後端
 │   └── src/
 │       ├── main.rs            # Tauri 命令與視窗生命週期
 │       ├── rdp.rs             # 多工作階段 IronRDP 引擎（畫面、音訊、剪貼簿、RDPDR）
+│       ├── mist_bridge.rs     # MistStream Host／Viewer 橋接與中繼探測命令
 │       ├── vault.rs           # Argon2id + AES-256-GCM 保管庫、LWW 合併、滾動備份
 │       ├── profiles.rs        # WebDAV 保管庫登錄與各自快取
 │       ├── sync.rs            # 零知識 WebDAV 同步引擎
@@ -179,9 +188,9 @@ cargo build --release
 
 ## Release 建置
 
-推送和程式版本相同的標籤（例如 `v0.6.5`）後，GitHub Actions 會用該標籤的公開原始碼建置 Windows x64、macOS Apple Silicon 與 MistRelay Linux x86_64／ARM64，並在測試通過後建立含 SHA-256 校驗檔的 Release 草稿。macOS 套件採用臨時簽章，尚未經 Apple 公證
+推送和程式版本相同的標籤（例如 `v0.7.2`）後，GitHub Actions 會用該標籤的公開原始碼建置 Windows x64、macOS Apple Silicon 與 MistRelay Linux x86_64／ARM64，並在測試通過後建立含 SHA-256 校驗檔的 Release 草稿。macOS 套件採用臨時簽章，尚未經 Apple 公證。
 
-在 **Actions → Build release → Run workflow** 手動執行時，可以測試各平台的建置及下載測試產物
+在 **Actions → Build release → Run workflow** 手動執行時，可以測試各平台的建置及下載測試產物。
 
 ## 致謝
 
