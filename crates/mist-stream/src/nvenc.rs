@@ -207,9 +207,7 @@ impl Encoder {
         r
     }
 
-    pub fn new(device: &ID3D11Device, s: Settings) -> Result<Self> {
-        let (api, enc) = Self::open(device)?;
-        let mut me = Encoder { api, enc, out: null_mut(), settings: s.clone(), frame_idx: 0 };
+    fn build_init_config(&self, s: &Settings) -> Result<(NV_ENC_CONFIG, NV_ENC_INITIALIZE_PARAMS)> {
         let codec = s.codec.guid();
         let preset = match s.preset {
             1 => NV_ENC_PRESET_P1_GUID,
@@ -224,7 +222,7 @@ impl Encoder {
         let mut pc: NV_ENC_PRESET_CONFIG = unsafe { zero() };
         pc.version = NV_ENC_PRESET_CONFIG_VER;
         pc.presetCfg.version = NV_ENC_CONFIG_VER;
-        call!(me, nvEncGetEncodePresetConfigEx, me.enc, codec, preset, tuning, &mut pc);
+        call!(self, nvEncGetEncodePresetConfigEx, self.enc, codec, preset, tuning, &mut pc);
         let mut cfg = pc.presetCfg;
         cfg.version = NV_ENC_CONFIG_VER;
         cfg.gopLength = NVENC_INFINITE_GOPLENGTH;
@@ -234,9 +232,9 @@ impl Encoder {
         let max_bps = ((s.bitrate_kbps as u64).saturating_mul(1600)).min(u32::MAX as u64) as u32;
         cfg.rcParams.averageBitRate = avg_bps;
         cfg.rcParams.maxBitRate = max_bps;
-        let vbv = ((max_bps as f32 / s.fps.max(1) as f32) * s.vbv_frames) as u32;
-        cfg.rcParams.vbvBufferSize = vbv;
-        cfg.rcParams.vbvInitialDelay = vbv;
+        let vbv = ((max_bps as f32 / s.fps.max(1) as f32) * s.vbv_frames.max(0.5)) as u32;
+        cfg.rcParams.vbvBufferSize = vbv.max(16_384);
+        cfg.rcParams.vbvInitialDelay = vbv.max(16_384);
         cfg.rcParams.set_zeroReorderDelay(1);
         cfg.rcParams.lookaheadDepth = 0;
         cfg.rcParams.set_enableLookahead(0);
@@ -287,17 +285,24 @@ impl Encoder {
         ip.encodeHeight = s.height;
         ip.darWidth = s.width;
         ip.darHeight = s.height;
-        ip.frameRateNum = s.fps;
+        ip.frameRateNum = s.fps.max(1);
         ip.frameRateDen = 1;
         ip.enableEncodeAsync = 0;
         ip.enablePTD = 1;
-        ip.encodeConfig = &mut cfg;
         ip.tuningInfo = tuning;
         ip.bufferFormat = if s.input_nv12 {
             NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_NV12
         } else {
             NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_ARGB
         };
+        Ok((cfg, ip))
+    }
+
+    pub fn new(device: &ID3D11Device, s: Settings) -> Result<Self> {
+        let (api, enc) = Self::open(device)?;
+        let mut me = Encoder { api, enc, out: null_mut(), settings: s.clone(), frame_idx: 0 };
+        let (mut cfg, mut ip) = me.build_init_config(&s)?;
+        ip.encodeConfig = &mut cfg;
         call!(me, nvEncInitializeEncoder, me.enc, &mut ip);
 
         let mut bs: NV_ENC_CREATE_BITSTREAM_BUFFER = unsafe { zero() };
@@ -305,6 +310,24 @@ impl Encoder {
         call!(me, nvEncCreateBitstreamBuffer, me.enc, &mut bs);
         me.out = bs.bitstreamBuffer;
         Ok(me)
+    }
+
+    /// Reconfigure bitrate / FPS / VBV in-place (< 1 ms) without tearing down NVENC or D3D11 resources.
+    pub fn reconfigure(&mut self, bitrate_kbps: u32, fps: u32, vbv_frames: f32) -> Result<()> {
+        let mut next = self.settings.clone();
+        next.bitrate_kbps = bitrate_kbps.max(500);
+        next.fps = fps.max(1);
+        next.vbv_frames = vbv_frames.max(0.5);
+        let (mut cfg, mut ip) = self.build_init_config(&next)?;
+        ip.encodeConfig = &mut cfg;
+        let mut rp: NV_ENC_RECONFIGURE_PARAMS = unsafe { zero() };
+        rp.version = NV_ENC_RECONFIGURE_PARAMS_VER;
+        rp.reInitEncodeParams = ip;
+        rp.set_resetEncoder(1);
+        rp.set_forceIDR(1);
+        call!(self, nvEncReconfigureEncoder, self.enc, &mut rp);
+        self.settings = next;
+        Ok(())
     }
 
     pub fn register(&self, tex: &ID3D11Texture2D) -> Result<Registered> {
@@ -434,5 +457,26 @@ mod tests {
             let vv = yuv.v()[(y / 2) * vs + (x / 2)];
             println!("{name:5}: Y={yv:3} U={uv:3} V={vv:3} (enc={}us)", t.submit_us + t.lock_us);
         }
+    }
+
+    #[test]
+    fn nvenc_live_reconfigure_succeeds() {
+        let Ok((dev, _ctx, _)) = create_device("NVIDIA") else { return };
+        let (w, h) = (320u32, 160u32);
+        let tex = create_bgra_texture(&dev, w, h).unwrap();
+        let mut enc = Encoder::new(&dev, Settings::low_latency(Codec::H264, w, h)).unwrap();
+        let reg = enc.register(&tex).unwrap();
+        let (bs1, _) = enc.encode(&reg, 0, true).unwrap();
+        assert!(!bs1.is_empty());
+
+        let t0 = Instant::now();
+        enc.reconfigure(3_000, 30, 1.25).unwrap();
+        let reconf_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(enc.settings.bitrate_kbps, 3_000);
+        assert_eq!(enc.settings.fps, 30);
+
+        let (bs2, _) = enc.encode(&reg, 1, true).unwrap();
+        assert!(!bs2.is_empty());
+        println!("nvenc live reconfigure took {reconf_ms:.2} ms");
     }
 }

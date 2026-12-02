@@ -1713,79 +1713,7 @@ struct DecodeStats {
     last_dims: (usize, usize),
 }
 
-const STALL_TIMEOUT: Duration = Duration::from_millis(1250);
-const STABLE_FRAME_GAP: Duration = Duration::from_millis(750);
-const STABLE_QUALITY_TIME: Duration = Duration::from_secs(10);
-const DISPLAY_CHANGE_GRACE: Duration = Duration::from_secs(2);
-
-struct AdaptiveQuality {
-    preferred: i32,
-    reduced: bool,
-    initial_frames: u64,
-    frames: u64,
-    last_progress: Instant,
-    stable_since: Option<Instant>,
-    ignore_until: Instant,
-}
-
-impl AdaptiveQuality {
-    fn new(preferred: i32, frames: u64, now: Instant) -> Self {
-        Self {
-            preferred,
-            reduced: false,
-            initial_frames: frames,
-            frames,
-            last_progress: now,
-            stable_since: None,
-            ignore_until: now,
-        }
-    }
-
-    fn display_changing(&mut self, now: Instant) {
-        self.ignore_until = now + DISPLAY_CHANGE_GRACE;
-        self.stable_since = None;
-        self.last_progress = self.ignore_until;
-    }
-
-    fn cycle(&mut self, now: Instant) -> i32 {
-        self.preferred = (self.preferred + 1) % (QUALITY_LOW_BW + 1);
-        self.reduced = false;
-        self.display_changing(now);
-        self.preferred
-    }
-
-    fn tick(&mut self, now: Instant, frames: u64) -> Option<i32> {
-        let progressed = self.frames != frames;
-        self.frames = frames;
-        if frames == self.initial_frames || now < self.ignore_until {
-            return None;
-        }
-
-        let gap = now.saturating_duration_since(self.last_progress);
-        if progressed {
-            self.last_progress = now;
-        }
-
-        if self.reduced {
-            if gap >= STABLE_FRAME_GAP {
-                self.stable_since = None;
-            }
-            if progressed {
-                let since = *self.stable_since.get_or_insert(now);
-                if now.duration_since(since) >= STABLE_QUALITY_TIME {
-                    self.reduced = false;
-                    self.display_changing(now);
-                    return Some(self.preferred);
-                }
-            }
-        } else if self.preferred != QUALITY_LOW_BW && !progressed && gap >= STALL_TIMEOUT {
-            self.reduced = true;
-            self.stable_since = None;
-            return Some(QUALITY_LOW_BW);
-        }
-        None
-    }
-}
+// AdaptiveQuality is shared via `crate::net::AdaptiveQuality`.
 
 impl DecodeStats {
     fn new() -> Self {
@@ -2530,17 +2458,23 @@ async fn run_network(
                 {
                     return;
                 }
-                let mut quality_tick = tokio::time::interval(Duration::from_millis(250));
+                let mut quality_tick = tokio::time::interval(Duration::from_millis(100));
                 quality_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     tokio::select! {
                         _ = quality_tick.tick() => {
+                            let now = Instant::now();
+                            let host_q = sh.session_meta.lock().unwrap().quality;
+                            quality.sync_from_host(host_q, now);
                             let frames = sh.frames_decoded.load(Ordering::Relaxed);
-                            if let Some(preset) = quality.tick(Instant::now(), frames) {
+                            let rtt_ms = c.rtt().as_secs_f64() * 1000.0;
+                            if let Some(preset) = quality.tick(now, frames, Some(rtt_ms)) {
                                 if s.write_all(&pack_set_quality_ev(sh.host_now_us(), preset)).await.is_err() {
                                     break;
                                 }
-                                sh.reduced_quality.store(quality.reduced, Ordering::Relaxed);
+                            }
+                            let reduced_now = quality.is_reduced();
+                            if sh.reduced_quality.swap(reduced_now, Ordering::Relaxed) != reduced_now {
                                 post(WM_APP_STATUS);
                             }
                         }
@@ -3212,17 +3146,20 @@ mod tests {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
         let mut quality = AdaptiveQuality::new(QUALITY_HIGH_444, 0, start);
-        assert_eq!(quality.tick(at(1_500), 0), None);
-        assert_eq!(quality.tick(at(1_750), 1), None);
-        assert_eq!(quality.tick(at(2_750), 1), None);
-        assert_eq!(quality.tick(at(3_000), 1), Some(QUALITY_LOW_BW));
-        assert_eq!(quality.tick(at(3_250), 2), None);
-        assert_eq!(quality.tick(at(4_000), 2), None);
-        for n in 0..40 {
-            assert_eq!(quality.tick(at(4_250 + n * 250), 3 + n), None);
+        assert_eq!(quality.tick(at(1_500), 0, Some(15.0)), None);
+        assert_eq!(quality.tick(at(1_750), 1, Some(15.0)), None);
+        assert_eq!(quality.tick(at(2_100), 1, Some(15.0)), None);
+        assert_eq!(quality.tick(at(2_260), 1, Some(15.0)), Some(QUALITY_LOW_BW));
+        assert_eq!(quality.tick(at(2_900), 2, Some(15.0)), None);
+        // Gap >= 600ms resets stability timer
+        assert_eq!(quality.tick(at(3_600), 2, Some(15.0)), None);
+        for n in 0..32 {
+            assert_eq!(quality.tick(at(3_700 + n * 250), 3 + n, Some(15.0)), None);
         }
-        assert_eq!(quality.tick(at(14_250), 43), Some(QUALITY_HIGH_444));
-        assert_eq!(quality.tick(at(15_750), 43), None);
+        // Steps up smoothly: LOW_BW -> BALANCED after 8s continuous flow
+        assert_eq!(quality.tick(at(11_700), 35, Some(15.0)), Some(QUALITY_BALANCED));
+        // Inside display-change grace (1200ms), stall is ignored
+        assert_eq!(quality.tick(at(12_800), 35, Some(15.0)), None);
     }
 
     #[test]
@@ -3230,14 +3167,14 @@ mod tests {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
         let mut quality = AdaptiveQuality::new(QUALITY_HIGH_444, 0, start);
-        quality.tick(at(250), 1);
+        quality.tick(at(250), 1, Some(15.0));
         quality.display_changing(at(300));
-        assert_eq!(quality.tick(at(3_000), 1), None);
-        assert_eq!(quality.tick(at(3_550), 1), Some(QUALITY_LOW_BW));
-        assert_eq!(quality.cycle(at(3_600)), QUALITY_BALANCED);
-        assert!(!quality.reduced);
-        assert_eq!(quality.cycle(at(3_700)), QUALITY_LOW_BW);
-        assert_eq!(quality.tick(at(20_000), 1), None);
+        assert_eq!(quality.tick(at(1_400), 1, Some(15.0)), None);
+        assert_eq!(quality.tick(at(2_050), 1, Some(15.0)), Some(QUALITY_LOW_BW));
+        assert_eq!(quality.cycle(at(2_100)), QUALITY_BALANCED);
+        assert!(!quality.is_reduced());
+        assert_eq!(quality.cycle(at(2_200)), QUALITY_LOW_BW);
+        assert_eq!(quality.tick(at(20_000), 1, Some(15.0)), None);
     }
 
     #[test]

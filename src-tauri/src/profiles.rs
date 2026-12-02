@@ -135,6 +135,18 @@ impl WebDavProfiles {
         views.sort_by(|a,b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
         Ok(views)
     }
+
+    pub fn first_default_mist_relay(&self) -> Option<String> {
+        let entries = self.entries.lock().ok()?.clone();
+        for profile in entries {
+            if let Ok(vault) = profile.vault.lock() {
+                if let Some(relay) = vault.default_mist_relay() {
+                    return Some(relay);
+                }
+            }
+        }
+        None
+    }
 }
 
 #[cfg(test)]

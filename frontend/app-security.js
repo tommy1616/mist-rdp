@@ -40,7 +40,7 @@ async function lockApp(auto = false) {
   try {
     const status = await invoke('app_lock');
     document.querySelectorAll('dialog[open]').forEach(dialog => dialog.close());
-    document.querySelectorAll('.modal.open').forEach(modal => modal.classList.remove('open'));
+    document.querySelectorAll('.modal-backdrop.open').forEach(modal => modal.classList.remove('open'));
     document.querySelectorAll('input[type=password]').forEach(field => { field.value = ''; });
     state.pendingPrompt = null;
     $('appUnlockFeedback').textContent = '';

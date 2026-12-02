@@ -253,5 +253,21 @@ window.I18N['zh-TW'] = {
   "justNow": "剛剛",
   "minsAgo": "{n} 分鐘前",
   "hoursAgo": "{n} 小時前",
-  "daysAgo": "{n} 天前"
+  "daysAgo": "{n} 天前",
+  "removeRecent": "移除此紀錄",
+  "mistDefaultRelayTitle": "MistStream 預設中繼伺服器",
+  "mistDefaultRelayLabel": "預設中繼位址",
+  "mistDefaultRelayCaption": "留空自訂中繼的主機、快速連線與最近連線都會自動使用此中繼，多台電腦可共用同一個中繼並隨保管庫同步",
+  "mistHostRelayCaption": "留空即自動沿用預設中繼；填寫則僅供此主機獨立覆寫（多台電腦可共用同一個中繼）",
+  "mistRelayApplyToHost": "同步至本機被控端",
+  "mistRelayAppliedToHost": "已同步至本機被控端設定",
+  "mistRelayDefaultHint": "預設：{relay}",
+  "mistRelayFollowDefault": "留空沿用預設：{relay}",
+  "mistRelayTesting": "正在測試中繼伺服器連線…",
+  "mistRelayTestOk": "連線成功：{addr}（延遲 {rtt} ms）",
+  "mistRelayTestFail": "無法連線：{error}",
+  "mistRelayEnterFirst": "請先輸入中繼伺服器位址",
+  "mistRelayPromptTitle": "設定 MistStream 中繼伺服器",
+  "mistRelayPromptDesc": "透過裝置 ID 連線需要自架 MistRelay 位址，設定一次後即可自動套用到後續連線",
+  "mistRelaySaveAsDefault": "設為預設中繼（快速連線、最近連線與未指定中繼的主機共用）"
 };

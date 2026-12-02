@@ -294,6 +294,23 @@
                   <code id="settingsVaultPath">—</code>
                 </div>
               </div>
+
+              <div class="settings-card" id="mistRelaySettingsCard">
+                <strong data-i18n="mistDefaultRelayTitle">MistStream 預設中繼伺服器</strong>
+                <div class="field">
+                  <label data-i18n="mistDefaultRelayLabel" for="settingsMistRelay">預設中繼位址</label>
+                  <div class="input-with-action">
+                    <input data-i18n-placeholder="mistRelayPlaceholder" id="settingsMistRelay" class="mono" placeholder="IP 或網域，預設埠 7701">
+                    <button data-i18n="testConnection" type="button" class="btn btn-sm" id="btnSettingsRelayTest">測試連線</button>
+                  </div>
+                </div>
+                <p data-i18n="mistDefaultRelayCaption" class="vault-caption">留空自訂中繼的主機、快速連線與最近連線都會自動使用此中繼，多台電腦可共用同一個中繼並隨保管庫同步</p>
+                <p id="settingsRelayFeedback" class="relay-feedback" role="status"></p>
+                <div class="field-row" style="gap:8px;flex-wrap:wrap;">
+                  <button data-i18n="save" type="button" class="btn btn-primary" id="btnSettingsRelaySave">儲存</button>
+                  <button data-i18n="mistRelayApplyToHost" type="button" class="btn hidden" id="btnSettingsRelayApplyHost">同步至本機被控端</button>
+                </div>
+              </div>
             </div>
 
             <div class="settings-card" id="syncCard">
@@ -454,7 +471,12 @@
       </div>
       <div class="field">
         <label data-i18n="mistRelayLabel" for="hostMistRelay">自訂中繼伺服器（選填）</label>
-        <input data-i18n-placeholder="mistRelayPlaceholder" id="hostMistRelay" class="mono" placeholder="IP 或網域，預設埠 7701">
+        <div class="input-with-action">
+          <input data-i18n-placeholder="mistRelayPlaceholder" id="hostMistRelay" class="mono" placeholder="IP 或網域，預設埠 7701">
+          <button data-i18n="testConnection" type="button" class="btn btn-sm" id="btnHostRelayTest" data-fallback-default="1">測試連線</button>
+        </div>
+        <p data-i18n="mistHostRelayCaption" class="vault-caption">留空即自動沿用預設中繼；填寫則僅供此主機獨立覆寫（多台電腦可共用同一個中繼）</p>
+        <p id="hostRelayFeedback" class="relay-feedback" role="status"></p>
       </div>
     </div>
     <div class="switch-grid-2col">
@@ -569,7 +591,11 @@
       <label class="gate-dav-check hidden" id="mistDlgClearPwdWrap"><input id="mistDlgClearPwd" type="checkbox"> <span data-i18n="mistClearHomePwd">清除家門密碼</span></label>
       <div class="field">
         <label data-i18n="mistRelayLabel" for="mistDlgRelay">自訂中繼伺服器（選填）</label>
-        <input data-i18n-placeholder="mistRelayPlaceholder" id="mistDlgRelay" class="mono" placeholder="IP 或網域，預設埠 7701">
+        <div class="input-with-action">
+          <input data-i18n-placeholder="mistRelayPlaceholder" id="mistDlgRelay" class="mono" placeholder="IP 或網域，預設埠 7701">
+          <button data-i18n="testConnection" type="button" class="btn btn-sm" id="btnMistDlgRelayTest">測試連線</button>
+        </div>
+        <p id="mistDlgRelayFeedback" class="relay-feedback" role="status"></p>
       </div>
       <label class="gate-dav-check"><input id="mistDlgLockOnDisc" type="checkbox"> <span data-i18n="mistLockOnDisconnect">斷線時自動鎖定 Windows</span></label>
       <label class="gate-dav-check"><input id="mistDlgBlockLocal" type="checkbox"> <span data-i18n="mistBlockLocalInput">遠端操控時鎖定本機鍵鼠</span></label>
@@ -622,6 +648,28 @@
       <div class="gate-actions">
         <button data-i18n="cancel" type="button" class="btn" id="btnMistAuthCancel">取消</button>
         <button data-i18n="mistAuthSubmit" type="submit" class="btn btn-primary hidden" id="btnMistAuthSubmit">驗證並連線</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog class="group-dialog webdav-dialog mist-auth-dialog" id="mistRelayPromptDialog" aria-labelledby="mistRelayPromptTitle">
+    <form class="gate-form" id="mistRelayPromptForm">
+      <h2 data-i18n="mistRelayPromptTitle" id="mistRelayPromptTitle">設定 MistStream 中繼伺服器</h2>
+      <p data-i18n="mistRelayPromptDesc" class="vault-caption" id="mistRelayPromptDesc">透過裝置 ID 連線需要自架 MistRelay 位址，設定一次後即可自動套用到後續連線</p>
+      <div class="field">
+        <label data-i18n="mistRelayLabel" for="mistPromptRelay">自架中繼伺服器（裝置 ID 連線用）</label>
+        <div class="input-with-action">
+          <input data-i18n-placeholder="mistRelayPlaceholder" id="mistPromptRelay" class="mono" placeholder="IP 或網域，預設埠 7701" required>
+          <button data-i18n="testConnection" type="button" class="btn btn-sm" id="btnMistPromptRelayTest">測試連線</button>
+        </div>
+        <p id="mistPromptRelayFeedback" class="relay-feedback" role="status"></p>
+      </div>
+      <label class="gate-dav-check" id="mistPromptSaveDefaultWrap">
+        <input id="mistPromptSaveDefault" type="checkbox" checked>
+        <span data-i18n="mistRelaySaveAsDefault">設為預設中繼（快速連線、最近連線與未指定中繼的主機共用）</span>
+      </label>
+      <div class="gate-actions">
+        <button data-i18n="cancel" type="button" class="btn" id="btnMistPromptCancel">取消</button>
+        <button data-i18n="connect" type="submit" class="btn btn-primary" id="btnMistPromptSubmit">連線</button>
       </div>
     </form>
   </dialog>

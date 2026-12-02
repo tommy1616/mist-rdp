@@ -55,6 +55,196 @@ pub async fn resolve_relay(address: &str) -> Result<SocketAddr> {
     .with_context(|| format!("中繼網域 {host} 沒有 IPv4 位址"))
 }
 
+/// Result of actively probing a MistRelay UDP server.
+#[derive(Debug, Clone)]
+pub struct RelayProbeResult {
+    pub resolved_addr: SocketAddr,
+    pub rtt_ms: u32,
+}
+
+/// Actively probe a MistRelay v2 UDP endpoint without registering a host room.
+/// Sends a lightweight viewer lookup (`rv00000000<tag>`) and expects `QO` / `QP` back.
+pub async fn probe_relay(address: &str) -> Result<RelayProbeResult> {
+    let relay_addr = resolve_relay(address).await?;
+    let sock = tokio::net::UdpSocket::bind("0.0.0.0:0")
+        .await
+        .context("無法建立 UDP 測試通訊端")?;
+    let tag: u16 = ((now_us() ^ 0x5A3C) as u16).max(1);
+    let tb = tag.to_le_bytes();
+    let mut probe = [0u8; 12];
+    probe[0] = b'r';
+    probe[1] = b'v';
+    probe[2..10].copy_from_slice(b"00000000");
+    probe[10] = tb[0];
+    probe[11] = tb[1];
+
+    let mut buf = [0u8; 256];
+    for _attempt in 0..3 {
+        let sent_at = Instant::now();
+        sock.send_to(&probe, relay_addr)
+            .await
+            .with_context(|| format!("無法送出測試封包至 {relay_addr}"))?;
+        let deadline = sent_at + Duration::from_millis(750);
+        loop {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            match tokio::time::timeout(rem, sock.recv_from(&mut buf)).await {
+                Ok(Ok((n, from))) => {
+                    if from != relay_addr || n < 2 || buf[0] != b'Q' {
+                        continue;
+                    }
+                    let rtt_ms = sent_at.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                    match buf[1] {
+                        b'O' | b'P' => {
+                            return Ok(RelayProbeResult {
+                                resolved_addr: relay_addr,
+                                rtt_ms,
+                            });
+                        }
+                        b'E' => {
+                            let msg = String::from_utf8_lossy(&buf[2..n]).trim().to_string();
+                            bail!("中繼伺服器回應錯誤：{}", if msg.is_empty() { "unknown" } else { &msg });
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(Err(e)) => bail!("接收中繼回應失敗：{e}"),
+                Err(_) => break,
+            }
+        }
+    }
+    bail!("中繼伺服器無回應（UDP {relay_addr} 逾時，請確認位址、連接埠與防火牆）")
+}
+
+/// Shared adaptive quality controller for Windows and macOS MistStream viewers.
+/// Drops to `QUALITY_LOW_BW` quickly on stall (~500 ms) or sustained high RTT (~320 ms),
+/// and steps back up cleanly (`LOW_BW -> BALANCED -> HIGH_444`) once the link stabilizes.
+pub struct AdaptiveQuality {
+    preferred: i32,
+    active: i32,
+    initial_frames: u64,
+    frames: u64,
+    last_progress: Instant,
+    high_rtt_since: Option<Instant>,
+    stable_since: Option<Instant>,
+    ignore_until: Instant,
+}
+
+impl AdaptiveQuality {
+    pub const STALL_TIMEOUT: Duration = Duration::from_millis(500);
+    pub const HIGH_RTT_MS: f64 = 320.0;
+    pub const HIGH_RTT_HOLD: Duration = Duration::from_millis(300);
+    pub const STABLE_FRAME_GAP: Duration = Duration::from_millis(600);
+    pub const STEP_UP_STABLE_TIME: Duration = Duration::from_secs(8);
+    pub const DISPLAY_CHANGE_GRACE: Duration = Duration::from_millis(1200);
+
+    pub fn new(preferred: i32, frames: u64, now: Instant) -> Self {
+        let p = preferred.clamp(QUALITY_HIGH_444, QUALITY_LOW_BW);
+        Self {
+            preferred: p,
+            active: p,
+            initial_frames: frames,
+            frames,
+            last_progress: now,
+            high_rtt_since: None,
+            stable_since: None,
+            ignore_until: now,
+        }
+    }
+
+    pub fn is_reduced(&self) -> bool {
+        self.active > self.preferred
+    }
+
+    pub fn active_preset(&self) -> i32 {
+        self.active
+    }
+
+    pub fn preferred_preset(&self) -> i32 {
+        self.preferred
+    }
+
+    pub fn display_changing(&mut self, now: Instant) {
+        self.ignore_until = now + Self::DISPLAY_CHANGE_GRACE;
+        self.stable_since = None;
+        self.high_rtt_since = None;
+        self.last_progress = self.ignore_until;
+    }
+
+    pub fn cycle(&mut self, now: Instant) -> i32 {
+        self.preferred = (self.preferred + 1) % (QUALITY_LOW_BW + 1);
+        self.active = self.preferred;
+        self.display_changing(now);
+        self.preferred
+    }
+
+    /// Observe quality changes initiated by the host (for example proactive send-backpressure drop).
+    pub fn sync_from_host(&mut self, host_preset: i32, now: Instant) {
+        let hp = host_preset.clamp(QUALITY_HIGH_444, QUALITY_LOW_BW);
+        if hp != self.active {
+            self.active = hp;
+            self.high_rtt_since = None;
+            if hp > self.preferred {
+                self.stable_since = None;
+                self.last_progress = now;
+            }
+        }
+    }
+
+    pub fn tick(&mut self, now: Instant, frames: u64, rtt_ms: Option<f64>) -> Option<i32> {
+        let progressed = self.frames != frames;
+        self.frames = frames;
+        if frames == self.initial_frames || now < self.ignore_until {
+            return None;
+        }
+
+        let gap = now.saturating_duration_since(self.last_progress);
+        if progressed {
+            self.last_progress = now;
+        }
+
+        let high_rtt = rtt_ms.is_some_and(|r| r >= Self::HIGH_RTT_MS);
+        if high_rtt {
+            self.high_rtt_since.get_or_insert(now);
+        } else {
+            self.high_rtt_since = None;
+        }
+
+        if self.active != QUALITY_LOW_BW {
+            let stalled = !progressed && gap >= Self::STALL_TIMEOUT;
+            let rtt_congested = self
+                .high_rtt_since
+                .is_some_and(|since| now.saturating_duration_since(since) >= Self::HIGH_RTT_HOLD);
+            if stalled || rtt_congested {
+                self.active = QUALITY_LOW_BW;
+                self.stable_since = None;
+                self.high_rtt_since = None;
+                self.ignore_until = now + Duration::from_millis(400);
+                self.last_progress = self.ignore_until;
+                return Some(QUALITY_LOW_BW);
+            }
+        }
+
+        if self.active > self.preferred {
+            let high_rtt_rec = rtt_ms.is_some_and(|r| r >= 240.0);
+            if gap >= Self::STABLE_FRAME_GAP || high_rtt_rec {
+                self.stable_since = None;
+            }
+            if progressed && !high_rtt_rec {
+                let since = *self.stable_since.get_or_insert(now);
+                if now.saturating_duration_since(since) >= Self::STEP_UP_STABLE_TIME {
+                    let next = (self.active - 1).max(self.preferred);
+                    self.active = next;
+                    self.display_changing(now);
+                    return Some(next);
+                }
+            }
+        }
+        None
+    }
+}
+
 pub fn now_us() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -91,8 +281,8 @@ fn transport() -> Arc<TransportConfig> {
     t.initial_rtt(Duration::from_millis(15));
     t.max_concurrent_uni_streams(256u32.into());
     t.max_concurrent_bidi_streams(64u32.into());
-    t.send_window(2 * 1024 * 1024);
-    t.stream_receive_window((4 * 1024 * 1024u32).into());
+    t.send_window(640 * 1024);
+    t.stream_receive_window((2 * 1024 * 1024u32).into());
     Arc::new(t)
 }
 
@@ -1366,5 +1556,69 @@ mod tests {
         let (_, _, clamped_lo, _) = unpack_ev(&pack_set_quality_ev(1, -5));
         assert_eq!(clamped_hi, QUALITY_LOW_BW);
         assert_eq!(clamped_lo, QUALITY_HIGH_444);
+    }
+
+    #[tokio::test]
+    async fn probe_relay_accepts_qo_response() {
+        let srv = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = srv.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            if let Ok((n, from)) = srv.recv_from(&mut buf).await {
+                assert!(n >= 12 && &buf[0..2] == b"rv");
+                let _ = srv.send_to(b"QO", from).await;
+            }
+        });
+        let res = probe_relay(&addr.to_string()).await.unwrap();
+        assert_eq!(res.resolved_addr, addr);
+        let _ = task.await;
+    }
+
+    #[test]
+    fn adaptive_quality_fast_drop_and_step_up_recovery() {
+        let t0 = Instant::now();
+        let mut aq = AdaptiveQuality::new(QUALITY_HIGH_444, 0, t0);
+        assert_eq!(aq.tick(t0 + Duration::from_millis(50), 1, Some(15.0)), None);
+        assert_eq!(
+            aq.tick(t0 + Duration::from_millis(560), 1, Some(15.0)),
+            Some(QUALITY_LOW_BW)
+        );
+        assert!(aq.is_reduced());
+        let t_rec = t0 + Duration::from_secs(2);
+        for i in 0..32u64 {
+            assert_eq!(
+                aq.tick(t_rec + Duration::from_millis(i * 250), 20 + i, Some(20.0)),
+                None
+            );
+        }
+        assert_eq!(
+            aq.tick(t_rec + Duration::from_secs(8), 52, Some(20.0)),
+            Some(QUALITY_BALANCED)
+        );
+        assert!(aq.is_reduced());
+        let t_rec2 = t_rec + Duration::from_secs(10);
+        for i in 0..32u64 {
+            assert_eq!(
+                aq.tick(t_rec2 + Duration::from_millis(i * 250), 100 + i, Some(20.0)),
+                None
+            );
+        }
+        assert_eq!(
+            aq.tick(t_rec2 + Duration::from_secs(8), 132, Some(20.0)),
+            Some(QUALITY_HIGH_444)
+        );
+        assert!(!aq.is_reduced());
+    }
+
+    #[test]
+    fn adaptive_quality_drops_on_sustained_high_rtt() {
+        let t0 = Instant::now();
+        let mut aq = AdaptiveQuality::new(QUALITY_HIGH_444, 0, t0);
+        assert_eq!(aq.tick(t0 + Duration::from_millis(50), 1, Some(20.0)), None);
+        assert_eq!(aq.tick(t0 + Duration::from_millis(150), 2, Some(380.0)), None);
+        assert_eq!(
+            aq.tick(t0 + Duration::from_millis(460), 3, Some(380.0)),
+            Some(QUALITY_LOW_BW)
+        );
     }
 }

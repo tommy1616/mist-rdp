@@ -1206,6 +1206,7 @@ fn main() {
             win_close,
             win_start_drag,
             mist_bridge::mist_host_status,
+            mist_bridge::mist_test_relay,
             mist_bridge::mist_host_save_config,
             mist_bridge::mist_host_regenerate_id,
             mist_bridge::mist_host_service_action,

@@ -253,5 +253,21 @@ window.I18N['en'] = {
   "justNow": "Just now",
   "minsAgo": "{n}m ago",
   "hoursAgo": "{n}h ago",
-  "daysAgo": "{n}d ago"
+  "daysAgo": "{n}d ago",
+  "removeRecent": "Remove entry",
+  "mistDefaultRelayTitle": "MistStream Default Relay Server",
+  "mistDefaultRelayLabel": "Default relay address",
+  "mistDefaultRelayCaption": "Hosts with a blank relay, Quick Connect, and Recent Sessions all use this relay automatically. Multiple hosts can share the same relay and sync via your vault.",
+  "mistHostRelayCaption": "Leave blank to inherit the default relay, or enter a custom relay for this host only (multiple hosts can share the same relay).",
+  "mistRelayApplyToHost": "Apply to this PC Host",
+  "mistRelayAppliedToHost": "Applied to local Host settings",
+  "mistRelayDefaultHint": "Default: {relay}",
+  "mistRelayFollowDefault": "Blank uses default: {relay}",
+  "mistRelayTesting": "Testing relay connection…",
+  "mistRelayTestOk": "Reachable: {addr} ({rtt} ms)",
+  "mistRelayTestFail": "Unreachable: {error}",
+  "mistRelayEnterFirst": "Enter a relay server address first",
+  "mistRelayPromptTitle": "Set MistStream Relay Server",
+  "mistRelayPromptDesc": "Connecting by Device ID requires a MistRelay address. Set it once and future sessions will reuse it automatically.",
+  "mistRelaySaveAsDefault": "Save as default relay (shared across Quick Connect, Recent Sessions, and hosts)"
 };

@@ -159,11 +159,11 @@ impl SessionDisplayState {
     }
 }
 
-fn quality_params(preset: i32, base_kbps: u32, base_fps: u32) -> (bool, u32, u32) {
+fn quality_params(preset: i32, base_kbps: u32, base_fps: u32) -> (bool, u32, u32, f32) {
     match preset {
-        QUALITY_HIGH_444 => (true, base_kbps.max(25_000), base_fps.max(30)),
-        QUALITY_BALANCED => (false, base_kbps.min(14_000).max(8_000), base_fps.min(60).max(30)),
-        _ => (false, 4_000, 30),
+        QUALITY_HIGH_444 => (true, base_kbps.max(25_000), base_fps.max(30), 3.0),
+        QUALITY_BALANCED => (false, base_kbps.min(12_000).max(6_000), base_fps.min(60).max(30), 2.0),
+        _ => (false, 3_000, 30, 1.25),
     }
 }
 
@@ -313,21 +313,33 @@ impl CpuSynthetic {
     }
 }
 
+enum AuxReq {
+    Encode { n: u64, force_key: bool },
+    Reconfigure { kbps: u32, fps: u32, vbv_frames: f32 },
+}
+
 struct AuxEncWorker {
-    req_tx: Option<std::sync::mpsc::SyncSender<(u64, bool)>>,
+    req_tx: Option<std::sync::mpsc::SyncSender<AuxReq>>,
     res_rx: std::sync::mpsc::Receiver<Result<Vec<u8>>>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
 impl AuxEncWorker {
     fn spawn(mut enc: Encoder, reg: Registered) -> Result<Self> {
-        let (req_tx, req_rx) = std::sync::mpsc::sync_channel::<(u64, bool)>(1);
+        let (req_tx, req_rx) = std::sync::mpsc::sync_channel::<AuxReq>(1);
         let (res_tx, res_rx) = std::sync::mpsc::sync_channel::<Result<Vec<u8>>>(1);
         let join = std::thread::Builder::new()
             .name("mist-aux-nvenc".into())
             .spawn(move || {
-                while let Ok((n, force_key)) = req_rx.recv() {
-                    let out = enc.encode(&reg, n, force_key).map(|(bs, _)| bs);
+                while let Ok(req) = req_rx.recv() {
+                    let out = match req {
+                        AuxReq::Encode { n, force_key } => {
+                            enc.encode(&reg, n, force_key).map(|(bs, _)| bs)
+                        }
+                        AuxReq::Reconfigure { kbps, fps, vbv_frames } => {
+                            enc.reconfigure(kbps, fps, vbv_frames).map(|()| Vec::new())
+                        }
+                    };
                     if res_tx.send(out).is_err() {
                         break;
                     }
@@ -338,6 +350,17 @@ impl AuxEncWorker {
             res_rx,
             join: Some(join),
         })
+    }
+
+    fn reconfigure(&self, kbps: u32, fps: u32, vbv_frames: f32) -> Result<()> {
+        if let Some(ref tx) = self.req_tx {
+            tx.send(AuxReq::Reconfigure { kbps, fps, vbv_frames })
+                .map_err(|_| anyhow::anyhow!("aux nvenc worker gone"))?;
+            self.res_rx
+                .recv()
+                .map_err(|_| anyhow::anyhow!("aux nvenc worker stopped"))??;
+        }
+        Ok(())
     }
 }
 
@@ -358,6 +381,7 @@ enum NvencBackend {
         enc_main: Encoder,
         reg_main: Registered,
         aux_worker: AuxEncWorker,
+        active_444: bool,
     },
     Yuv420 {
         in_tex: ID3D11Texture2D,
@@ -373,6 +397,7 @@ impl NvencBackend {
         h: u32,
         kbps: u32,
         fps: u32,
+        vbv_frames: f32,
         prefer_444: bool,
     ) -> Result<(Self, &'static str)> {
         let _ = enable_d3d11_multithread(device);
@@ -382,12 +407,12 @@ impl NvencBackend {
                 let in_srv = Avc444Splitter::create_src_srv(device, &in_tex)?;
                 let splitter = Avc444Splitter::new(device, w, h)?;
                 let aux_kbps = (kbps / 2).max(4000);
-                let enc_main =
-                    Encoder::new(device, Settings::low_latency_nv12(Codec::H264, w, h, kbps, fps))?;
-                let enc_aux = Encoder::new(
-                    device,
-                    Settings::low_latency_nv12(Codec::H264, w, h, aux_kbps, fps),
-                )?;
+                let mut main_st = Settings::low_latency_nv12(Codec::H264, w, h, kbps, fps);
+                main_st.vbv_frames = vbv_frames;
+                let mut aux_st = Settings::low_latency_nv12(Codec::H264, w, h, aux_kbps, fps);
+                aux_st.vbv_frames = vbv_frames;
+                let enc_main = Encoder::new(device, main_st)?;
+                let enc_aux = Encoder::new(device, aux_st)?;
                 let reg_main = enc_main.register_nv12(&splitter.main_nv12)?;
                 let reg_aux = enc_aux.register_nv12(&splitter.aux_nv12)?;
                 let aux_worker = AuxEncWorker::spawn(enc_aux, reg_aux)?;
@@ -398,6 +423,7 @@ impl NvencBackend {
                     enc_main,
                     reg_main,
                     aux_worker,
+                    active_444: true,
                 })
             })();
             match try_444 {
@@ -408,9 +434,52 @@ impl NvencBackend {
         let mut st = Settings::low_latency(Codec::H264, w, h);
         st.bitrate_kbps = kbps;
         st.fps = fps;
+        st.vbv_frames = vbv_frames;
         let enc = Encoder::new(device, st)?;
         let reg = enc.register(&in_tex)?;
         Ok((Self::Yuv420 { in_tex, enc, reg }, "H.264 4:2:0 P4 VBR BT.709"))
+    }
+
+    /// Switch quality preset in-place (< 1 ms) without tearing down DXGI capture or D3D11 resources.
+    fn reconfigure_quality(
+        &mut self,
+        device: &ID3D11Device,
+        w: u32,
+        h: u32,
+        kbps: u32,
+        fps: u32,
+        vbv_frames: f32,
+        want_444: bool,
+    ) -> Result<&'static str> {
+        match self {
+            Self::Avc444 {
+                enc_main,
+                aux_worker,
+                active_444,
+                ..
+            } => {
+                enc_main.reconfigure(kbps, fps, vbv_frames)?;
+                if want_444 {
+                    let aux_kbps = (kbps / 2).max(4000);
+                    aux_worker.reconfigure(aux_kbps, fps, vbv_frames)?;
+                    *active_444 = true;
+                    Ok("AVC444v2 4:4:4 Parallel-NVENC (live)")
+                } else {
+                    *active_444 = false;
+                    Ok("H.264 4:2:0 Main-NVENC (live)")
+                }
+            }
+            Self::Yuv420 { enc, .. } => {
+                if !want_444 {
+                    enc.reconfigure(kbps, fps, vbv_frames)?;
+                    Ok("H.264 4:2:0 NVENC (live)")
+                } else {
+                    let (next, label) = Self::try_new(device, w, h, kbps, fps, vbv_frames, true)?;
+                    *self = next;
+                    Ok(label)
+                }
+            }
+        }
     }
 
     fn input_texture(&self) -> &ID3D11Texture2D {
@@ -433,24 +502,30 @@ impl NvencBackend {
                 enc_main,
                 reg_main,
                 aux_worker,
+                active_444,
                 ..
             } => {
                 splitter.split(ctx, in_srv);
                 unsafe {
                     ctx.Flush();
                 }
-                if let Some(ref tx) = aux_worker.req_tx {
-                    tx.send((n, force_key))
-                        .map_err(|_| anyhow::anyhow!("aux nvenc worker gone"))?;
+                if *active_444 {
+                    if let Some(ref tx) = aux_worker.req_tx {
+                        tx.send(AuxReq::Encode { n, force_key })
+                            .map_err(|_| anyhow::anyhow!("aux nvenc worker gone"))?;
+                    }
+                    let main_res = enc_main.encode(reg_main, n, force_key);
+                    let aux_res = aux_worker
+                        .res_rx
+                        .recv()
+                        .map_err(|_| anyhow::anyhow!("aux nvenc worker stopped"))?;
+                    let (bs_main, _) = main_res?;
+                    let bs_aux = aux_res?;
+                    Ok(pack_avc444(n, t_cap, now_us(), force_key, &bs_main, &bs_aux))
+                } else {
+                    let (bs_main, _) = enc_main.encode(reg_main, n, force_key)?;
+                    Ok(pack(n, t_cap, now_us(), force_key, &bs_main))
                 }
-                let main_res = enc_main.encode(reg_main, n, force_key);
-                let aux_res = aux_worker
-                    .res_rx
-                    .recv()
-                    .map_err(|_| anyhow::anyhow!("aux nvenc worker stopped"))?;
-                let (bs_main, _) = main_res?;
-                let bs_aux = aux_res?;
-                Ok(pack_avc444(n, t_cap, now_us(), force_key, &bs_main, &bs_aux))
             }
             Self::Yuv420 { enc, reg, .. } => {
                 let (d, _) = enc.encode(reg, n, force_key)?;
@@ -506,7 +581,7 @@ fn run_capture_encode_loop(
     stop: Arc<AtomicBool>,
     key_req: Arc<AtomicBool>,
     disp: Arc<SessionDisplayState>,
-    tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    tx: tokio::sync::mpsc::Sender<(u64, Vec<u8>)>,
     preopened_vdd: Option<VddSession>,
 ) -> Result<()> {
     let min_interval = Duration::from_micros(1_000_000 / cfg.fps.max(1) as u64);
@@ -640,9 +715,10 @@ fn run_capture_encode_loop(
                 Err(e)
             });
 
-            let preset = disp.quality_preset.load(Ordering::Acquire);
-            let (eff_444, eff_kbps, eff_fps) = quality_params(preset, cfg.kbps, cfg.fps);
-            let eff_min_interval = Duration::from_micros(1_000_000 / eff_fps.max(1) as u64);
+            let mut preset = disp.quality_preset.load(Ordering::Acquire);
+            let (mut eff_444, mut eff_kbps, mut eff_fps, mut eff_vbv) =
+                quality_params(preset, cfg.kbps, cfg.fps);
+            let mut eff_min_interval = Duration::from_micros(1_000_000 / eff_fps.max(1) as u64);
 
             match cap_res {
                 Ok(mut cap) => {
@@ -681,6 +757,7 @@ fn run_capture_encode_loop(
                             cap.height,
                             eff_kbps,
                             eff_fps,
+                            eff_vbv,
                             eff_444,
                         ) {
                             Ok((backend, label)) => {
@@ -715,10 +792,44 @@ fn run_capture_encode_loop(
                                 && disp.selected_monitor_idx.load(Ordering::Acquire) < 0
                                 && disp.resize_gen.load(Ordering::Acquire) != applied_resize_gen)
                                 || disp.monitor_gen.load(Ordering::Acquire) != applied_monitor_gen
-                                || disp.quality_gen.load(Ordering::Acquire) != applied_quality_gen
                             {
-                                hlog!("display/monitor/quality change requested, reconfiguring...");
+                                hlog!("display/monitor change requested, reconfiguring...");
                                 break;
+                            }
+                            let cur_q = disp.quality_gen.load(Ordering::Acquire);
+                            if cur_q != applied_quality_gen {
+                                applied_quality_gen = cur_q;
+                                preset = disp.quality_preset.load(Ordering::Acquire);
+                                (eff_444, eff_kbps, eff_fps, eff_vbv) =
+                                    quality_params(preset, cfg.kbps, cfg.fps);
+                                eff_min_interval =
+                                    Duration::from_micros(1_000_000 / eff_fps.max(1) as u64);
+                                match backend.reconfigure_quality(
+                                    &cap.device,
+                                    cap.width,
+                                    cap.height,
+                                    eff_kbps,
+                                    eff_fps,
+                                    eff_vbv,
+                                    eff_444,
+                                ) {
+                                    Ok(label) => {
+                                        hlog!(
+                                            "encoder: instant quality switch -> {label} ({} kbps, {} fps, vbv={:.2}f, preset={})",
+                                            eff_kbps,
+                                            eff_fps,
+                                            eff_vbv,
+                                            preset
+                                        );
+                                        key_req.store(true, Ordering::Release);
+                                        dirty = true;
+                                        next_send_at = Instant::now();
+                                    }
+                                    Err(e) => {
+                                        herr!("NVENC live reconfigure failed ({e}), recreating encoder...");
+                                        break;
+                                    }
+                                }
                             }
                             if last_desk_check.elapsed() >= Duration::from_millis(120) {
                                 last_desk_check = Instant::now();
@@ -788,7 +899,7 @@ fn run_capture_encode_loop(
                                     should_force_key(n, eff_fps, cfg.keyint_secs, &key_req);
                                 match backend.encode_packet(&cap.ctx, n, t_cap, force_key) {
                                     Ok(pkt) => {
-                                        permit.send(pkt);
+                                        permit.send((applied_quality_gen, pkt));
                                         dirty = false;
                                         let sent_now = Instant::now();
                                         last_sent = sent_now;
@@ -832,10 +943,28 @@ fn run_capture_encode_loop(
                                 && disp.selected_monitor_idx.load(Ordering::Acquire) < 0
                                 && disp.resize_gen.load(Ordering::Acquire) != applied_resize_gen)
                                 || disp.monitor_gen.load(Ordering::Acquire) != applied_monitor_gen
-                                || disp.quality_gen.load(Ordering::Acquire) != applied_quality_gen
                             {
-                                hlog!("display/monitor/quality change requested, reconfiguring...");
+                                hlog!("display/monitor change requested, reconfiguring...");
                                 break;
+                            }
+                            let cur_q = disp.quality_gen.load(Ordering::Acquire);
+                            if cur_q != applied_quality_gen {
+                                applied_quality_gen = cur_q;
+                                preset = disp.quality_preset.load(Ordering::Acquire);
+                                (_, eff_kbps, eff_fps, _) =
+                                    quality_params(preset, cfg.kbps, cfg.fps);
+                                eff_min_interval =
+                                    Duration::from_micros(1_000_000 / eff_fps.max(1) as u64);
+                                sw = new_sw_encoder(eff_kbps, eff_fps)?;
+                                hlog!(
+                                    "encoder: OpenH264 live quality switch ({} kbps, {} fps, preset={})",
+                                    eff_kbps,
+                                    eff_fps,
+                                    preset
+                                );
+                                key_req.store(true, Ordering::Release);
+                                dirty = true;
+                                next_send_at = Instant::now();
                             }
                             if last_desk_check.elapsed() >= Duration::from_millis(120) {
                                 last_desk_check = Instant::now();
@@ -898,7 +1027,7 @@ fn run_capture_encode_loop(
                                 let d = staging.encode_sw(&mut sw, force_key)?;
                                 if !d.is_empty() {
                                     let pkt = pack(n, t_cap, now_us(), force_key, &d);
-                                    permit.send(pkt);
+                                    permit.send((applied_quality_gen, pkt));
                                     dirty = false;
                                     let sent_now = Instant::now();
                                     last_sent = sent_now;
@@ -937,19 +1066,20 @@ fn run_capture_encode_loop(
                                         &dev,
                                         gdi.width,
                                         gdi.height,
-                                        cfg.kbps,
-                                        cfg.fps,
-                                        cfg.enable_444,
+                                        eff_kbps,
+                                        eff_fps,
+                                        eff_vbv,
+                                        eff_444,
                                     )
                                     .ok()?;
                                     hlog!(
                                         "encoder: GDI + NVENC {label} on {name} ({}x{}, {} kbps, {} fps)",
                                         gdi.width,
                                         gdi.height,
-                                        cfg.kbps,
-                                        cfg.fps
+                                        eff_kbps,
+                                        eff_fps
                                     );
-                                    Some((ctx, backend))
+                                    Some((dev, ctx, backend))
                                 })
                             } else {
                                 None
@@ -957,13 +1087,40 @@ fn run_capture_encode_loop(
                             let mut next = Instant::now();
                             let mut last_dxgi_probe = Instant::now();
                             let mut last_desk_check = Instant::now();
-                            if let Some((ctx, mut backend)) = nv_gdi {
+                            if let Some((dev, ctx, mut backend)) = nv_gdi {
                                 while still_running(&stop) {
-                                    if vdd_session.is_some()
+                                    if (vdd_session.is_some()
                                         && disp.resize_gen.load(Ordering::Acquire)
-                                            != applied_resize_gen
+                                            != applied_resize_gen)
+                                        || disp.monitor_gen.load(Ordering::Acquire)
+                                            != applied_monitor_gen
                                     {
                                         break;
+                                    }
+                                    let cur_q = disp.quality_gen.load(Ordering::Acquire);
+                                    if cur_q != applied_quality_gen {
+                                        applied_quality_gen = cur_q;
+                                        preset = disp.quality_preset.load(Ordering::Acquire);
+                                        (eff_444, eff_kbps, eff_fps, eff_vbv) =
+                                            quality_params(preset, cfg.kbps, cfg.fps);
+                                        eff_min_interval =
+                                            Duration::from_micros(1_000_000 / eff_fps.max(1) as u64);
+                                        if backend
+                                            .reconfigure_quality(
+                                                &dev,
+                                                gdi.width,
+                                                gdi.height,
+                                                eff_kbps,
+                                                eff_fps,
+                                                eff_vbv,
+                                                eff_444,
+                                            )
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                        key_req.store(true, Ordering::Release);
+                                        next = Instant::now();
                                     }
                                     if last_desk_check.elapsed() >= Duration::from_millis(120) {
                                         last_desk_check = Instant::now();
@@ -984,13 +1141,13 @@ fn run_capture_encode_loop(
                                         gdi.upload_to_texture(&ctx, backend.input_texture());
                                         let force_key = should_force_key(
                                             n,
-                                            cfg.fps,
+                                            eff_fps,
                                             cfg.keyint_secs,
                                             &key_req,
                                         );
                                         let pkt =
                                             backend.encode_packet(&ctx, n, t_cap, force_key)?;
-                                        permit.send(pkt);
+                                        permit.send((applied_quality_gen, pkt));
                                         n += 1;
                                     }
                                     if last_dxgi_probe.elapsed() >= Duration::from_secs(2) {
@@ -1006,7 +1163,7 @@ fn run_capture_encode_loop(
                                             break;
                                         }
                                     }
-                                    next += min_interval;
+                                    next += eff_min_interval;
                                     let now = Instant::now();
                                     if next > now {
                                         std::thread::sleep(next - now);
@@ -1029,13 +1186,27 @@ fn run_capture_encode_loop(
                                     Vec::new()
                                 };
                                 let mut yuv = YUVBuffer::new(out_w, out_h);
-                                let mut sw = new_sw_encoder(cfg.kbps, cfg.fps)?;
+                                let mut sw = new_sw_encoder(eff_kbps, eff_fps)?;
                                 while still_running(&stop) {
-                                    if vdd_session.is_some()
+                                    if (vdd_session.is_some()
                                         && disp.resize_gen.load(Ordering::Acquire)
-                                            != applied_resize_gen
+                                            != applied_resize_gen)
+                                        || disp.monitor_gen.load(Ordering::Acquire)
+                                            != applied_monitor_gen
                                     {
                                         break;
+                                    }
+                                    let cur_q = disp.quality_gen.load(Ordering::Acquire);
+                                    if cur_q != applied_quality_gen {
+                                        applied_quality_gen = cur_q;
+                                        preset = disp.quality_preset.load(Ordering::Acquire);
+                                        (_, eff_kbps, eff_fps, _) =
+                                            quality_params(preset, cfg.kbps, cfg.fps);
+                                        eff_min_interval =
+                                            Duration::from_micros(1_000_000 / eff_fps.max(1) as u64);
+                                        sw = new_sw_encoder(eff_kbps, eff_fps)?;
+                                        key_req.store(true, Ordering::Release);
+                                        next = Instant::now();
                                     }
                                     if last_desk_check.elapsed() >= Duration::from_millis(120) {
                                         last_desk_check = Instant::now();
@@ -1073,7 +1244,7 @@ fn run_capture_encode_loop(
                                         };
                                         let force_key = should_force_key(
                                             n,
-                                            cfg.fps,
+                                            eff_fps,
                                             cfg.keyint_secs,
                                             &key_req,
                                         );
@@ -1086,7 +1257,10 @@ fn run_capture_encode_loop(
                                             .map_err(|e| anyhow::anyhow!("openh264 encode: {e:?}"))?;
                                         let d = bs.to_vec();
                                         if !d.is_empty() {
-                                            permit.send(pack(n, t_cap, now_us(), force_key, &d));
+                                            permit.send((
+                                                applied_quality_gen,
+                                                pack(n, t_cap, now_us(), force_key, &d),
+                                            ));
                                             n += 1;
                                         }
                                     }
@@ -1103,7 +1277,7 @@ fn run_capture_encode_loop(
                                             break;
                                         }
                                     }
-                                    next += min_interval;
+                                    next += eff_min_interval;
                                     let now = Instant::now();
                                     if next > now {
                                         std::thread::sleep(next - now);
@@ -1128,7 +1302,7 @@ fn run_capture_encode_loop(
         create_device("NVIDIA").ok().and_then(|(dev, ctx, name)| {
             let src = Synthetic::new(dev.clone(), ctx.clone(), cfg.w, cfg.h).ok()?;
             let (backend, label) =
-                NvencBackend::try_new(&dev, cfg.w, cfg.h, cfg.kbps, cfg.fps, cfg.enable_444).ok()?;
+                NvencBackend::try_new(&dev, cfg.w, cfg.h, cfg.kbps, cfg.fps, 3.0, cfg.enable_444).ok()?;
             hlog!(
                 "synthetic + NVENC {label} on {name} ({}x{}, {} kbps, {} fps, keyint={}s)",
                 cfg.w,
@@ -1153,7 +1327,7 @@ fn run_capture_encode_loop(
                 }
                 let force_key = should_force_key(n, cfg.fps, cfg.keyint_secs, &key_req);
                 let pkt = backend.encode_packet(&ctx, n, t_cap, force_key)?;
-                permit.send(pkt);
+                permit.send((0, pkt));
                 n += 1;
             }
             next += min_interval;
@@ -1188,7 +1362,7 @@ fn run_capture_encode_loop(
                 let d = src.step_and_encode(&mut sw, force_key)?;
                 if !d.is_empty() {
                     let pkt = pack(n, t_cap, now_us(), force_key, &d);
-                    permit.send(pkt);
+                    permit.send((0, pkt));
                     n += 1;
                 }
             }
@@ -2490,7 +2664,7 @@ async fn handle_session(
     };
 
     let stop = Arc::new(AtomicBool::new(false));
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<(u64, Vec<u8>)>(2);
     let stop_enc = stop.clone();
     let cfg_enc = cfg.clone();
     let key_req_enc = key_req.clone();
@@ -2506,6 +2680,8 @@ async fn handle_session(
         })?;
 
     let mut sent_frames = 0u64;
+    let mut slow_write_streak: u8 = 0;
+    let mut last_auto_drop = Instant::now() - Duration::from_secs(10);
     if let Ok(mut vid_stream) = conn.open_uni().await {
         let _ = vid_stream.set_priority(0);
         if vid_stream.write_all(&[UNI_VIDEO]).await.is_ok() {
@@ -2520,12 +2696,37 @@ async fn handle_session(
                         break;
                     }
                     maybe_pkt = rx.recv() => {
-                        let Some(pkt) = maybe_pkt else { break };
+                        let Some((pkt_qgen, pkt)) = maybe_pkt else { break };
+                        let cur_qgen = disp.quality_gen.load(Ordering::Acquire);
+                        if pkt_qgen < cur_qgen {
+                            continue;
+                        }
                         let hdr = (pkt.len() as u32).to_le_bytes();
+                        let t_wr = Instant::now();
                         if vid_stream.write_all(&hdr).await.is_err()
                             || vid_stream.write_all(&pkt).await.is_err()
                         {
                             break;
+                        }
+                        let wr_ms = t_wr.elapsed().as_millis();
+                        if wr_ms >= 180 {
+                            slow_write_streak = slow_write_streak.saturating_add(1);
+                        } else {
+                            slow_write_streak = 0;
+                        }
+                        if (wr_ms >= 280 || slow_write_streak >= 2)
+                            && disp.quality_preset.load(Ordering::Acquire) != QUALITY_LOW_BW
+                            && last_auto_drop.elapsed() >= Duration::from_millis(1500)
+                        {
+                            slow_write_streak = 0;
+                            last_auto_drop = Instant::now();
+                            disp.quality_preset.store(QUALITY_LOW_BW, Ordering::Release);
+                            disp.quality_gen.fetch_add(1, Ordering::AcqRel);
+                            key_req.store(true, Ordering::Release);
+                            disp.meta_notify.notify_waiters();
+                            hlog!(
+                                "host send backpressure ({wr_ms}ms write stall) -> instant switch to low-bandwidth mode"
+                            );
                         }
                         sent_frames += 1;
                     }

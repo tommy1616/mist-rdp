@@ -77,6 +77,7 @@ struct SharedState {
     recycle_pixels: Mutex<Vec<u32>>,
     cursor_shape: Mutex<Option<CursorShape>>,
     session_meta: Mutex<SessionMeta>,
+    quality: Mutex<AdaptiveQuality>,
     hud_status: Mutex<String>,
     is_p2p: AtomicBool,
     title: Mutex<String>,
@@ -417,6 +418,7 @@ fn spawn_session_meta_receiver(
         while let Ok(meta) = host_config::read_auth_msg::<SessionMeta>(&mut s).await {
             shared.view_only.store(meta.view_only, Ordering::Release);
             clip.set_paused(meta.view_only);
+            shared.quality.lock().unwrap().sync_from_host(meta.quality, Instant::now());
             *shared.session_meta.lock().unwrap() = meta;
             shared.title_dirty.store(true, Ordering::Release);
         }
@@ -996,6 +998,11 @@ async fn run_network(
                             }
                         }
                     });
+                    {
+                        let frames0 = shared.frames_decoded.load(Ordering::Relaxed);
+                        *shared.quality.lock().unwrap() =
+                            AdaptiveQuality::new(QUALITY_HIGH_444, frames0, Instant::now());
+                    }
                     let mut len_hdr = [0u8; 4];
                     loop {
                         if shared.stop.load(Ordering::Acquire) {
@@ -1013,17 +1020,29 @@ async fn run_network(
                         }
                         let read_len = if let Some(dl) = deadline {
                             let Some(rem) = dl.checked_duration_since(Instant::now()) else { break };
-                            tokio::time::timeout(rem, s.read_exact(&mut len_hdr)).await
+                            tokio::time::timeout(rem.min(Duration::from_millis(120)), s.read_exact(&mut len_hdr)).await
                         } else {
-                            tokio::time::timeout(Duration::from_millis(500), s.read_exact(&mut len_hdr))
+                            tokio::time::timeout(Duration::from_millis(120), s.read_exact(&mut len_hdr))
                                 .await
                         };
                         match read_len {
                             Ok(Ok(())) => {}
                             Ok(Err(_)) => break,
                             Err(_) => {
-                                if deadline.is_some() {
+                                if deadline.is_some_and(|dl| Instant::now() >= dl) {
                                     break;
+                                }
+                                let rtt_ms = conn.rtt().as_secs_f64() * 1000.0;
+                                let frames = shared.frames_decoded.load(Ordering::Relaxed);
+                                if let Some(target_q) = shared.quality.lock().unwrap().tick(
+                                    Instant::now(),
+                                    frames,
+                                    Some(rtt_ms),
+                                ) {
+                                    let _ = ctrl_tx.try_send(pack_set_quality_ev(
+                                        shared.host_now_us(),
+                                        target_q,
+                                    ));
                                 }
                                 continue;
                             }
@@ -1047,6 +1066,18 @@ async fn run_network(
                             &shim_status,
                             &title_prefix,
                         );
+                        let rtt_ms = conn.rtt().as_secs_f64() * 1000.0;
+                        let frames = shared.frames_decoded.load(Ordering::Relaxed);
+                        if let Some(target_q) = shared.quality.lock().unwrap().tick(
+                            Instant::now(),
+                            frames,
+                            Some(rtt_ms),
+                        ) {
+                            let _ = ctrl_tx.try_send(pack_set_quality_ev(
+                                shared.host_now_us(),
+                                target_q,
+                            ));
+                        }
                     }
                     aux_task.abort();
                     break;
@@ -1166,6 +1197,7 @@ fn run_viewer_with_cmds(
         recycle_pixels: Mutex::new(Vec::new()),
         cursor_shape: Mutex::new(None),
         session_meta: Mutex::new(SessionMeta::default()),
+        quality: Mutex::new(AdaptiveQuality::new(QUALITY_HIGH_444, 0, Instant::now())),
         hud_status: Mutex::new("CONN...".into()),
         is_p2p: AtomicBool::new(true),
         title: Mutex::new("MistStream — 連線中...".into()),
@@ -1408,12 +1440,13 @@ fn run_viewer_with_cmds(
                 MacHudAction::SwitchMonitor => {
                     let count = meta.monitor_count.max(1);
                     let next_mon = (meta.active_monitor + 1) % count;
+                    shared.quality.lock().unwrap().display_changing(Instant::now());
                     let _ = shared
                         .out_tx
                         .send(OutEvent::Reliable(pack_switch_monitor_ev(th, next_mon as i32)));
                 }
                 MacHudAction::CycleQuality => {
-                    local_quality_preset = (local_quality_preset + 1) % 3;
+                    local_quality_preset = shared.quality.lock().unwrap().cycle(Instant::now());
                     let _ = shared.out_tx.send(OutEvent::Reliable(pack_set_quality_ev(
                         th,
                         local_quality_preset,

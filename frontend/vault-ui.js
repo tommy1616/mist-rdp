@@ -1,6 +1,6 @@
 const LOCAL_VAULT = 'local';
 const UNGROUPED = 'ungrouped';
-const DEFAULT_VAULT_SETTINGS = { mac_cmd_to_ctrl: true, accept_self_signed_tls: true, lossless_quality: true };
+const DEFAULT_VAULT_SETTINGS = { mac_cmd_to_ctrl: true, accept_self_signed_tls: true, lossless_quality: true, default_mist_relay: '' };
 const vaultArgs = (id) => ({ vaultId: id === LOCAL_VAULT ? null : id });
 const getVault = (id) => state.vaults.get(id);
 const unlockedVaults = () => [...state.vaults.values()].filter((vault) => vault.data);
@@ -224,6 +224,7 @@ function renderVaultWorkspace() {
   renderHosts();
   renderSidebarGroups();
   renderVaultSettings();
+  if (typeof renderRecentSessions === 'function') renderRecentSessions();
 }
 
 function renderVaultSettings() {
@@ -237,6 +238,12 @@ function renderVaultSettings() {
   $('toggleMacCmd').classList.toggle('on', owner.data.settings.mac_cmd_to_ctrl);
   $('toggleSelfSigned').classList.toggle('on', owner.data.settings.accept_self_signed_tls);
   $('btnImportVault').hidden = owner.id !== LOCAL_VAULT;
+  const relayInput = $('settingsMistRelay');
+  if (relayInput && document.activeElement !== relayInput) {
+    relayInput.value = owner.data.settings.default_mist_relay || '';
+  }
+  $('btnSettingsRelayApplyHost')?.classList.toggle('hidden', state.platform !== 'windows');
+  if (typeof syncMistRelayHints === 'function') syncMistRelayHints();
   $('webdavList').innerHTML = [...state.vaults.values()].filter(v => v.config).map(v => {
     const cfg = v.config;
     const address = `${cfg.webdav_url.replace(/\/+$/,'')}/${cfg.webdav_file_name}`;
@@ -403,6 +410,61 @@ function wireVaultUi() {
   };
   $('toggleMacCmd').onclick = () => updateVaultSetting('mac_cmd_to_ctrl');
   $('toggleSelfSigned').onclick = () => updateVaultSetting('accept_self_signed_tls');
+  $('btnSettingsRelayTest')?.addEventListener('click', () => {
+    if (typeof testMistRelay === 'function') {
+      testMistRelay($('settingsMistRelay'), $('btnSettingsRelayTest'), $('settingsRelayFeedback'));
+    }
+  });
+  const saveSettingsRelay = async () => {
+    const owner = settingsOwner();
+    if (!owner || typeof saveDefaultMistRelay !== 'function') return;
+    const btn = $('btnSettingsRelaySave');
+    if (btn?.disabled) return;
+    if (btn) btn.disabled = true;
+    try {
+      await saveDefaultMistRelay($('settingsMistRelay').value, owner.id);
+      setRelayFeedback?.($('settingsRelayFeedback'), tr('saved'), 'ok');
+      notify(tr('saved'));
+    } catch (e) {
+      setRelayFeedback?.($('settingsRelayFeedback'), String(e), 'err');
+      notify(String(e), true);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  };
+  $('btnSettingsRelaySave')?.addEventListener('click', saveSettingsRelay);
+  $('settingsMistRelay')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      saveSettingsRelay();
+    }
+  });
+  $('btnSettingsRelayApplyHost')?.addEventListener('click', async () => {
+    const owner = settingsOwner();
+    const relay = $('settingsMistRelay')?.value.trim() || '';
+    if (!relay) {
+      setRelayFeedback?.($('settingsRelayFeedback'), tr('mistRelayEnterFirst'), 'err');
+      $('settingsMistRelay')?.focus();
+      return;
+    }
+    const btn = $('btnSettingsRelayApplyHost');
+    if (btn?.disabled) return;
+    if (btn) btn.disabled = true;
+    try {
+      if (owner && typeof saveDefaultMistRelay === 'function') {
+        await saveDefaultMistRelay(relay, owner.id);
+      }
+      mistState.hostStatus = await invoke('mist_host_save_config', { input: { relay } });
+      if (typeof renderMistHostCard === 'function') renderMistHostCard();
+      setRelayFeedback?.($('settingsRelayFeedback'), tr('mistRelayAppliedToHost'), 'ok');
+      notify(tr('mistRelayAppliedToHost'));
+    } catch (e) {
+      setRelayFeedback?.($('settingsRelayFeedback'), String(e), 'err');
+      notify(String(e), true);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
   $('webdavList').onclick = async (event) => {
     const button = event.target.closest('[data-profile-action]');
     const vault = getVault(button?.closest('[data-profile]')?.dataset.profile);

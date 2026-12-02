@@ -393,7 +393,7 @@ async function bootstrap() {
   });
   window.__TAURI__?.event?.listen?.('window-focused', () => {
     if (state.activeTabId === 'home') return;
-    if (document.querySelector('.modal.open')) return;
+    if (document.querySelector('.modal-backdrop.open')) return;
     const sess = state.sessions.get(state.activeTabId);
     if (sess) {
       sess.locksSynced = false;
@@ -734,7 +734,7 @@ function handleSessionStatus(payload) {
   renderTabs();
   if (state.activeTabId === payload.session_id) {
     renderActiveRdpChrome(sess);
-    if (payload.state === 'connected' && !document.querySelector('.modal.open')) {
+    if (payload.state === 'connected' && !document.querySelector('.modal-backdrop.open')) {
       sess.locksSynced = false;
       setTimeout(() => sess.canvas?.focus(), 20);
     }
@@ -824,7 +824,7 @@ function renderTabs() {
       dot = `<span class="tab-dot ${cls}"></span>`;
     } else if (t.type === 'mist_stream') {
       const ms = typeof mistState !== 'undefined' ? mistState.sessions?.get(t.id) : null;
-      const cls = ms?.state === 'connected' ? '' : ms?.state === 'error' ? 'error' : 'connecting';
+      const cls = ms?.state === 'connected' ? 'mist' : ms?.state === 'error' ? 'error' : 'connecting';
       dot = `<span class="tab-dot ${cls}"></span>`;
     } else {
       dot = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>`;
@@ -1441,7 +1441,15 @@ function wireUiEvents() {
   $('btnQuickConnect').onclick = doQuickConnect;
   $('quickAddr').addEventListener('keydown', (e) => { if (e.key === 'Enter') doQuickConnect(); });
   $('quickPort').addEventListener('keydown', (e) => { if (e.key === 'Enter') doQuickConnect(); });
-  $('btnAddTab').onclick = () => { selectTab('home'); $('quickAddr').focus(); };
+  $('quickMistRelay')?.addEventListener('keydown', (e) => { if (e.key === 'Enter') doQuickConnect(); });
+  $('btnAddTab').onclick = () => {
+    state.activeNav = 'hosts';
+    state.activeVault = null;
+    state.activeGroup = null;
+    renderVaultWorkspace();
+    selectTab('home');
+    $('quickAddr').focus();
+  };
 
   // Host Modal
   $('btnNewHost').onclick = () => openHostModal(null);
@@ -1709,7 +1717,9 @@ function openHostModal(host) {
   $('toggleHostHook').classList.toggle('on', state.hostHook);
   $('toggleHostAudio').classList.toggle('on', state.hostAudio);
 
+  if (typeof setRelayFeedback === 'function') setRelayFeedback($('hostRelayFeedback'), '');
   if (typeof syncHostModalProtocol === 'function') syncHostModalProtocol(proto, host);
+  if (typeof syncMistRelayHints === 'function') syncMistRelayHints();
   $('hostModal').classList.add('open');
   setModalOpenFlag(true);
   $('hostAddr').focus();
@@ -1767,6 +1777,14 @@ async function saveHostModal() {
       }
     });
     applyVaultData(data,vaultId);
+    if (($('hostProtocol')?.value || 'rdp') === 'mist_stream' && typeof linkRecentSessionToHost === 'function') {
+      const savedHost = [...(data?.hosts || [])]
+        .filter((h) => h.protocol === 'mist_stream' && normalizeMistDigits(h.address) === normalizeMistDigits(address))
+        .sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0))[0];
+      if (savedHost) {
+        linkRecentSessionToHost(address, savedHost.id, vaultId, savedHost.mist_relay || '');
+      }
+    }
     $('hostModal').classList.remove('open');
     setModalOpenFlag(false);
     notify(tr('saved'));
@@ -1891,7 +1909,8 @@ async function checkForUpdate(silent) {
 }
 async function installUpdate() {
   if (!invoke || updateBusy || !state.updateInfo?.available) return;
-  if (state.sessions.size > 0 && !state.updateConfirmed) {
+  const hasActiveSessions = state.sessions.size > 0 || (typeof mistState !== 'undefined' && mistState.sessions?.size > 0);
+  if (hasActiveSessions && !state.updateConfirmed) {
     state.updateConfirmed = true;
     setUpdateStatus(tr('updateConfirmSessions'), true);
     return;

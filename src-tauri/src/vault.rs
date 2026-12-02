@@ -207,6 +207,10 @@ pub struct AppSettings {
     pub accept_self_signed_tls: bool,
     #[serde(default = "default_true")]
     pub lossless_quality: bool,
+    /// Optional shared default MistStream relay address used when a host/quick/recent session
+    /// does not specify its own per-host relay override. Defaults to empty for public builds.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub default_mist_relay: String,
 }
 
 impl Default for AppSettings {
@@ -215,6 +219,7 @@ impl Default for AppSettings {
             mac_cmd_to_ctrl: true,
             accept_self_signed_tls: true,
             lossless_quality: true,
+            default_mist_relay: String::new(),
         }
     }
 }
@@ -915,12 +920,21 @@ impl VaultManager {
         self.public_data()
     }
 
-    pub fn update_settings(&mut self, settings: AppSettings) -> Result<VaultPublicData> {
+    pub fn update_settings(&mut self, mut settings: AppSettings) -> Result<VaultPublicData> {
+        settings.default_mist_relay = settings.default_mist_relay.trim().to_string();
         let p = self.payload.as_mut().ok_or_else(|| anyhow!("保管庫尚未解鎖"))?;
         p.settings = settings;
         p.settings_updated_at = now_epoch_ms().max(p.settings_updated_at.saturating_add(1));
         self.persist()?;
         self.public_data()
+    }
+
+    pub fn default_mist_relay(&self) -> Option<String> {
+        self.payload
+            .as_ref()
+            .map(|p| p.settings.default_mist_relay.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
     }
 
     pub fn get_host_secret(&self, id: &str) -> Result<SavedHost> {
@@ -1324,6 +1338,7 @@ mod tests {
                 mac_cmd_to_ctrl: true,
                 accept_self_signed_tls: true,
                 lossless_quality: true,
+                default_mist_relay: String::new(),
             },
             settings_updated_at: now - 500,
             device_id: "dev-a".into(),
@@ -1342,6 +1357,7 @@ mod tests {
                 mac_cmd_to_ctrl: false,
                 accept_self_signed_tls: true,
                 lossless_quality: true,
+                default_mist_relay: "relay.example.com:7701".into(),
             },
             settings_updated_at: now - 10,
             device_id: "dev-b".into(),

@@ -886,6 +886,63 @@ pub async fn mist_host_service_action(action: String) -> Result<MistHostStatusDt
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct RelayTestDto {
+    pub ok: bool,
+    pub address: String,
+    pub resolved_addr: String,
+    pub rtt_ms: u32,
+}
+
+#[tauri::command]
+pub async fn mist_test_relay(relay: String) -> Result<RelayTestDto, String> {
+    let trimmed = relay.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("請先輸入中繼伺服器位址（例如 relay.example.com 或 IP:7701）".into());
+    }
+    let res = mist_stream::net::probe_relay(&trimmed)
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    Ok(RelayTestDto {
+        ok: true,
+        address: trimmed,
+        resolved_addr: res.resolved_addr.to_string(),
+        rtt_ms: res.rtt_ms,
+    })
+}
+
+fn resolve_default_mist_relay(
+    state: &AppState,
+    preferred_vault_id: Option<&str>,
+) -> Option<String> {
+    if let Some(vid) = preferred_vault_id.filter(|s| !s.is_empty()) {
+        if let Ok(profile) = state.profiles.get(vid) {
+            if let Ok(vault) = profile.vault.lock() {
+                if let Some(r) = vault.default_mist_relay() {
+                    return Some(r);
+                }
+            }
+        }
+    }
+    if let Ok(vault) = state.vault.lock() {
+        if let Some(r) = vault.default_mist_relay() {
+            return Some(r);
+        }
+    }
+    if let Some(r) = state.profiles.first_default_mist_relay() {
+        return Some(r);
+    }
+    #[cfg(windows)]
+    {
+        let host_relay = load_public_config_graceful().relay;
+        let trimmed = host_relay.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
 #[tauri::command]
 pub fn mist_connect(
     app: AppHandle,
@@ -972,7 +1029,9 @@ pub fn mist_connect(
         )
     } else if let Some(norm) = host_config::normalize_connect_device_id(target_trimmed) {
         let disp = host_config::format_device_id(&norm);
-        let r = relay_opt.ok_or_else(|| "請填入自訂中繼伺服器，才能以 MistStream 裝置 ID 連線".to_string())?;
+        let r = relay_opt
+            .or_else(|| resolve_default_mist_relay(&state, req.vault_id.as_deref()))
+            .ok_or_else(|| "尚未設定中繼伺服器，請輸入中繼伺服器位址後再連線".to_string())?;
         mist_stream::net::relay_host_and_port(&r).map_err(|e| e.to_string())?;
         (Some(norm), None, Some(r), true, disp)
     } else {
