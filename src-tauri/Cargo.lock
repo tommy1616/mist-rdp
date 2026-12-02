@@ -3629,7 +3629,7 @@ dependencies = [
 
 [[package]]
 name = "mist-rdp"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",
@@ -3673,7 +3673,7 @@ dependencies = [
 
 [[package]]
 name = "mist-stream"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "argon2",
