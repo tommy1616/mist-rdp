@@ -32,7 +32,7 @@ use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, CreateSolidBrush, DIB_RGB_COLORS,
     DeleteObject, EndPaint, FillRect, GetMonitorInfoW, HALFTONE, InvalidateRect,
     MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT, SRCCOPY, SetBrushOrgEx,
-    SetStretchBltMode, StretchDIBits,
+    SetStretchBltMode, StretchDIBits, ValidateRect,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
@@ -92,6 +92,11 @@ const WM_APP_CLIPBOARD_FILES: u32 = WM_APP + 7;
 const IDT_RESIZE_DEBOUNCE: usize = 1;
 const IDT_OWNER_WATCH: usize = 2;
 const IDT_RESIZE_PREVIEW: usize = 3;
+const RESTORE_KEYFRAME_STALE_US: u64 = 2_000_000;
+
+fn should_request_keyframe_on_restore(last_frame_us: u64, now_us: u64) -> bool {
+    last_frame_us == 0 || now_us.saturating_sub(last_frame_us) >= RESTORE_KEYFRAME_STALE_US
+}
 
 #[derive(Default)]
 struct SharedEmbedSlot {
@@ -287,6 +292,7 @@ struct SharedState {
     host_offset_us: AtomicI64,
     out_tx: mpsc::UnboundedSender<OutEvent>,
     frames_decoded: AtomicU64,
+    last_frame_us: AtomicU64,
     preferred_quality: AtomicI32,
     reduced_quality: AtomicBool,
     using_d3d11: AtomicBool,
@@ -482,6 +488,70 @@ fn refresh_window_title_and_hud() {
     }
 }
 
+fn needs_host_resize(hwnd: HWND) -> bool {
+    let mut rc = RECT::default();
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool()
+            || IsIconic(hwnd).as_bool()
+            || GetClientRect(hwnd, &mut rc).is_err()
+        {
+            return false;
+        }
+    }
+    let raw_w = (rc.right - rc.left).max(0) as u32;
+    let raw_h = (rc.bottom - rc.top).max(0) as u32;
+    if raw_w < 320 || raw_h < 240 {
+        return false;
+    }
+    let dims = crate::vdd::clamp_vdd_dims(raw_w, raw_h);
+    with_ui_ctx(|ctx| {
+        ctx.connected
+            && ctx.auto_resize
+            && !ctx.shared.view_only.load(Ordering::Relaxed)
+            && ctx.last_sent_resize != Some(dims)
+    })
+    .unwrap_or(false)
+}
+
+fn redraw_d3d_for_client(cw: i32, ch: i32, require_frame: bool) -> bool {
+    if cw <= 0 || ch <= 0 {
+        return false;
+    }
+    with_ui_ctx_mut(|ctx| {
+        let Some(ref mut d3d) = ctx.d3d else {
+            return false;
+        };
+        if require_frame && !d3d.has_frame() {
+            return false;
+        }
+        let (fw, fh) = if ctx.video_dims.0 > 0 { ctx.video_dims } else { (1920, 1080) };
+        let (vx, vy, vw, vh) = compute_video_rect(cw, ch, fw, fh);
+        d3d.redraw(cw as u32, ch as u32, vx as f32, vy as f32, vw as f32, vh as f32).is_ok()
+    })
+    .unwrap_or(false)
+}
+
+fn redraw_d3d_if_visible(hwnd: HWND) -> bool {
+    let mut rc = RECT::default();
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool()
+            || IsIconic(hwnd).as_bool()
+            || GetClientRect(hwnd, &mut rc).is_err()
+        {
+            return false;
+        }
+    }
+    let cw = rc.right - rc.left;
+    let ch = rc.bottom - rc.top;
+    let redrawn = redraw_d3d_for_client(cw, ch, false);
+    if redrawn {
+        unsafe {
+            let _ = ValidateRect(Some(hwnd), None);
+        }
+    }
+    redrawn
+}
+
 fn send_client_resize(hwnd: HWND, force: bool) {
     let mut rc = RECT::default();
     unsafe {
@@ -624,7 +694,14 @@ fn apply_embed_window_state(force_activate: bool) -> bool {
     match action {
         EmbedWinAction::Noop => {}
         EmbedWinAction::Hide => {
+            with_ui_ctx_mut(|ctx| {
+                if let Some(ref mut d3d) = ctx.d3d {
+                    d3d.set_resize_preview(false);
+                }
+            });
             unsafe {
+                let _ = KillTimer(Some(hwnd), IDT_RESIZE_PREVIEW);
+                let _ = KillTimer(Some(hwnd), IDT_RESIZE_DEBOUNCE);
                 let _ = ShowWindow(hwnd, SW_HIDE);
             }
             viewer_hud::sync_hud_position();
@@ -636,31 +713,73 @@ fn apply_embed_window_state(force_activate: bool) -> bool {
             h,
             activate,
         } => {
+            let mut cur_rc = RECT::default();
+            let same_rect = unsafe { GetWindowRect(hwnd, &mut cur_rc).is_ok() }
+                && cur_rc.left == x
+                && cur_rc.top == y
+                && (cur_rc.right - cur_rc.left) == w
+                && (cur_rc.bottom - cur_rc.top) == h;
+            if !was_visible {
+                with_ui_ctx_mut(|ctx| {
+                    if let Some(ref mut d3d) = ctx.d3d {
+                        d3d.set_resize_preview(false);
+                    }
+                });
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), IDT_RESIZE_PREVIEW);
+                }
+                if same_rect {
+                    let _ = redraw_d3d_for_client(w, h, true);
+                }
+            }
             let should_activate = activate && unsafe {
                 let fg = GetForegroundWindow();
                 fg == owner || fg == hwnd
             };
-            let flags = if should_activate {
+            let mut flags = if should_activate {
                 SWP_NOZORDER | SWP_SHOWWINDOW
             } else {
                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW
             };
+            if same_rect {
+                flags |= SWP_NOMOVE | SWP_NOSIZE;
+            }
             unsafe {
                 let _ = SetWindowPos(hwnd, None, x, y, w, h, flags);
                 if should_activate {
                     let _ = SetForegroundWindow(hwnd);
                 }
             }
+            if !was_visible {
+                with_ui_ctx_mut(|ctx| {
+                    if let Some(ref mut d3d) = ctx.d3d {
+                        d3d.set_resize_preview(false);
+                    }
+                });
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), IDT_RESIZE_PREVIEW);
+                }
+                let _ = redraw_d3d_if_visible(hwnd);
+            }
             viewer_hud::sync_hud_position();
             if !was_visible {
-                send_client_resize(hwnd, false);
-                // Back from the background: ask for a fresh keyframe so the picture is current at once.
+                if needs_host_resize(hwnd) {
+                    unsafe {
+                        let _ = SetTimer(Some(hwnd), IDT_RESIZE_DEBOUNCE, 350, None);
+                    }
+                }
+                // Only request a keyframe if the video stream actually stalled while hidden;
+                // normal sessions keep decoding in the background, and an unnecessary AVC444 IDR
+                // burst stalls the Relay/WAN stream on every restore.
                 let _ = with_ui_ctx(|ctx| {
-                    let th = ctx.shared.host_now_us();
-                    let _ = ctx
-                        .shared
-                        .out_tx
-                        .send(OutEvent::Reliable(pack_request_keyframe_ev(th)));
+                    let last = ctx.shared.last_frame_us.load(Ordering::Relaxed);
+                    if should_request_keyframe_on_restore(last, now_us()) {
+                        let th = ctx.shared.host_now_us();
+                        let _ = ctx
+                            .shared
+                            .out_tx
+                            .send(OutEvent::Reliable(pack_request_keyframe_ev(th)));
+                    }
                 });
             }
         }
@@ -861,11 +980,19 @@ fn present_incoming_frame(ctx: &mut UiContext, hwnd: HWND) {
         return;
     };
     let mut rc = RECT::default();
-    unsafe {
-        let _ = GetClientRect(hwnd, &mut rc);
+    let can_present = unsafe {
+        IsWindowVisible(hwnd).as_bool()
+            && !IsIconic(hwnd).as_bool()
+            && GetClientRect(hwnd, &mut rc).is_ok()
+    };
+    let raw_cw = (rc.right - rc.left).max(0);
+    let raw_ch = (rc.bottom - rc.top).max(0);
+    let can_present = can_present && raw_cw > 0 && raw_ch > 0;
+    let cw = raw_cw.max(1);
+    let ch = raw_ch.max(1);
+    if let Some(ref mut d3d) = ctx.d3d {
+        d3d.set_present_enabled(can_present);
     }
-    let cw = (rc.right - rc.left).max(1);
-    let ch = (rc.bottom - rc.top).max(1);
 
     match pending {
         PendingFrame::Gpu { main, aux } => {
@@ -1011,8 +1138,10 @@ fn present_incoming_frame(ctx: &mut UiContext, hwnd: HWND) {
                 buf.height = fh;
                 decoded_to_bgra_bt709_full(&frame, &mut buf.bgra);
                 ctx.gdi_frame = Some(buf);
-                unsafe {
-                    let _ = InvalidateRect(Some(hwnd), None, false);
+                if can_present {
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
                 }
             }
 
@@ -1026,9 +1155,15 @@ fn paint_window(ctx: &mut UiContext, hwnd: HWND) {
         let mut ps = PAINTSTRUCT::default();
         let hdc = BeginPaint(hwnd, &mut ps);
         let mut rc = RECT::default();
-        let _ = GetClientRect(hwnd, &mut rc);
-        let cw = (rc.right - rc.left).max(1);
-        let ch = (rc.bottom - rc.top).max(1);
+        let visible = IsWindowVisible(hwnd).as_bool()
+            && !IsIconic(hwnd).as_bool()
+            && GetClientRect(hwnd, &mut rc).is_ok();
+        let cw = rc.right - rc.left;
+        let ch = rc.bottom - rc.top;
+        if !visible || cw <= 0 || ch <= 0 {
+            let _ = EndPaint(hwnd, &ps);
+            return;
+        }
 
         if let Some(ref mut d3d) = ctx.d3d {
             let (fw, fh) = if ctx.video_dims.0 > 0 { ctx.video_dims } else { (1920, 1080) };
@@ -1271,24 +1406,49 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let minimized = wparam.0 as u32 == SIZE_MINIMIZED;
             let cw = (lparam.0 & 0xFFFF) as u32;
             let ch = ((lparam.0 >> 16) & 0xFFFF) as u32;
-            let (preview, request_resize) = if !minimized && cw > 0 && ch > 0 {
+            if minimized || cw == 0 || ch == 0 {
                 with_ui_ctx_mut(|ctx| {
                     if let Some(ref mut d3d) = ctx.d3d {
-                        d3d.set_resize_preview(true);
+                        d3d.set_resize_preview(false);
                     }
-                    (ctx.d3d.is_some(), ctx.auto_resize)
-                })
-                .unwrap_or_default()
-            } else {
-                (false, false)
-            };
+                });
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), IDT_RESIZE_PREVIEW);
+                    let _ = KillTimer(Some(hwnd), IDT_RESIZE_DEBOUNCE);
+                }
+                viewer_hud::sync_hud_position();
+                return LRESULT(0);
+            }
+            let vdd_dims = (cw >= 320 && ch >= 240).then(|| crate::vdd::clamp_vdd_dims(cw, ch));
+            let (has_d3d, backbuffer_changed, request_resize) = with_ui_ctx_mut(|ctx| {
+                let bb_changed = ctx
+                    .d3d
+                    .as_ref()
+                    .is_some_and(|d3d| d3d.backbuffer_size() != (cw.max(2), ch.max(2)));
+                if let Some(ref mut d3d) = ctx.d3d {
+                    d3d.set_resize_preview(bb_changed);
+                }
+                let vdd_changed = ctx.connected
+                    && ctx.auto_resize
+                    && !ctx.shared.view_only.load(Ordering::Relaxed)
+                    && vdd_dims.is_some_and(|dims| ctx.last_sent_resize != Some(dims));
+                (ctx.d3d.is_some(), bb_changed, vdd_changed)
+            })
+            .unwrap_or_default();
             unsafe {
-                if preview {
-                    let _ = SetTimer(Some(hwnd), IDT_RESIZE_PREVIEW, 100, None);
-                    let _ = InvalidateRect(Some(hwnd), None, false);
+                if has_d3d {
+                    if backbuffer_changed {
+                        let _ = SetTimer(Some(hwnd), IDT_RESIZE_PREVIEW, 100, None);
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    } else {
+                        let _ = KillTimer(Some(hwnd), IDT_RESIZE_PREVIEW);
+                        let _ = redraw_d3d_if_visible(hwnd);
+                    }
                 }
                 if request_resize {
                     let _ = SetTimer(Some(hwnd), IDT_RESIZE_DEBOUNCE, 350, None);
+                } else {
+                    let _ = KillTimer(Some(hwnd), IDT_RESIZE_DEBOUNCE);
                 }
             }
             viewer_hud::sync_hud_position();
@@ -1814,6 +1974,7 @@ fn process_encoded_frame(
         post(WM_APP_FRAME);
 
         stats.last_dims = (w, h);
+        shared.last_frame_us.store(now_us(), Ordering::Relaxed);
         shared.frames_decoded.fetch_add(1, Ordering::Relaxed);
         stats.win_frames += 1;
         stats.win_dec_us += dec_us;
@@ -2773,6 +2934,7 @@ fn run_viewer_with_cmds(
         host_offset_us: AtomicI64::new(0),
         out_tx,
         frames_decoded: AtomicU64::new(0),
+        last_frame_us: AtomicU64::new(0),
         preferred_quality: AtomicI32::new(QUALITY_HIGH_444),
         reduced_quality: AtomicBool::new(false),
         using_d3d11: AtomicBool::new(false),
@@ -3093,6 +3255,14 @@ mod tests {
             handle_hud_command(HWND::default(), IDM_HUD_TOGGLE_FULLSCREEN);
             assert!(!apply_embed_window_state(false));
         });
+    }
+
+    #[test]
+    fn restore_keyframe_requested_only_when_stream_stalled() {
+        assert!(should_request_keyframe_on_restore(0, 100_000));
+        assert!(!should_request_keyframe_on_restore(1_000_000, 1_250_000));
+        assert!(!should_request_keyframe_on_restore(1_000_000, 2_999_999));
+        assert!(should_request_keyframe_on_restore(1_000_000, 3_000_000));
     }
 
     #[test]

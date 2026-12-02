@@ -257,6 +257,7 @@ pub struct D3d11Renderer {
     back_w: u32,
     back_h: u32,
     resize_preview: bool,
+    present_enabled: bool,
     res: Option<FrameResources>,
 }
 
@@ -400,6 +401,7 @@ impl D3d11Renderer {
                 back_w: width,
                 back_h: height,
                 resize_preview: false,
+                present_enabled: true,
                 res: None,
             };
             renderer.create_rtv()?;
@@ -638,7 +640,6 @@ impl D3d11Renderer {
     ) -> Result<()> {
         let ew = (fw & !1).max(2);
         let eh = (fh & !1).max(2);
-        self.ensure_backbuffer(cw, ch)?;
         self.ensure_nv12_sets(ew, eh, true)?;
         let src_box = D3D11_BOX {
             left: 0,
@@ -657,6 +658,10 @@ impl D3d11Renderer {
             r.last_is_rgb = true;
         }
         self.reconstruct_nv12_444_to_rgb();
+        if !self.present_enabled {
+            return Ok(());
+        }
+        self.ensure_backbuffer(cw, ch)?;
         self.draw_and_present(cw, ch, vx, vy, vw, vh)
     }
 
@@ -677,7 +682,6 @@ impl D3d11Renderer {
     ) -> Result<()> {
         let ew = (fw & !1).max(2);
         let eh = (fh & !1).max(2);
-        self.ensure_backbuffer(cw, ch)?;
         self.ensure_nv12_sets(ew, eh, false)?;
         let src_box = D3D11_BOX {
             left: 0,
@@ -694,6 +698,10 @@ impl D3d11Renderer {
             r.last_is_rgb = true;
         }
         self.reconstruct_nv12_420_to_rgb();
+        if !self.present_enabled {
+            return Ok(());
+        }
+        self.ensure_backbuffer(cw, ch)?;
         self.draw_and_present(cw, ch, vx, vy, vw, vh)
     }
 
@@ -716,7 +724,6 @@ impl D3d11Renderer {
         vw: f32,
         vh: f32,
     ) -> Result<()> {
-        self.ensure_backbuffer(cw, ch)?;
         self.ensure_cpu_sets(fw as u32, fh as u32, false)?;
         {
             let ctx = &self.ctx;
@@ -729,6 +736,10 @@ impl D3d11Renderer {
             upload_plane(ctx, &main.tex_v, v_plane, cw2, ch2, vs)?;
             r.last_is_rgb = false;
         }
+        if !self.present_enabled {
+            return Ok(());
+        }
+        self.ensure_backbuffer(cw, ch)?;
         self.draw_and_present(cw, ch, vx, vy, vw, vh)
     }
 
@@ -757,7 +768,6 @@ impl D3d11Renderer {
         vw: f32,
         vh: f32,
     ) -> Result<()> {
-        self.ensure_backbuffer(cw, ch)?;
         self.ensure_cpu_sets(fw as u32, fh as u32, true)?;
         {
             let ctx = &self.ctx;
@@ -775,6 +785,10 @@ impl D3d11Renderer {
             r.last_is_rgb = true;
         }
         self.reconstruct_444_to_rgb();
+        if !self.present_enabled {
+            return Ok(());
+        }
+        self.ensure_backbuffer(cw, ch)?;
         self.draw_and_present(cw, ch, vx, vy, vw, vh)
     }
 
@@ -886,6 +900,20 @@ impl D3d11Renderer {
     /// Keep the existing swap chain during drag-resize and let DWM scale it.
     pub fn set_resize_preview(&mut self, active: bool) {
         self.resize_preview = active;
+    }
+
+    pub fn backbuffer_size(&self) -> (u32, u32) {
+        (self.back_w, self.back_h)
+    }
+
+    /// When false (window hidden/minimized), frames still upload & reconstruct to keep GPU
+    /// textures fresh and release DXVA samples, while skipping swap chain resize/Present.
+    pub fn set_present_enabled(&mut self, enabled: bool) {
+        self.present_enabled = enabled;
+    }
+
+    pub fn has_frame(&self) -> bool {
+        self.res.is_some()
     }
 
     fn draw_and_present(&self, cw: u32, ch: u32, vx: f32, vy: f32, vw: f32, vh: f32) -> Result<()> {

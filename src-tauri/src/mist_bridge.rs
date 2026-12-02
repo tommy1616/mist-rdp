@@ -103,8 +103,17 @@ pub(crate) fn compute_embed_bounds(
     let width = (win_w as i32 - edge_px * 2).max(0) as u32;
     let height = (win_h as i32 - top_px - edge_px).max(0) as u32;
     let visible = active_and_allowed && is_visible && !is_minimized && width >= 64 && height >= 64;
+    if !visible {
+        return EmbedBounds {
+            visible: false,
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        };
+    }
     EmbedBounds {
-        visible,
+        visible: true,
         x,
         y,
         width,
@@ -1239,9 +1248,17 @@ mod tests {
             }
         );
 
-        // Minimized or inactive/suppressed hides cleanly
-        assert!(!compute_embed_bounds(0, 0, 1280, 820, 1.0, 44.0, true, true, false, false, true).visible);
-        assert!(!compute_embed_bounds(0, 0, 1280, 820, 1.0, 44.0, true, false, false, false, false).visible);
-        assert!(!compute_embed_bounds(0, 0, 40, 80, 1.0, 44.0, true, false, false, false, true).visible);
+        // Minimized or inactive/suppressed hides cleanly with canonical bounds so dedup works
+        let hidden = EmbedBounds {
+            visible: false,
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        };
+        assert_eq!(compute_embed_bounds(-32000, -32000, 0, 0, 1.0, 44.0, true, true, false, false, true), hidden);
+        assert_eq!(compute_embed_bounds(0, 0, 1280, 820, 1.0, 44.0, true, true, false, false, true), hidden);
+        assert_eq!(compute_embed_bounds(0, 0, 1280, 820, 1.0, 44.0, true, false, false, false, false), hidden);
+        assert_eq!(compute_embed_bounds(0, 0, 40, 80, 1.0, 44.0, true, false, false, false, true), hidden);
     }
 }
