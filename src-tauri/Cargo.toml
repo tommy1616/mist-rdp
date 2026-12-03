@@ -1,6 +1,6 @@
 [package]
 name = "mist-rdp"
-version = "0.7.3"
+version = "0.7.4"
 description = "MistRDP — Cross-platform Rust + Web RDP & MistStream 120fps remote desktop (Client + Host)"
 authors = ["SHXJ"]
 license = "MIT"
@@ -71,3 +71,4 @@ strip = true
 
 [patch.crates-io]
 ironrdp-connector = { path = "vendor/ironrdp-connector" }
+ironrdp-cliprdr = { path = "vendor/ironrdp-cliprdr" }

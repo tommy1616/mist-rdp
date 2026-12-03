@@ -60,10 +60,25 @@ impl Drop for WinClipboardThreadGuard {
 /// session loop when the server's `MonitorReady` arrived (the point at which the client must send
 /// its Capabilities + initial Format List to complete channel initialization).
 #[cfg(windows)]
+fn default_cliprdr_temp_dir() -> String {
+    let path = std::env::temp_dir().join("MistRDP-cliprdr");
+    let _ = std::fs::create_dir_all(&path);
+    let raw = path.to_string_lossy();
+    let cleaned = raw.strip_prefix(r"\?").unwrap_or(&raw);
+    // [MS-RDPECLIP] 2.2.2.3 limits wszTempDir to 260 WCHARs (259 + NUL).
+    if cleaned.encode_utf16().count() <= 259 {
+        cleaned.to_owned()
+    } else {
+        r"C:\Temp".to_owned()
+    }
+}
+
+#[cfg(windows)]
 #[derive(Debug)]
 struct LoggingCliprdrBackend {
     inner: Box<dyn ironrdp_cliprdr::backend::CliprdrBackend>,
     gate: Arc<WinClipGate>,
+    temp_dir: String,
 }
 
 #[cfg(windows)]
@@ -72,18 +87,19 @@ ironrdp_core::impl_as_any!(LoggingCliprdrBackend);
 #[cfg(windows)]
 impl ironrdp_cliprdr::backend::CliprdrBackend for LoggingCliprdrBackend {
     fn temporary_directory(&self) -> &str {
-        self.inner.temporary_directory()
+        &self.temp_dir
     }
     fn client_capabilities(&self) -> ironrdp_cliprdr::pdu::ClipboardGeneralCapabilityFlags {
         self.inner.client_capabilities()
     }
     fn on_ready(&mut self) {
         info!("CLIPRDR backend: channel initialized (on_ready)");
+        self.gate.ready.store(true, Ordering::Release);
         self.inner.on_ready()
     }
     fn on_request_format_list(&mut self) {
-        info!("CLIPRDR backend: server MonitorReady received; initial format list requested");
-        self.gate.monitor_ready.store(true, Ordering::Release);
+        let seq = self.gate.note_monitor_ready();
+        info!(seq, "CLIPRDR backend: server MonitorReady received; initial format list requested");
         self.inner.on_request_format_list()
     }
     fn on_format_list_response(&mut self, ok: bool) {
@@ -94,7 +110,10 @@ impl ironrdp_cliprdr::backend::CliprdrBackend for LoggingCliprdrBackend {
         &mut self,
         capabilities: ironrdp_cliprdr::pdu::ClipboardGeneralCapabilityFlags,
     ) {
-        info!(?capabilities, "CLIPRDR backend: negotiated capabilities");
+        let file_stream = capabilities.contains(
+            ironrdp_cliprdr::pdu::ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED,
+        );
+        info!(?capabilities, file_stream, "CLIPRDR backend: negotiated capabilities");
         self.inner.on_process_negotiated_capabilities(capabilities)
     }
     fn on_remote_copy(&mut self, available_formats: &[ironrdp_cliprdr::pdu::ClipboardFormat]) {
@@ -108,15 +127,45 @@ impl ironrdp_cliprdr::backend::CliprdrBackend for LoggingCliprdrBackend {
         self.inner.on_format_data_response(response)
     }
     fn on_file_contents_request(&mut self, request: ironrdp_cliprdr::pdu::FileContentsRequest) {
+        if request.flags.contains(ironrdp_cliprdr::pdu::FileContentsFlags::SIZE) {
+            info!(
+                stream_id = request.stream_id,
+                index = request.index,
+                clip_data_id = ?request.data_id,
+                "CLIPRDR backend: remote requested local file SIZE"
+            );
+        } else {
+            debug!(
+                stream_id = request.stream_id,
+                index = request.index,
+                pos = request.position,
+                len = request.requested_size,
+                "CLIPRDR backend: remote requested local file RANGE"
+            );
+        }
         self.inner.on_file_contents_request(request)
     }
     fn on_file_contents_response(&mut self, response: ironrdp_cliprdr::pdu::FileContentsResponse<'_>) {
+        if response.is_error() {
+            warn!(
+                stream_id = response.stream_id(),
+                "CLIPRDR backend: remote FileContentsResponse failed"
+            );
+        } else {
+            debug!(
+                stream_id = response.stream_id(),
+                bytes = response.data().len(),
+                "CLIPRDR backend: remote FileContentsResponse received"
+            );
+        }
         self.inner.on_file_contents_response(response)
     }
     fn on_lock(&mut self, data_id: ironrdp_cliprdr::pdu::LockDataId) {
+        info!(clip_data_id = data_id.0, "CLIPRDR backend: remote locked local clipboard");
         self.inner.on_lock(data_id)
     }
     fn on_unlock(&mut self, data_id: ironrdp_cliprdr::pdu::LockDataId) {
+        info!(clip_data_id = data_id.0, "CLIPRDR backend: remote unlocked local clipboard");
         self.inner.on_unlock(data_id)
     }
     fn on_remote_file_list(
@@ -124,7 +173,7 @@ impl ironrdp_cliprdr::backend::CliprdrBackend for LoggingCliprdrBackend {
         files: &[ironrdp_cliprdr::pdu::FileDescriptor],
         clip_data_id: Option<u32>,
     ) {
-        info!(count = files.len(), "CLIPRDR backend: server file list");
+        info!(count = files.len(), clip_data_id = ?clip_data_id, "CLIPRDR backend: server file list");
         self.inner.on_remote_file_list(files, clip_data_id)
     }
     fn on_outgoing_locks_cleared(&mut self, clip_data_ids: &[ironrdp_cliprdr::pdu::LockDataId]) {
@@ -161,11 +210,15 @@ const CLIP_SUBCLASS_ID: usize = 1;
 struct WinClipGate {
     ready: AtomicBool,
     /// Set once the server's `MonitorReady` arrived. From then on a local copy is safe to send:
-    /// `Cliprdr::initiate_copy` bundles Capabilities + Temporary Directory + Format List while the
-    /// channel is still initializing. Waiting for `ready` instead deadlocks when the initial
-    /// format list never went out (clipboard busy / empty), because `ready` itself needs that
-    /// first format list to be answered.
+    /// `Cliprdr::initiate_copy` / `initiate_file_copy` bundles Capabilities + Temporary Directory +
+    /// Format List while the channel is still initializing.
     monitor_ready: AtomicBool,
+    /// Set once the local clipboard backend has sent a FormatList (text/image/files) in response to
+    /// the latest `MonitorReady`, preventing the stall fallback from injecting a duplicate
+    /// FormatList behind `WinClipboardImpl`'s back (which would desync `LocalFiles::offered`).
+    sent_since_monitor_ready: AtomicBool,
+    /// Incremented on every `MonitorReady` (including desktop switch / `rdpclip.exe` restarts).
+    monitor_ready_seq: AtomicU64,
     session_gen: u64,
     active_gen: Arc<AtomicU64>,
 }
@@ -176,9 +229,19 @@ impl WinClipGate {
         Self {
             ready: AtomicBool::new(false),
             monitor_ready: AtomicBool::new(false),
+            sent_since_monitor_ready: AtomicBool::new(false),
+            monitor_ready_seq: AtomicU64::new(0),
             session_gen,
             active_gen,
         }
+    }
+
+    fn note_monitor_ready(&self) -> u64 {
+        self.ready.store(false, Ordering::Release);
+        self.sent_since_monitor_ready.store(false, Ordering::Release);
+        let seq = self.monitor_ready_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        self.monitor_ready.store(true, Ordering::Release);
+        seq
     }
 
     fn should_forward_clipboard_update(&self, owner_is_self_process: bool) -> bool {
@@ -364,10 +427,12 @@ fn spawn_win_clipboard(
                         always_listen = patched.is_some(),
                         "WinClipboard initialized with file transfer enabled"
                     );
+                    let temp_dir = default_cliprdr_temp_dir();
                     let backend: Box<dyn ironrdp_cliprdr::backend::CliprdrBackend> =
                         Box::new(LoggingCliprdrBackend {
                             inner: win_cb.backend_factory().build_cliprdr_backend(),
                             gate: gate_for_backend,
+                            temp_dir,
                         });
                     let _ = init_tx.send(Ok((backend, tid)));
 
@@ -1604,6 +1669,8 @@ async fn run_session(
     let mut clip_init_stall: u8 = 0;
     #[cfg(windows)]
     let mut clip_init_fallback_sent = false;
+    #[cfg(windows)]
+    let mut clip_init_seen_seq: u64 = 0;
     let mut pdu_log_budget: u32 = 20;
     let session_started = Instant::now();
     let mut stat_x224: u64 = 0;
@@ -1709,8 +1776,27 @@ async fn run_session(
                                             ClipboardMessage::SendFileContentsResponse(_) => "SendFileContentsResponse",
                                             ClipboardMessage::Error(_) => "Error",
                                         };
-                                        if !matches!(kind, "SendFileContentsRequest" | "SendFileContentsResponse" | "SendFormatData") {
-                                            info!(session_id = %sid, kind, "CLIPRDR local message");
+                                        #[cfg(windows)]
+                                        if matches!(
+                                            cb_msg,
+                                            ClipboardMessage::SendInitiateCopy(_)
+                                                | ClipboardMessage::SendInitiateFileCopy(_)
+                                        ) {
+                                            if let Some(ref gate) = win_clip_gate {
+                                                gate.sent_since_monitor_ready.store(true, Ordering::Release);
+                                            }
+                                        }
+                                        match &cb_msg {
+                                            ClipboardMessage::SendInitiateFileCopy(files) => {
+                                                info!(session_id = %sid, kind, file_count = files.len(), "CLIPRDR local message");
+                                            }
+                                            ClipboardMessage::SendInitiateCopy(formats) => {
+                                                info!(session_id = %sid, kind, format_count = formats.len(), "CLIPRDR local message");
+                                            }
+                                            ClipboardMessage::SendInitiatePaste(fmt) => {
+                                                info!(session_id = %sid, kind, format_id = fmt.0, "CLIPRDR local message");
+                                            }
+                                            _ => {}
                                         }
                                         let svc_msgs = match cb_msg {
                                             ClipboardMessage::SendInitiateCopy(formats) => cliprdr.initiate_copy(&formats),
@@ -2132,12 +2218,19 @@ async fn run_session(
                 // unlock instead of staying dead for the whole session.
                 #[cfg(windows)]
                 if let Some(ref gate) = win_clip_gate {
+                    let seq = gate.monitor_ready_seq.load(Ordering::Acquire);
+                    if seq != clip_init_seen_seq {
+                        clip_init_seen_seq = seq;
+                        clip_init_stall = 0;
+                        clip_init_fallback_sent = false;
+                    }
                     if gate.monitor_ready.load(Ordering::Acquire)
                         && !gate.ready.load(Ordering::Acquire)
+                        && !gate.sent_since_monitor_ready.load(Ordering::Acquire)
                         && !clip_init_fallback_sent
                     {
                         clip_init_stall = clip_init_stall.saturating_add(1);
-                        if clip_init_stall >= 2 {
+                        if clip_init_stall >= 3 {
                             clip_init_fallback_sent = true;
                             if let Some(cliprdr) = active_stage.get_svc_processor_mut::<ironrdp_cliprdr::CliprdrClient>() {
                                 if !cliprdr.is_ready() {
@@ -2147,7 +2240,7 @@ async fn run_session(
                                                 if !frame.is_empty() {
                                                     let _ = writer.write_all(&frame).await;
                                                 }
-                                                info!(session_id = %sid, "CLIPRDR initial format list was stalled; sent an empty one to finish initialization");
+                                                info!(session_id = %sid, seq, "CLIPRDR initial format list was stalled; sent an empty one to finish initialization");
                                             }
                                             Err(e) => warn!(session_id = %sid, %e, "CLIPRDR fallback encode failed"),
                                         },
@@ -2443,6 +2536,22 @@ mod tests {
         active.store(2, Ordering::Release);
         assert!(!tab1.should_forward_clipboard_update(false));
         assert!(tab2.should_forward_clipboard_update(false));
+
+        // 6) Second MonitorReady resets ready + sent_since_monitor_ready and bumps monitor_ready_seq
+        tab2.sent_since_monitor_ready.store(true, Ordering::Release);
+        let seq1 = tab2.note_monitor_ready();
+        assert_eq!(seq1, 1);
+        assert!(!tab2.ready.load(Ordering::Acquire));
+        assert!(!tab2.sent_since_monitor_ready.load(Ordering::Acquire));
+        assert!(tab2.monitor_ready.load(Ordering::Acquire));
+        assert!(tab2.should_forward_clipboard_update(false));
+        let seq2 = tab2.note_monitor_ready();
+        assert_eq!(seq2, 2);
+
+        // 7) CLIPRDR temporary directory must be an absolute path <= 259 UTF-16 code units
+        let tmp = default_cliprdr_temp_dir();
+        assert!(std::path::Path::new(&tmp).is_absolute(), "temp dir must be absolute: {tmp}");
+        assert!(tmp.encode_utf16().count() <= 259);
     }
 
     #[cfg(windows)]

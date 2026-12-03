@@ -16,7 +16,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tracing::{debug, info, warn};
 
 const CF_TEXT: ClipboardFormatId = ClipboardFormatId(1);
 const CF_DIB: ClipboardFormatId = ClipboardFormatId(8);
@@ -124,15 +125,23 @@ fn read_mac_pasteboard_files() -> Vec<PathBuf> {
     const JXA_READ_FILES: &str = r#"
 ObjC.import('AppKit');
 var pb = $.NSPasteboard.generalPasteboard;
-var urls = pb.readObjectsForClassesOptions($([$.NSURL]), $({NSPasteboardURLReadingFileURLsOnlyKey: true}));
+var opts = $.NSDictionary.dictionaryWithObjectForKey($(true), $.NSPasteboardURLReadingFileURLsOnlyKey);
+var urls = pb.readObjectsForClassesOptions($([$.NSURL]), opts);
 var out = [];
-if (urls) {
+if (urls && !urls.isNil()) {
   var n = urls.count;
   for (var i = 0; i < n; i++) {
     var u = urls.objectAtIndex(i);
-    if (u && u.isFileURL) {
-      var p = ObjC.unwrap(u.path);
-      if (p) out.push(p);
+    if (u && !u.isNil() && u.isFileURL) {
+      // Finder places file-reference URLs (file:///.file/id=...) on NSPasteboard;
+      // resolve via filePathURL so .path yields the real POSIX path and filename.
+      var fp = u.filePathURL;
+      var resolved = (fp && !fp.isNil()) ? fp : u;
+      var rawPath = resolved.path;
+      if (rawPath && !rawPath.isNil()) {
+        var p = ObjC.unwrap(rawPath);
+        if (p) out.push(p);
+      }
     }
   }
 }
@@ -145,6 +154,10 @@ out.join('\n');
         return Vec::new();
     };
     if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !stderr.trim().is_empty() {
+            warn!(stderr = %stderr.trim(), "macOS clipboard: osascript read files failed");
+        }
         return Vec::new();
     }
     String::from_utf8_lossy(&output.stdout)
@@ -195,6 +208,16 @@ struct LocalMacFile {
     size: u64,
 }
 
+fn system_time_to_filetime(t: SystemTime) -> Option<u64> {
+    const WINDOWS_EPOCH_DIFF_SECS: u64 = 11_644_473_600;
+    let dur = t.duration_since(UNIX_EPOCH).ok()?;
+    let secs = dur.as_secs().checked_add(WINDOWS_EPOCH_DIFF_SECS)?;
+    let intervals = secs
+        .checked_mul(10_000_000)?
+        .checked_add(u64::from(dur.subsec_nanos() / 100))?;
+    Some(intervals)
+}
+
 fn collect_mac_file_entry(
     path: &Path,
     name: &str,
@@ -221,10 +244,15 @@ fn collect_mac_file_entry(
     if !is_dir {
         desc = desc.with_file_size(size);
     }
+    if let Ok(modified) = meta.modified() {
+        if let Some(ft) = system_time_to_filetime(modified) {
+            desc = desc.with_last_write_time(ft);
+        }
+    }
     // MS-RDPECLIP limits wire fileName to 259 UTF-16 code units
     let wire_len = match relative_path {
-        Some(rel) if !rel.is_empty() => rel.chars().count() + 1 + name.chars().count(),
-        _ => name.chars().count(),
+        Some(rel) if !rel.is_empty() => rel.encode_utf16().count() + 1 + name.encode_utf16().count(),
+        _ => name.encode_utf16().count(),
     };
     if wire_len > 259 {
         return;
@@ -456,6 +484,9 @@ fn write_mac_pasteboard_png(
         let new_cc = mac_pasteboard_change_count();
         if let Ok(mut g) = shared.lock() {
             g.last_image_hash = hash;
+            g.last_files_hash = 0;
+            g.local_files.clear();
+            g.files_advertised = false;
             g.cached_png = None;
             if let Some(cc) = new_cc {
                 g.last_change_count = Some(cc);
@@ -524,6 +555,9 @@ fn write_mac_pasteboard_dib(
         let new_cc = mac_pasteboard_change_count();
         if let Ok(mut g) = shared.lock() {
             g.last_image_hash = hash;
+            g.last_files_hash = 0;
+            g.local_files.clear();
+            g.files_advertised = false;
             g.cached_png = None;
             if let Some(cc) = new_cc {
                 g.last_change_count = Some(cc);
@@ -554,6 +588,7 @@ struct SharedClipboardState {
     last_change_count: Option<isize>,
     channel_ready: bool,
     file_transfer_negotiated: bool,
+    files_advertised: bool,
 }
 
 struct QueuedRemoteFile {
@@ -616,6 +651,7 @@ pub fn spawn_mac_clipboard(
         last_change_count: initial_cc,
         channel_ready: false,
         file_transfer_negotiated: false,
+        files_advertised: false,
     }));
     let stop = Arc::new(AtomicBool::new(false));
     let writing_local = Arc::new(AtomicBool::new(false));
@@ -670,13 +706,24 @@ pub fn spawn_mac_clipboard(
                             let mut guard = watcher_shared
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner());
-                            let changed = guard.last_files_hash != fhash;
+                            let changed = guard.last_files_hash != fhash || !guard.files_advertised;
                             guard.last_files_hash = fhash;
                             guard.local_files = entries;
                             guard.cached_png = None;
-                            changed && guard.channel_ready && guard.file_transfer_negotiated
+                            let can_send =
+                                changed && guard.channel_ready && guard.file_transfer_negotiated;
+                            if can_send {
+                                guard.files_advertised = true;
+                            } else if changed {
+                                guard.files_advertised = false;
+                            }
+                            can_send
                         };
                         if should_send {
+                            info!(
+                                count = descriptors.len(),
+                                "macOS CLIPRDR watcher: sending local Finder file list"
+                            );
                             watcher_proxy.send_clipboard_message(
                                 ClipboardMessage::SendInitiateFileCopy(descriptors),
                             );
@@ -697,6 +744,8 @@ pub fn spawn_mac_clipboard(
                             .unwrap_or_else(|e| e.into_inner());
                         if guard.last_image_hash != hash {
                             guard.last_image_hash = hash;
+                            guard.last_files_hash = 0;
+                            guard.files_advertised = false;
                             guard.cached_png = Some(png);
                             guard.local_files.clear();
                             guard.channel_ready
@@ -724,6 +773,8 @@ pub fn spawn_mac_clipboard(
                                 .unwrap_or_else(|e| e.into_inner());
                             if guard.last_text != current {
                                 guard.last_text = current;
+                                guard.last_files_hash = 0;
+                                guard.files_advertised = false;
                                 guard.cached_png = None;
                                 guard.local_files.clear();
                                 guard.channel_ready
@@ -838,10 +889,17 @@ impl MacClipboardBackend {
             if !done.top_level_paths.is_empty() {
                 let _guard = WritingGuard::acquire(&self.writing_local);
                 if write_mac_pasteboard_files(&done.top_level_paths) {
+                    info!(
+                        count = done.top_level_paths.len(),
+                        total_bytes = done.total_written,
+                        "macOS CLIPRDR backend: staged remote files onto macOS pasteboard"
+                    );
                     let fhash = hash_paths(&done.top_level_paths);
                     let new_cc = mac_pasteboard_change_count();
                     if let Ok(mut g) = self.shared.lock() {
                         g.last_files_hash = fhash;
+                        g.files_advertised = true;
+                        g.local_files.clear();
                         g.cached_png = None;
                         if let Some(cc) = new_cc {
                             g.last_change_count = Some(cc);
@@ -870,7 +928,8 @@ impl CliprdrBackend for MacClipboardBackend {
         let pending_files = {
             let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             g.channel_ready = true;
-            if g.file_transfer_negotiated && !g.local_files.is_empty() {
+            if !g.files_advertised && g.file_transfer_negotiated && !g.local_files.is_empty() {
+                g.files_advertised = true;
                 Some(
                     g.local_files
                         .iter()
@@ -881,6 +940,10 @@ impl CliprdrBackend for MacClipboardBackend {
                 None
             }
         };
+        info!(
+            pending_files = pending_files.as_ref().map_or(0, Vec::len),
+            "macOS CLIPRDR backend: channel initialized (on_ready)"
+        );
         if let Some(descriptors) = pending_files {
             self.proxy
                 .send_clipboard_message(ClipboardMessage::SendInitiateFileCopy(descriptors));
@@ -888,12 +951,47 @@ impl CliprdrBackend for MacClipboardBackend {
     }
 
     fn on_request_format_list(&mut self) {
+        let can_files = {
+            let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            g.channel_ready = false;
+            g.files_advertised = false;
+            g.file_transfer_negotiated
+        };
+        info!(can_files, "macOS CLIPRDR backend: server MonitorReady received");
+
+        if can_files {
+            let copied_files = read_mac_pasteboard_files();
+            if !copied_files.is_empty() {
+                let fhash = hash_paths(&copied_files);
+                let entries = build_mac_local_file_list(&copied_files);
+                if !entries.is_empty() {
+                    let descriptors: Vec<FileDescriptor> =
+                        entries.iter().map(|e| e.descriptor.clone()).collect();
+                    if let Ok(mut g) = self.shared.lock() {
+                        g.last_files_hash = fhash;
+                        g.local_files = entries;
+                        g.cached_png = None;
+                        g.files_advertised = true;
+                    }
+                    info!(
+                        count = descriptors.len(),
+                        "macOS CLIPRDR backend: answering MonitorReady with local file list"
+                    );
+                    self.proxy
+                        .send_clipboard_message(ClipboardMessage::SendInitiateFileCopy(descriptors));
+                    return;
+                }
+            }
+        }
+
         let mut formats = Vec::new();
         if let Some(png) = read_mac_pasteboard_png() {
             let hash = fnv1a_64(&png);
             if let Ok(mut g) = self.shared.lock() {
                 g.last_image_hash = hash;
                 g.cached_png = Some(png);
+                g.last_files_hash = 0;
+                g.local_files.clear();
             }
             formats.push(png_clipboard_format());
             formats.push(ClipboardFormat::new(CF_DIB));
@@ -912,9 +1010,11 @@ impl CliprdrBackend for MacClipboardBackend {
     }
 
     fn on_process_negotiated_capabilities(&mut self, capabilities: ClipboardGeneralCapabilityFlags) {
+        let file_stream =
+            capabilities.contains(ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED);
+        info!(?capabilities, file_stream, "macOS CLIPRDR backend: negotiated capabilities");
         if let Ok(mut g) = self.shared.lock() {
-            g.file_transfer_negotiated =
-                capabilities.contains(ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED);
+            g.file_transfer_negotiated = file_stream;
         }
     }
 
@@ -1085,6 +1185,9 @@ impl CliprdrBackend for MacClipboardBackend {
             let new_cc = mac_pasteboard_change_count();
             if let Ok(mut g) = self.shared.lock() {
                 g.last_text = clean;
+                g.last_files_hash = 0;
+                g.local_files.clear();
+                g.files_advertised = false;
                 g.cached_png = None;
                 if let Some(cc) = new_cc {
                     g.last_change_count = Some(cc);
@@ -1094,6 +1197,22 @@ impl CliprdrBackend for MacClipboardBackend {
     }
 
     fn on_file_contents_request(&mut self, request: FileContentsRequest) {
+        if request.flags.contains(FileContentsFlags::SIZE) {
+            info!(
+                stream_id = request.stream_id,
+                index = request.index,
+                clip_data_id = ?request.data_id,
+                "macOS CLIPRDR backend: remote requested local file SIZE"
+            );
+        } else {
+            debug!(
+                stream_id = request.stream_id,
+                index = request.index,
+                pos = request.position,
+                len = request.requested_size,
+                "macOS CLIPRDR backend: remote requested local file RANGE"
+            );
+        }
         let entry_opt = {
             let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             let list = request

@@ -188,7 +188,7 @@ cargo build --release
 
 ## Release 建置
 
-推送和程式版本相同的標籤（例如 `v0.7.3`）後，GitHub Actions 會用該標籤的公開原始碼建置 Windows x64、macOS Apple Silicon 與 MistRelay Linux x86_64／ARM64，並在測試通過後建立含 SHA-256 校驗檔的 Release 草稿。macOS 套件採用臨時簽章，尚未經 Apple 公證。
+推送和程式版本相同的標籤（例如 `v0.7.4`）後，GitHub Actions 會用該標籤的公開原始碼建置 Windows x64、macOS Apple Silicon 與 MistRelay Linux x86_64／ARM64，並在測試通過後建立含 SHA-256 校驗檔的 Release 草稿。macOS 套件採用臨時簽章，尚未經 Apple 公證。
 
 在 **Actions → Build release → Run workflow** 手動執行時，可以測試各平台的建置及下載測試產物。
 

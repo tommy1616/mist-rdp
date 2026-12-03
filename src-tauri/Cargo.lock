@@ -2748,8 +2748,6 @@ checksum = "f69800329d37810d4d9e493d254646fd8d5ce8e63435cdc7593dd994cde3fa01"
 [[package]]
 name = "ironrdp-cliprdr"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "56772c18e4bceb03aa81157cd663080f5b88bc0983c8a4eae6a5784fbce33e85"
 dependencies = [
  "bitflags 2.13.2",
  "ironrdp-core",
@@ -3629,7 +3627,7 @@ dependencies = [
 
 [[package]]
 name = "mist-rdp"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",
@@ -3673,7 +3671,7 @@ dependencies = [
 
 [[package]]
 name = "mist-stream"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
  "anyhow",
  "argon2",
