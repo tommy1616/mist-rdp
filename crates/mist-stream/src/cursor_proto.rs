@@ -154,6 +154,7 @@ pub enum MacHudAction {
     SwitchMonitor,
     CycleQuality,
     SendCtrlAltDel,
+    SendScreenshot,
     SendWinL,
     ReleaseKeys,
     RefreshKeyframe,
@@ -198,6 +199,7 @@ pub fn layout_mac_hud(fw: usize, spec: &MacHudSpec) -> (i32, i32, i32, i32, Vec<
     ];
     if !spec.view_only {
         items.push(("C+A+D".into(), 0x22303C, 0xE6F4F3, MacHudAction::SendCtrlAltDel));
+        items.push(("SNIP".into(), 0x22303C, 0xE6F4F3, MacHudAction::SendScreenshot));
         items.push(("WIN+L".into(), 0x22303C, 0xE6F4F3, MacHudAction::SendWinL));
         items.push(("KEYS".into(), 0x22303C, 0xE6F4F3, MacHudAction::ReleaseKeys));
     }

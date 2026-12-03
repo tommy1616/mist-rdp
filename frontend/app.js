@@ -1516,6 +1516,13 @@ function wireUiEvents() {
       invoke?.('rdp_ctrl_alt_del', { sessionId: state.activeTabId });
     }
   };
+  $('btnHudScreenshot').onclick = () => {
+    if (state.activeTabId !== 'home') {
+      invoke?.('rdp_remote_action', { sessionId: state.activeTabId, action: 'snip_screenshot' });
+      const sess = state.sessions.get(state.activeTabId);
+      setTimeout(() => sess?.canvas?.focus(), 20);
+    }
+  };
   $('hudResSelect').onchange = () => {
     const sess = state.sessions.get(state.activeTabId);
     if (!sess) return;

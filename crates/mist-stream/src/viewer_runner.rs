@@ -13,7 +13,8 @@ use crate::mf_dec::{MfDeviceManager, MfGpuFrame, MfH264Decoder};
 use crate::net::*;
 use crate::viewer_hud::{
     self, HudSnapshot, IDM_HUD_CYCLE_QUALITY, IDM_HUD_DETACH_RDP, IDM_HUD_DISCONNECT,
-    IDM_HUD_RELEASE_KEYS, IDM_HUD_REQ_KEYFRAME, IDM_HUD_SEND_CTRL_ALT_DEL, IDM_HUD_SEND_TASKMGR,
+    IDM_HUD_RELEASE_KEYS, IDM_HUD_REQ_KEYFRAME, IDM_HUD_SEND_CTRL_ALT_DEL,
+    IDM_HUD_SEND_SCREENSHOT, IDM_HUD_SEND_TASKMGR,
     IDM_HUD_SEND_WIN_D, IDM_HUD_SEND_WIN_L, IDM_HUD_SWITCH_MONITOR, IDM_HUD_TOGGLE_AUTO_RESIZE,
     IDM_HUD_TOGGLE_FULLSCREEN, IDM_HUD_TOGGLE_GRAB, IDM_HUD_TOGGLE_REMOTE_IME,
 };
@@ -1290,6 +1291,15 @@ fn handle_hud_command(hwnd: HWND, id: usize) {
                             .shared
                             .out_tx
                             .send(OutEvent::Reliable(pack_special_combo_ev(th, combo)));
+                    });
+                }
+                IDM_HUD_SEND_SCREENSHOT => {
+                    let _ = with_ui_ctx(|ctx| {
+                        let th = ctx.shared.host_now_us();
+                        let _ = ctx
+                            .shared
+                            .out_tx
+                            .send(OutEvent::ReliableBatch(pack_screenshot_combo_evs(th)));
                     });
                 }
                 IDM_HUD_RELEASE_KEYS => {

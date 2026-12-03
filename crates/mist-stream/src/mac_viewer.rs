@@ -1401,6 +1401,9 @@ fn run_viewer_with_cmds(
             {
                 pending_action = Some(MacHudAction::SendCtrlAltDel);
                 hotkey_consumed = true;
+            } else if win.is_key_pressed(Key::S, KeyRepeat::No) {
+                pending_action = Some(MacHudAction::SendScreenshot);
+                hotkey_consumed = true;
             } else if win.is_key_pressed(Key::L, KeyRepeat::No) {
                 pending_action = Some(MacHudAction::SendWinL);
                 hotkey_consumed = true;
@@ -1457,6 +1460,13 @@ fn run_viewer_with_cmds(
                         let _ = shared
                             .out_tx
                             .send(OutEvent::Reliable(pack_special_combo_ev(th, COMBO_CTRL_ALT_DEL)));
+                    }
+                }
+                MacHudAction::SendScreenshot => {
+                    if !view_only {
+                        let _ = shared
+                            .out_tx
+                            .send(OutEvent::ReliableBatch(pack_screenshot_combo_evs(th)));
                     }
                 }
                 MacHudAction::SendWinL => {

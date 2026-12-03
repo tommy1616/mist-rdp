@@ -524,6 +524,21 @@ pub fn pack_special_combo_ev(t_host_us: u64, combo_id: i32) -> [u8; EV] {
     pack_ev(EV_SPECIAL_COMBO, t_host_us, combo_id, 0)
 }
 
+/// Pack Shift+Win+S (Windows Snipping Tool) as standard `EV_KEY` packets so it works across all host versions.
+pub fn pack_screenshot_combo_evs(t_host_us: u64) -> Vec<[u8; EV]> {
+    let lwin = Scan { code: 0x5B, ext: true };
+    let lshift = Scan { code: 0x2A, ext: false };
+    let key_s = Scan { code: 0x1F, ext: false };
+    vec![
+        pack_key_ev(t_host_us, lwin, true),
+        pack_key_ev(t_host_us, lshift, true),
+        pack_key_ev(t_host_us, key_s, true),
+        pack_key_ev(t_host_us, key_s, false),
+        pack_key_ev(t_host_us, lshift, false),
+        pack_key_ev(t_host_us, lwin, false),
+    ]
+}
+
 pub fn pack_resize_ev(t_host_us: u64, width: u32, height: u32) -> [u8; EV] {
     pack_ev(EV_RESIZE, t_host_us, width as i32, height as i32)
 }
@@ -1620,5 +1635,28 @@ mod tests {
             aq.tick(t0 + Duration::from_millis(460), 3, Some(380.0)),
             Some(QUALITY_LOW_BW)
         );
+    }
+
+    #[test]
+    fn screenshot_combo_packs_win_shift_s_press_and_release() {
+        let evs = pack_screenshot_combo_evs(42);
+        assert_eq!(evs.len(), 6);
+        let decoded: Vec<(u8, u64, Scan, bool)> = evs
+            .iter()
+            .map(|ev| {
+                let (kind, ts, a, b) = unpack_ev(ev);
+                let (sc, down) = unpack_key_ev(a, b);
+                (kind, ts, sc, down)
+            })
+            .collect();
+        let expected = vec![
+            (EV_KEY, 42, Scan { code: 0x5B, ext: true }, true),
+            (EV_KEY, 42, Scan { code: 0x2A, ext: false }, true),
+            (EV_KEY, 42, Scan { code: 0x1F, ext: false }, true),
+            (EV_KEY, 42, Scan { code: 0x1F, ext: false }, false),
+            (EV_KEY, 42, Scan { code: 0x2A, ext: false }, false),
+            (EV_KEY, 42, Scan { code: 0x5B, ext: true }, false),
+        ];
+        assert_eq!(decoded, expected);
     }
 }

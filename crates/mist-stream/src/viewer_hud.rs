@@ -36,6 +36,7 @@ pub const IDM_HUD_SEND_CTRL_ALT_DEL: usize = 1011;
 pub const IDM_HUD_SWITCH_MONITOR: usize = 1012;
 pub const IDM_HUD_CYCLE_QUALITY: usize = 1013;
 pub const IDM_HUD_DISCONNECT: usize = 1014;
+pub const IDM_HUD_SEND_SCREENSHOT: usize = 1015;
 
 const IDT_HUD_COLLAPSE: usize = 91;
 const IDT_HUD_CLIPBOARD_STATUS: usize = 92;
@@ -43,8 +44,8 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 
 const GRIP_W: i32 = 44;
 const GRIP_H: i32 = 4;
-const BAR_W: i32 = 630;
-const FULL_LAYOUT_W: i32 = 410;
+const BAR_W: i32 = 678;
+const FULL_LAYOUT_W: i32 = 456;
 const BAR_H: i32 = 38;
 const BASE_DPI: i32 = 96;
 const CHROME: COLORREF = rgb(248, 250, 252);
@@ -96,6 +97,7 @@ enum HudBtnId {
     Monitor,
     Quality,
     Grab,
+    Screenshot,
     More,
     Fullscreen,
     Disconnect,
@@ -213,6 +215,7 @@ fn rebuild_buttons(st: &mut HudState) {
     }
     if !st.snap.view_only && st.bar_width >= FULL_LAYOUT_W {
         x = add(HudBtnId::Grab, x, 58, "抓取鍵".into(), st.snap.grab_keys);
+        x = add(HudBtnId::Screenshot, x, 44, "截圖".into(), false);
     }
     add(HudBtnId::More, x, 57, "快捷 ▾".into(), false);
     add(
@@ -601,6 +604,12 @@ fn show_more_popup_menu(hwnd: HWND, anchor: RECT, snap: &HudSnapshot, owner: HWN
         let _ = AppendMenuW(
             popup,
             MF_STRING | vo_flag,
+            IDM_HUD_SEND_SCREENSHOT,
+            w!("傳送 Shift + Win + S（截圖）"),
+        );
+        let _ = AppendMenuW(
+            popup,
+            MF_STRING | vo_flag,
             IDM_HUD_SEND_WIN_L,
             w!("傳送 Win + L（鎖定遠端畫面）"),
         );
@@ -844,6 +853,7 @@ unsafe extern "system" fn hud_wnd_proc(
                                 HudBtnId::Monitor => IDM_HUD_SWITCH_MONITOR,
                                 HudBtnId::Quality => IDM_HUD_CYCLE_QUALITY,
                                 HudBtnId::Grab => IDM_HUD_TOGGLE_GRAB,
+                                HudBtnId::Screenshot => IDM_HUD_SEND_SCREENSHOT,
                                 HudBtnId::Fullscreen => IDM_HUD_TOGGLE_FULLSCREEN,
                                 HudBtnId::Disconnect => IDM_HUD_DISCONNECT,
                                 HudBtnId::Pin | HudBtnId::More => return LRESULT(0),

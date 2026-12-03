@@ -1168,6 +1168,22 @@ impl RdpManager {
         self.send_fastpath(session_id, events);
     }
 
+    /// Send Shift+Win+S to trigger the remote Windows Snipping Tool overlay.
+    pub fn send_remote_snip(&self, session_id: &str) {
+        let events = vec![
+            FastPathInputEvent::KeyboardEvent(KeyboardFlags::EXTENDED, 0x5B),
+            FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x2A),
+            FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x1F),
+            FastPathInputEvent::KeyboardEvent(KeyboardFlags::RELEASE, 0x1F),
+            FastPathInputEvent::KeyboardEvent(KeyboardFlags::RELEASE, 0x2A),
+            FastPathInputEvent::KeyboardEvent(
+                KeyboardFlags::EXTENDED | KeyboardFlags::RELEASE,
+                0x5B,
+            ),
+        ];
+        self.send_fastpath(session_id, events);
+    }
+
     /// Native mstsc Ctrl+Alt+Numpad- (active window) / Ctrl+Alt+Numpad+ (full desktop) screenshot.
     pub fn send_remote_screenshot(&self, session_id: &str, active_window_only: bool) {
         let mut events = vec![

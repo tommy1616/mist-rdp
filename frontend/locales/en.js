@@ -269,5 +269,7 @@ window.I18N['en'] = {
   "mistRelayEnterFirst": "Enter a relay server address first",
   "mistRelayPromptTitle": "Set MistStream Relay Server",
   "mistRelayPromptDesc": "Connecting by Device ID requires a MistRelay address. Set it once and future sessions will reuse it automatically.",
-  "mistRelaySaveAsDefault": "Save as default relay (shared across Quick Connect, Recent Sessions, and hosts)"
+  "mistRelaySaveAsDefault": "Save as default relay (shared across Quick Connect, Recent Sessions, and hosts)",
+  "hudScreenshot": "Screenshot",
+  "hudScreenshotTip": "Send Shift+Win+S remote screenshot"
 };

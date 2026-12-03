@@ -778,6 +778,7 @@ fn rdp_remote_action(state: State<'_, AppState>, session_id: String, action: Str
     match action.as_str() {
         "screenshot_window" => state.rdp.send_remote_screenshot(&session_id, true),
         "screenshot_screen" => state.rdp.send_remote_screenshot(&session_id, false),
+        "snip_screenshot" => state.rdp.send_remote_snip(&session_id),
         "start_menu" => state.rdp.send_remote_start_menu(&session_id),
         "window_menu" => state.rdp.send_remote_window_menu(&session_id),
         "cycle_order" => state.rdp.send_remote_cycle_order(&session_id),
