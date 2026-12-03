@@ -32,8 +32,8 @@ use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POI
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, CreateSolidBrush, DIB_RGB_COLORS,
     DeleteObject, EndPaint, FillRect, GetMonitorInfoW, HALFTONE, InvalidateRect,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT, SRCCOPY, SetBrushOrgEx,
-    SetStretchBltMode, StretchDIBits, ValidateRect,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT, SRCCOPY,
+    ScreenToClient, SetBrushOrgEx, SetStretchBltMode, StretchDIBits, ValidateRect,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
@@ -1330,6 +1330,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 if shape.visible {
                     ctx.custom_cursor = win_cursor::create_hcursor(&shape);
                 }
+                if ctx.shared.view_only.load(Ordering::Relaxed) {
+                    return Some(CursorAction::PassThrough);
+                }
                 if let Some(hc) = ctx.custom_cursor {
                     Some(CursorAction::Set(hc))
                 } else if !ctx.cursor_visible {
@@ -1339,14 +1342,32 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 }
             })
             .flatten();
-            match cursor_action {
-                Some(CursorAction::Set(hc)) => unsafe {
-                    SetCursor(Some(hc));
-                },
-                Some(CursorAction::Hide) => unsafe {
-                    SetCursor(None);
-                },
-                _ => {}
+            // Only apply immediately if the pointer is currently inside this canvas's client area,
+            // so we never hide or override the cursor while the user is over the HUD or another window.
+            let pointer_in_client = unsafe {
+                let mut pt = POINT::default();
+                if GetCursorPos(&mut pt).is_ok() && WindowFromPoint(pt) == hwnd {
+                    let mut rc = RECT::default();
+                    let _ = ScreenToClient(hwnd, &mut pt);
+                    GetClientRect(hwnd, &mut rc).is_ok()
+                        && pt.x >= rc.left
+                        && pt.x < rc.right
+                        && pt.y >= rc.top
+                        && pt.y < rc.bottom
+                } else {
+                    false
+                }
+            };
+            if pointer_in_client {
+                match cursor_action {
+                    Some(CursorAction::Set(hc)) => unsafe {
+                        SetCursor(Some(hc));
+                    },
+                    Some(CursorAction::Hide) => unsafe {
+                        SetCursor(None);
+                    },
+                    _ => {}
+                }
             }
             LRESULT(0)
         }

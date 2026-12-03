@@ -23,17 +23,7 @@ pub fn capture_current_cursor() -> Option<(isize, CursorShape)> {
             return None;
         }
         if (ci.flags.0 & CURSOR_SHOWING.0) == 0 || ci.hCursor.is_invalid() {
-            return Some((
-                0,
-                CursorShape {
-                    visible: false,
-                    hot_x: 0,
-                    hot_y: 0,
-                    width: 0,
-                    height: 0,
-                    bgra: Vec::new(),
-                },
-            ));
+            return Some((0, CursorShape::hidden()));
         }
         let handle_id = ci.hCursor.0 as isize;
         let shape = extract_hcursor(ci.hCursor)?;

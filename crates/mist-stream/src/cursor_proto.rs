@@ -20,6 +20,20 @@ pub struct CursorShape {
 }
 
 impl CursorShape {
+    /// Empty hidden cursor payload: instructs the Viewer to hide its local cursor
+    /// (used both when the Host hides the pointer and when the cursor is already
+    /// software-composited into the video stream, preventing double-cursor ghosting).
+    pub fn hidden() -> Self {
+        Self {
+            visible: false,
+            hot_x: 0,
+            hot_y: 0,
+            width: 0,
+            height: 0,
+            bgra: Vec::new(),
+        }
+    }
+
     pub fn content_hash(&self) -> u64 {
         let mut h = DefaultHasher::new();
         self.visible.hash(&mut h);
@@ -82,6 +96,36 @@ impl CursorShape {
             height,
             bgra,
         })
+    }
+}
+
+/// Rendering decision for the macOS Viewer's pointer layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MacCursorMode {
+    /// Show the native macOS OS cursor (disconnected, hovering HUD, view-only, outside canvas,
+    /// or before any `UNI_CURSOR` state arrives).
+    ShowOsCursor,
+    /// Hide the native macOS OS cursor and software-blend the remote `CursorShape`.
+    BlendRemoteCursor,
+    /// Hide the native macOS OS cursor without drawing a local cursor (Host hid the pointer
+    /// or already composited a software cursor directly into the video stream).
+    HideAll,
+}
+
+pub fn resolve_mac_cursor_mode(
+    connected: bool,
+    hovering_hud: bool,
+    view_only: bool,
+    mouse_inside: bool,
+    shape: Option<&CursorShape>,
+) -> MacCursorMode {
+    if !connected || hovering_hud || view_only || !mouse_inside {
+        return MacCursorMode::ShowOsCursor;
+    }
+    match shape {
+        Some(s) if !s.visible => MacCursorMode::HideAll,
+        Some(s) if s.width > 0 && s.height > 0 => MacCursorMode::BlendRemoteCursor,
+        _ => MacCursorMode::ShowOsCursor,
     }
 }
 
@@ -522,5 +566,51 @@ mod tests {
             Some(MacHudAction::Disconnect)
         );
         assert_eq!(hit_test_mac_hud(&btns, 0, 500), None);
+    }
+
+    #[test]
+    fn hidden_cursor_hides_macos_os_cursor_inside_canvas_only() {
+        let hidden = CursorShape::hidden();
+        assert!(!hidden.visible);
+        assert!(hidden.bgra.is_empty());
+
+        let visible = CursorShape {
+            visible: true,
+            hot_x: 0,
+            hot_y: 0,
+            width: 1,
+            height: 1,
+            bgra: vec![255, 255, 255, 255],
+        };
+
+        assert_eq!(
+            resolve_mac_cursor_mode(true, false, false, true, Some(&hidden)),
+            MacCursorMode::HideAll
+        );
+        assert_eq!(
+            resolve_mac_cursor_mode(true, false, false, true, Some(&visible)),
+            MacCursorMode::BlendRemoteCursor
+        );
+        assert_eq!(
+            resolve_mac_cursor_mode(true, false, false, true, None),
+            MacCursorMode::ShowOsCursor
+        );
+        // Must always restore OS cursor when hovering HUD, view-only, outside canvas, or disconnected
+        assert_eq!(
+            resolve_mac_cursor_mode(true, true, false, true, Some(&hidden)),
+            MacCursorMode::ShowOsCursor
+        );
+        assert_eq!(
+            resolve_mac_cursor_mode(true, false, true, true, Some(&hidden)),
+            MacCursorMode::ShowOsCursor
+        );
+        assert_eq!(
+            resolve_mac_cursor_mode(true, false, false, false, Some(&hidden)),
+            MacCursorMode::ShowOsCursor
+        );
+        assert_eq!(
+            resolve_mac_cursor_mode(false, false, false, true, Some(&hidden)),
+            MacCursorMode::ShowOsCursor
+        );
     }
 }

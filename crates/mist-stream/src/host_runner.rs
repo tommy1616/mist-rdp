@@ -123,6 +123,11 @@ struct SessionDisplayState {
     /// `QUALITY_HIGH_444` (0), `QUALITY_BALANCED` (1), `QUALITY_LOW_BW` (2)
     quality_preset: AtomicI32,
     quality_gen: AtomicU64,
+    /// `true` when the active video stream does NOT include the pointer (DXGI hardware cursor
+    /// plane is active, or GDI/synthetic capture), so Viewer should render the local cursor.
+    /// `false` when DXGI has no active hardware cursor plane (e.g. MistVDD or Windows software
+    /// cursor / pointer shadow baked into the desktop texture), preventing double-cursor ghosting.
+    send_local_cursor: AtomicBool,
     meta_notify: Arc<tokio::sync::Notify>,
 }
 
@@ -144,7 +149,15 @@ impl SessionDisplayState {
                 QUALITY_BALANCED
             }),
             quality_gen: AtomicU64::new(0),
+            send_local_cursor: AtomicBool::new(false),
             meta_notify: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    fn update_dxgi_pointer(&self, mouse_update_qpc: i64, hw_pointer_visible: bool) {
+        if mouse_update_qpc != 0 {
+            self.send_local_cursor
+                .store(hw_pointer_visible, Ordering::Release);
         }
     }
 
@@ -723,6 +736,9 @@ fn run_capture_encode_loop(
             match cap_res {
                 Ok(mut cap) => {
                     dxgi_fail_streak = 0;
+                    // On a freshly attached DXGI output, only forward the local cursor once DXGI
+                    // confirms an active hardware cursor plane (not software-baked into `f.tex`).
+                    disp.send_local_cursor.store(false, Ordering::Release);
                     *disp.capture_rect.lock().unwrap() = cap.desktop_rect;
                     let active_idx = monitors
                         .iter()
@@ -861,6 +877,7 @@ fn run_capture_encode_loop(
 
                             match cap.next_frame(wait_ms) {
                                 Ok(Some(f)) => {
+                                    disp.update_dxgi_pointer(f.mouse_update_qpc, f.hw_pointer_visible);
                                     if f.present_qpc != 0 || !have_frame {
                                         unsafe {
                                             cap.ctx.CopyResource(backend.input_texture(), &f.tex);
@@ -994,6 +1011,7 @@ fn run_capture_encode_loop(
                             };
                             match cap.next_frame(wait_ms) {
                                 Ok(Some(f)) => {
+                                    disp.update_dxgi_pointer(f.mouse_update_qpc, f.hw_pointer_visible);
                                     if f.present_qpc != 0 || !have_frame {
                                         staging.copy_from_gpu(&cap.ctx, &f.tex)?;
                                         have_frame = true;
@@ -1053,6 +1071,7 @@ fn run_capture_encode_loop(
                     let gdi_threshold = if on_secure { 2 } else { 4 };
                     if dxgi_fail_streak >= gdi_threshold {
                         if let Ok(mut gdi) = GdiCapture::new() {
+                            disp.send_local_cursor.store(true, Ordering::Release);
                             *disp.capture_rect.lock().unwrap() = gdi.desktop_rect;
                             key_req.store(true, Ordering::Release);
                             hlog!(
@@ -1297,6 +1316,7 @@ fn run_capture_encode_loop(
     }
 
     // Synthetic benchmark mode (--synthetic)
+    disp.send_local_cursor.store(true, Ordering::Release);
     let mut next = Instant::now();
     let nv_synth = if !cfg.force_sw {
         create_device("NVIDIA").ok().and_then(|(dev, ctx, name)| {
@@ -2536,7 +2556,12 @@ async fn handle_session(
                             let _ = win_desktop::sync_thread_to_input_desktop();
                             seen_gen = g;
                         }
-                        if let Some((handle_id, shape)) = win_cursor::capture_current_cursor() {
+                        let next_cursor = if disp_c.send_local_cursor.load(Ordering::Acquire) {
+                            win_cursor::capture_current_cursor()
+                        } else {
+                            Some((0, win_cursor::CursorShape::hidden()))
+                        };
+                        if let Some((handle_id, shape)) = next_cursor {
                             let key = (handle_id, shape.content_hash());
                             if last_key != Some(key) {
                                 if cur_tx.blocking_send(shape).is_err() {
@@ -2545,7 +2570,7 @@ async fn handle_session(
                                 last_key = Some(key);
                             }
                         }
-                        std::thread::sleep(Duration::from_millis(33));
+                        std::thread::sleep(Duration::from_millis(16));
                     }
                 })
                 .ok();
@@ -3411,6 +3436,25 @@ async fn run_legacy_host_async(a: Vec<String>) -> Result<()> {
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn dxgi_pointer_state_tracks_hardware_vs_software_cursor() {
+        let disp = SessionDisplayState::new(true);
+        // Starts false until DXGI confirms an active hardware cursor plane
+        assert!(!disp.send_local_cursor.load(Ordering::Acquire));
+        // Video-only frame (mouse_update_qpc == 0) must not flip state
+        disp.update_dxgi_pointer(0, true);
+        assert!(!disp.send_local_cursor.load(Ordering::Acquire));
+        // Hardware cursor active -> forward local cursor
+        disp.update_dxgi_pointer(100, true);
+        assert!(disp.send_local_cursor.load(Ordering::Acquire));
+        // Subsequent video-only frame while mouse is still must keep local cursor enabled
+        disp.update_dxgi_pointer(0, false);
+        assert!(disp.send_local_cursor.load(Ordering::Acquire));
+        // Hardware cursor hidden / switched to software cursor baked into desktop -> hide local cursor
+        disp.update_dxgi_pointer(200, false);
+        assert!(!disp.send_local_cursor.load(Ordering::Acquire));
+    }
 
     #[test]
     fn auth_precheck_enforces_all_three_policies_and_rate_limit() {

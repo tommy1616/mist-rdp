@@ -31,6 +31,11 @@ pub struct Frame {
     pub present_qpc: i64,
     pub accumulated: u32,
     pub dirty_rects: u32,
+    /// Non-zero when DXGI updated the separate hardware cursor plane in this frame.
+    pub mouse_update_qpc: i64,
+    /// Valid only when `mouse_update_qpc != 0`: `true` if Windows is rendering the pointer on
+    /// the hardware cursor plane (NOT baked into `tex`); `false` if hidden or software-composited.
+    pub hw_pointer_visible: bool,
 }
 
 fn wide(s: &[u16]) -> String {
@@ -240,6 +245,8 @@ impl Capture {
                 present_qpc: info.LastPresentTime,
                 accumulated: info.AccumulatedFrames,
                 dirty_rects: 0,
+                mouse_update_qpc: info.LastMouseUpdateTime,
+                hw_pointer_visible: info.PointerPosition.Visible.as_bool(),
             }))
         }
     }

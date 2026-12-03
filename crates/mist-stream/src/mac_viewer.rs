@@ -1343,26 +1343,32 @@ fn run_viewer_with_cmds(
             Vec::new()
         };
 
-        // Blend remote ARGB cursor when pointer is inside the canvas and not over the HUD
-        let mut drew_custom_cursor = false;
-        if shared.connected.load(Ordering::Acquire) && !hovering_hud && !view_only {
-            if let Some((mx, my)) = mouse_inside {
-                if let Some(ref shape) = *shared.cursor_shape.lock().unwrap() {
-                    if shape.visible && shape.width > 0 && shape.height > 0 {
-                        cursor_proto::blend_cursor_bgra_onto_xrgb(
-                            &mut display_buf,
-                            cur_dims.0,
-                            cur_dims.1,
-                            shape,
-                            mx.round() as i32,
-                            my.round() as i32,
-                        );
-                        drew_custom_cursor = true;
-                    }
+        // Blend remote ARGB cursor or hide OS cursor when Host already composited the pointer
+        // into the video stream (prevents double-cursor ghosting on MistVDD / software cursors).
+        let cursor_mode = {
+            let shape_guard = shared.cursor_shape.lock().unwrap();
+            let mode = cursor_proto::resolve_mac_cursor_mode(
+                shared.connected.load(Ordering::Acquire),
+                hovering_hud,
+                view_only,
+                mouse_inside.is_some(),
+                shape_guard.as_ref(),
+            );
+            if mode == cursor_proto::MacCursorMode::BlendRemoteCursor {
+                if let (Some((mx, my)), Some(shape)) = (mouse_inside, shape_guard.as_ref()) {
+                    cursor_proto::blend_cursor_bgra_onto_xrgb(
+                        &mut display_buf,
+                        cur_dims.0,
+                        cur_dims.1,
+                        shape,
+                        mx.round() as i32,
+                        my.round() as i32,
+                    );
                 }
             }
-        }
-        let want_os_cursor = !drew_custom_cursor;
+            mode
+        };
+        let want_os_cursor = cursor_mode == cursor_proto::MacCursorMode::ShowOsCursor;
         if want_os_cursor != os_cursor_visible {
             win.set_cursor_visibility(want_os_cursor);
             os_cursor_visible = want_os_cursor;
