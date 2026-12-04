@@ -20,9 +20,9 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::RemoteDesktop::{
     ProcessIdToSessionId, WTS_CONNECTSTATE_CLASS, WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION,
-    WTS_SESSIONSTATE_LOCK, WTSActive, WTSClientProtocolType, WTSConnectState, WTSFreeMemory,
-    WTSGetActiveConsoleSessionId, WTSINFOEXW, WTSQuerySessionInformationW, WTSQueryUserToken,
-    WTSSessionInfoEx,
+    WTS_SESSIONSTATE_LOCK, WTSActive, WTSClientProtocolType, WTSConnectState,
+    WTSEnumerateSessionsW, WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSINFOEXW,
+    WTSQuerySessionInformationW, WTSQueryUserToken, WTSSessionInfoEx, WTS_SESSION_INFOW,
 };
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::System::StationsAndDesktops::{
@@ -236,6 +236,64 @@ pub fn current_session_state() -> Option<SessionSnapshot> {
             is_locked,
         })
     }
+}
+
+/// Returns `true` if ANY active Windows Terminal Services session on this host is currently
+/// using the RDP protocol (`WTSClientProtocolType == 2`), meaning `RdpIdd.dll` is active.
+pub fn has_active_rdp_session() -> bool {
+    unsafe {
+        let mut sessions: *mut WTS_SESSION_INFOW = std::ptr::null_mut();
+        let mut count = 0u32;
+        if WTSEnumerateSessionsW(
+            Some(WTS_CURRENT_SERVER_HANDLE),
+            0,
+            1,
+            &mut sessions,
+            &mut count,
+        )
+        .is_err()
+            || sessions.is_null()
+        {
+            // Fail-closed: if we cannot enumerate sessions, assume RDP might be active
+            // rather than risking a MistVDD / RdpIdd display stack collision.
+            return true;
+        }
+        let mut found_rdp = false;
+        let slice = std::slice::from_raw_parts(sessions, count as usize);
+        for sess in slice {
+            if sess.State != WTSActive {
+                continue;
+            }
+            let mut buf = PWSTR::null();
+            let mut bytes = 0u32;
+            if WTSQuerySessionInformationW(
+                Some(WTS_CURRENT_SERVER_HANDLE),
+                sess.SessionId,
+                WTSClientProtocolType,
+                &mut buf,
+                &mut bytes,
+            )
+            .is_ok()
+                && !buf.is_null()
+                && bytes as usize >= std::mem::size_of::<u16>()
+            {
+                let proto = *(buf.0 as *const u16);
+                WTSFreeMemory(buf.0 as *mut c_void);
+                if proto == 2 {
+                    found_rdp = true;
+                    break;
+                }
+            }
+        }
+        WTSFreeMemory(sessions as *mut c_void);
+        found_rdp
+    }
+}
+
+/// Returns `true` only when this process is running in the active physical console session
+/// and no active RDP (`RdpIdd`) session is present on the host.
+pub fn can_safely_use_vdd() -> bool {
+    current_session_state().is_some_and(|s| s.is_active_console()) && !has_active_rdp_session()
 }
 
 /// Query whether a given Windows session is currently locked (Windows 8/10/11 semantics:

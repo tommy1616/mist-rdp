@@ -596,6 +596,7 @@ fn run_capture_encode_loop(
     disp: Arc<SessionDisplayState>,
     tx: tokio::sync::mpsc::Sender<(u64, Vec<u8>)>,
     preopened_vdd: Option<VddSession>,
+    vdd_skip_restore: Arc<AtomicBool>,
 ) -> Result<()> {
     let min_interval = Duration::from_micros(1_000_000 / cfg.fps.max(1) as u64);
     let keepalive_interval = Duration::from_millis(250);
@@ -616,26 +617,34 @@ fn run_capture_encode_loop(
             disp.desktop_gen.fetch_add(1, Ordering::AcqRel);
         }
 
-        let vdd_session: Option<VddSession> = if let Some(existing) = preopened_vdd {
+        let mut vdd_session: Option<VddSession> = if let Some(existing) = preopened_vdd {
             Some(existing)
         } else if !cfg.no_vdd && vdd::is_installed() {
-            let wait_until = Instant::now() + Duration::from_millis(350);
-            while still_running(&stop)
-                && disp.desired_size.lock().unwrap().is_none()
-                && Instant::now() < wait_until
-            {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            match VddSession::open() {
-                Ok(s) => Some(s),
-                Err(e) => {
-                    herr!("MistVDD open failed ({e:#}), using physical monitor");
-                    None
+            if !win_desktop::can_safely_use_vdd() {
+                hlog!("MistVDD skipped: non-console session or active RDP session detected");
+                None
+            } else {
+                let wait_until = Instant::now() + Duration::from_millis(350);
+                while still_running(&stop)
+                    && disp.desired_size.lock().unwrap().is_none()
+                    && Instant::now() < wait_until
+                {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                match VddSession::open() {
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        herr!("MistVDD open failed ({e:#}), using physical monitor");
+                        None
+                    }
                 }
             }
         } else {
             None
         };
+        if let Some(ref mut vdd) = vdd_session {
+            vdd.bind_skip_topology_restore(vdd_skip_restore.clone());
+        }
 
         let mut applied_resize_gen = u64::MAX;
         let mut applied_monitor_gen: u64;
@@ -653,7 +662,14 @@ fn run_capture_encode_loop(
                 disp.desktop_gen.fetch_add(1, Ordering::AcqRel);
                 dxgi_fail_streak = 0;
                 if was_secure && !now_secure && vdd_session.is_some() {
-                    disp.resize_gen.fetch_add(1, Ordering::AcqRel);
+                    let vdd_still_present = vdd_device_name.as_deref().is_some_and(|want| {
+                        list_monitors()
+                            .iter()
+                            .any(|m| m.device_name.eq_ignore_ascii_case(want))
+                    });
+                    if !vdd_still_present {
+                        disp.resize_gen.fetch_add(1, Ordering::AcqRel);
+                    }
                 }
             }
 
@@ -1058,7 +1074,7 @@ fn run_capture_encode_loop(
                         }
                     }
                     if still_running(&stop) {
-                        std::thread::sleep(Duration::from_millis(60));
+                        std::thread::sleep(Duration::from_millis(150));
                     }
                 }
                 Err(e) => {
@@ -1308,7 +1324,12 @@ fn run_capture_encode_loop(
                             continue;
                         }
                     }
-                    std::thread::sleep(Duration::from_millis(if on_secure { 80 } else { 200 }));
+                    let backoff_ms = if on_secure {
+                        (80u64 << dxgi_fail_streak.saturating_sub(1).min(2)).min(320)
+                    } else {
+                        (120u64 << dxgi_fail_streak.saturating_sub(1).min(2)).min(500)
+                    };
+                    std::thread::sleep(Duration::from_millis(backoff_ms));
                 }
             }
         }
@@ -2689,17 +2710,25 @@ async fn handle_session(
     };
 
     let stop = Arc::new(AtomicBool::new(false));
+    let vdd_skip_restore = Arc::new(AtomicBool::new(false));
     let (tx, mut rx) = tokio::sync::mpsc::channel::<(u64, Vec<u8>)>(2);
     let stop_enc = stop.clone();
     let cfg_enc = cfg.clone();
     let key_req_enc = key_req.clone();
     let disp_enc = disp.clone();
+    let vdd_skip_enc = vdd_skip_restore.clone();
     let enc_join = std::thread::Builder::new()
         .name("mist-capture-enc".into())
         .spawn(move || {
-            if let Err(e) =
-                run_capture_encode_loop(cfg_enc, stop_enc, key_req_enc, disp_enc, tx, preopened_vdd)
-            {
+            if let Err(e) = run_capture_encode_loop(
+                cfg_enc,
+                stop_enc,
+                key_req_enc,
+                disp_enc,
+                tx,
+                preopened_vdd,
+                vdd_skip_enc,
+            ) {
                 herr!("capture/encode exited with error: {e:#}");
             }
         })?;
@@ -2764,6 +2793,25 @@ async fn handle_session(
     let reason = DisconnectReason::from_u8(cancel_reason.load(Ordering::Acquire));
     let quic_reason = conn.close_reason();
 
+    if matches!(
+        reason,
+        DisconnectReason::OtherSessionLogin | DisconnectReason::ServiceStop
+    ) {
+        vdd_skip_restore.store(true, Ordering::Release);
+    }
+
+    // Tear down capture, NVENC, and MistVDD BEFORE locking the workstation so
+    // display topology cleanup never collides with the Default -> Winlogon switch.
+    stop.store(true, Ordering::Release);
+    cursor_stop.store(true, Ordering::Release);
+    meta_stop.store(true, Ordering::Release);
+    monitor_stop.store(true, Ordering::Release);
+    drop(rx);
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = enc_join.join();
+    })
+    .await;
+
     if cfg.lock_on_disconnect
         && !cfg.view_only
         && !cfg.force_synthetic
@@ -2775,16 +2823,6 @@ async fn handle_session(
             tokio::time::sleep(Duration::from_millis(120)).await;
         }
     }
-
-    stop.store(true, Ordering::Release);
-    cursor_stop.store(true, Ordering::Release);
-    meta_stop.store(true, Ordering::Release);
-    monitor_stop.store(true, Ordering::Release);
-    drop(rx);
-    let _ = tokio::task::spawn_blocking(move || {
-        let _ = enc_join.join();
-    })
-    .await;
 
     if cfg.secs > 0 {
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -3119,7 +3157,7 @@ async fn run_v2_host_loop(service_managed: bool) -> Result<()> {
                         if !secret.is_empty() && win_unlock::is_workstation_locked() {
                             hlog!("host is locked -> engaging MistVDD dark screen & attempting auto-unlock");
                             let _ = host_config::write_auth_msg(&mut viewer.auth_send, &AuthEvent::Unlocking).await;
-                            if hc.enable_vdd && vdd::is_installed() {
+                            if hc.enable_vdd && vdd::is_installed() && win_desktop::can_safely_use_vdd() {
                                 if let Ok(v) = VddSession::open() {
                                     let _ = v.apply_mode(1920, 1080, hc.fps);
                                     preopened_vdd = Some(v);

@@ -1,6 +1,6 @@
 [package]
 name = "mist-stream"
-version = "0.7.5"
+version = "0.7.6"
 edition = "2024"
 description = "MistStream: low-latency 120fps True 4:4:4 remote desktop streaming with MistVDD dynamic resolution, 8-digit ID rooms, dual auth & secure desktop"
 

@@ -15,7 +15,7 @@
 use anyhow::{Context, Result, bail};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA,
@@ -33,7 +33,7 @@ use windows::Win32::Foundation::{
     CloseHandle, ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE, POINTL, WIN32_ERROR,
 };
 use windows::Win32::Graphics::Gdi::{
-    CDS_NORESET, CDS_SET_PRIMARY, CDS_UPDATEREGISTRY, ChangeDisplaySettingsExW, DEVMODEW,
+    CDS_NORESET, CDS_SET_PRIMARY, CDS_TYPE, ChangeDisplaySettingsExW, DEVMODEW,
     DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH, DM_POSITION,
     ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW,
 };
@@ -543,7 +543,7 @@ fn ensure_display_mode(device_name: &str, width: u32, height: u32, refresh_hz: u
                 PCWSTR(wide_name.as_ptr()),
                 Some(&dm),
                 None,
-                CDS_UPDATEREGISTRY,
+                CDS_TYPE(0),
                 None,
             );
             if res != DISP_CHANGE_SUCCESSFUL {
@@ -553,7 +553,7 @@ fn ensure_display_mode(device_name: &str, width: u32, height: u32, refresh_hz: u
                     PCWSTR(wide_name.as_ptr()),
                     Some(&dm),
                     None,
-                    CDS_UPDATEREGISTRY,
+                    CDS_TYPE(0),
                     None,
                 );
             }
@@ -564,7 +564,8 @@ fn ensure_display_mode(device_name: &str, width: u32, height: u32, refresh_hz: u
 /// Live MistVDD streaming session with automatic 1-second watchdog keepalive and clean teardown.
 pub struct VddSession {
     handle: Arc<Mutex<VddHandle>>,
-    stop: Arc<AtomicBool>,
+    stop_signal: Arc<(Mutex<bool>, Condvar)>,
+    skip_topology_restore: Arc<AtomicBool>,
     watchdog: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -581,33 +582,58 @@ impl VddSession {
             );
         }
         let handle = Arc::new(Mutex::new(h));
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
+        let skip_topology_restore = Arc::new(AtomicBool::new(false));
         let h_bg = handle.clone();
-        let stop_bg = stop.clone();
+        let stop_bg = stop_signal.clone();
         let watchdog = std::thread::Builder::new()
             .name("mist-vdd-ping".into())
             .spawn(move || {
-                while !stop_bg.load(Ordering::Acquire) {
-                    std::thread::sleep(Duration::from_millis(1000));
-                    if stop_bg.load(Ordering::Acquire) {
+                let (lock, cvar) = &*stop_bg;
+                let mut stopped = lock.lock().unwrap();
+                while !*stopped {
+                    let (guard, _) = cvar
+                        .wait_timeout(stopped, Duration::from_millis(1000))
+                        .unwrap();
+                    stopped = guard;
+                    if *stopped {
                         break;
                     }
-                    if let Ok(guard) = h_bg.lock() {
-                        let _ = guard.ping();
+                    drop(stopped);
+                    if let Ok(h_guard) = h_bg.lock() {
+                        let _ = h_guard.ping();
                     }
+                    stopped = lock.lock().unwrap();
                 }
             })?;
         Ok(Self {
             handle,
-            stop,
+            stop_signal,
+            skip_topology_restore,
             watchdog: Some(watchdog),
         })
+    }
+
+    /// Attach an external shared flag that `Drop` reads directly (so even early `?` returns
+    /// or unwinds respect `skip_topology_restore` without relying on tail-end calls).
+    pub fn bind_skip_topology_restore(&mut self, flag: Arc<AtomicBool>) {
+        self.skip_topology_restore = flag;
+    }
+
+    /// When `true`, `Drop` still removes the virtual monitor via `IOCTL_MIST_VDD_REMOVE_ALL`,
+    /// but skips `SetDisplayConfig(SDC_USE_DATABASE_CURRENT)` so we never fight `RdpIdd`
+    /// or Windows shutdown display teardown.
+    pub fn set_skip_topology_restore(&self, skip: bool) {
+        self.skip_topology_restore.store(skip, Ordering::Release);
     }
 
     /// Create or resize the MistVDD virtual display to `(width, height, refresh_hz)`, switch to
     /// MistVDD-only display topology at `(0, 0)` so all windows/taskbar reflow cleanly onto the
     /// client resolution, and return the active GDI display device (`\\.\DISPLAYx`).
     pub fn apply_mode(&self, width: u32, height: u32, refresh_hz: u32) -> Result<VddDisplayTarget> {
+        if !crate::win_desktop::can_safely_use_vdd() {
+            bail!("aborting MistVDD apply_mode: active RDP session or non-console session detected");
+        }
         let (w, h) = clamp_vdd_dims(width, height);
         let hz = refresh_hz.clamp(30, 240);
         let st = {
@@ -628,6 +654,12 @@ impl VddSession {
         let deadline = Instant::now() + Duration::from_millis(3500);
         let mut resolved = None;
         while Instant::now() < deadline {
+            if !crate::win_desktop::can_safely_use_vdd() {
+                if let Ok(guard) = self.handle.lock() {
+                    let _ = guard.remove_all();
+                }
+                bail!("aborting MistVDD wait: console lost or RDP session arrived");
+            }
             if let Some((name, cloned, count)) = resolve_active_vdd(luid_low, luid_high, target_id)
             {
                 if !cloned {
@@ -651,7 +683,7 @@ impl VddSession {
 
         // Step 2: If physical monitor(s) are also active, switch to Virtual Display Only at (0,0)
         // so the user's open windows, taskbar, and desktop icons immediately move to the stream!
-        if active_count > 1 {
+        if active_count > 1 && crate::win_desktop::can_safely_use_vdd() {
             if switch_to_vdd_only(luid_low, luid_high, target_id, w, h, hz) {
                 std::thread::sleep(Duration::from_millis(200));
                 if let Some((new_name, _, _)) = resolve_active_vdd(luid_low, luid_high, target_id) {
@@ -660,7 +692,9 @@ impl VddSession {
             }
         }
 
-        ensure_display_mode(&device_name, w, h, hz);
+        if crate::win_desktop::can_safely_use_vdd() {
+            ensure_display_mode(&device_name, w, h, hz);
+        }
         // Brief settle so DWM finishes mode commit before DXGI DuplicateOutput attaches.
         std::thread::sleep(Duration::from_millis(180));
 
@@ -676,14 +710,25 @@ impl VddSession {
 
 impl Drop for VddSession {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        {
+            let (lock, cvar) = &*self.stop_signal;
+            if let Ok(mut stopped) = lock.lock() {
+                *stopped = true;
+                cvar.notify_all();
+            }
+        }
         if let Ok(guard) = self.handle.lock() {
             let _ = guard.remove_all();
         }
-        // Ensure Windows immediately restores the user's saved physical monitor topology.
-        std::thread::sleep(Duration::from_millis(150));
-        unsafe {
-            let _ = SetDisplayConfig(None, None, SDC_APPLY | SDC_USE_DATABASE_CURRENT);
+        // Only restore physical display topology when still on the active physical console
+        // with no RDP session taking over and not shutting down.
+        let skip = self.skip_topology_restore.load(Ordering::Acquire)
+            || !crate::win_desktop::can_safely_use_vdd();
+        if !skip {
+            std::thread::sleep(Duration::from_millis(150));
+            unsafe {
+                let _ = SetDisplayConfig(None, None, SDC_APPLY | SDC_USE_DATABASE_CURRENT);
+            }
         }
         if let Some(j) = self.watchdog.take() {
             let _ = j.join();

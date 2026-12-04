@@ -169,6 +169,9 @@ impl Capture {
                 while let Ok(output) = a.EnumOutputs(j) {
                     j += 1;
                     let odesc = output.GetDesc()?;
+                    if !odesc.AttachedToDesktop.as_bool() {
+                        continue;
+                    }
                     let out_name = wide(&odesc.DeviceName);
                     let r = odesc.DesktopCoordinates;
                     let rect = (r.left, r.top, r.right, r.bottom);

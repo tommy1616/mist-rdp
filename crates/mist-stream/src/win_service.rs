@@ -647,7 +647,7 @@ unsafe extern "system" fn service_ctrl_handler(
             svc_log("received STOP/SHUTDOWN from SCM");
             STOP_REQUESTED.store(true, Ordering::Release);
             signal_event_raw(&STOP_EVENT_RAW);
-            set_status(SERVICE_STOP_PENDING, 0, 5000);
+            set_status(SERVICE_STOP_PENDING, 0, 8000);
             NO_ERROR.0
         }
         SERVICE_CONTROL_SESSIONCHANGE => {
@@ -924,9 +924,9 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
                     w.session_id, active_sid, w.pid
                 ));
                 signal_event_raw(&STOP_EVENT_RAW);
-                if !w.wait_exit(3500) {
+                if !w.wait_exit(5000) {
                     svc_log(&format!(
-                        "worker pid={} did not exit in 3.5s, terminating",
+                        "worker pid={} did not exit in 5s, terminating",
                         w.pid
                     ));
                     w.terminate();
@@ -959,7 +959,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
     if let Some(w) = worker.take() {
         svc_log(&format!("stopping worker pid={} on service shutdown", w.pid));
         signal_event_raw(&STOP_EVENT_RAW);
-        if !w.wait_exit(4500) {
+        if !w.wait_exit(6000) {
             svc_log("worker shutdown timed out, terminating");
             w.terminate();
             let _ = w.wait_exit(1000);
