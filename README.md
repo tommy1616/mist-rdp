@@ -15,6 +15,17 @@
 
 </div>
 
+## Windows 相容性提醒：MistStream 虛擬螢幕
+
+> [!WARNING]
+> 在部分 Windows 與顯示卡驅動的組合上，MistStream 的 MistVDD 虛擬螢幕與 Windows 遠端桌面（RDP）同時使用時，可能遇到顯示相容性問題。已觀察到畫面凍結及遠端工作階段失去回應。傾印顯示 Windows 遠端顯示驅動曾逾時，觸發原因與影響範圍仍在調查。
+>
+> 遇到類似情況，可先到 Windows 被控端的 **家門密碼與進階**，取消勾選 **自動建立 MistVDD 虛擬螢幕**，重新建立連線後用實體螢幕測試。若是只能遠端管理的主機，請先保留另一種可用的登入方式。
+>
+> 本軟體依 [MIT 授權](LICENSE) 按現況提供，不保證在所有 Windows 版本、GPU 或驅動組合上相容。
+
+歡迎在 [Issues](https://github.com/tommy1616/mist-rdp/issues) 分享 Windows 組建、GPU 與驅動版本，以及是否同時開啟 MistVDD 和 Windows RDP。有相容性修正、診斷改進或回歸測試，也非常歡迎提交 [Pull Request](https://github.com/tommy1616/mist-rdp/pulls)。
+
 ## 為什麼選 MistRDP
 
 - **單一檔案、免安裝**：Windows 為可攜式 `.exe`，不需要 OpenSSL、不需要額外執行環境（使用系統內建的 WebView2）。

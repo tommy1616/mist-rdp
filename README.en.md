@@ -15,6 +15,17 @@ It ships with a **zero-knowledge encrypted vault** that you can sync across devi
 
 </div>
 
+## Windows compatibility notice for the MistStream virtual display
+
+> [!WARNING]
+> On some Windows and GPU driver combinations, using MistStream's MistVDD virtual display alongside Windows Remote Desktop (RDP) may cause display compatibility issues. Observed symptoms include frozen screens and unresponsive remote sessions. Diagnostic dumps show timeouts in the Windows Remote Display driver. The trigger and affected configurations are still under investigation.
+>
+> If you encounter these symptoms, open **Password & options** on the Windows host, clear **Use MistVDD virtual display**, then reconnect and test with a physical display. Keep another way to sign in before changing this setting on a remote-only host.
+>
+> This software is provided as is under the [MIT license](LICENSE), with no guarantee of compatibility across all Windows builds, GPUs, or drivers.
+
+Please share your Windows build, GPU and driver version, and whether MistVDD and Windows RDP were active together in [Issues](https://github.com/tommy1616/mist-rdp/issues). [Pull requests](https://github.com/tommy1616/mist-rdp/pulls) for compatibility fixes, better diagnostics, and regression tests are especially welcome.
+
 ## Why MistRDP
 
 - **One file, no installer**: the Windows build is a portable `.exe`. No OpenSSL, no extra runtime (it uses the built-in WebView2).
