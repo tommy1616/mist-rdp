@@ -243,8 +243,14 @@ function isMistDeviceIdInput(raw) {
   return /^\d{8}$/.test(s) || /^\d{6}$/.test(s);
 }
 
+function isMistDirectInput(raw) {
+  return /^mist:\/\//i.test(raw) || /^\d{1,3}(?:\.\d{1,3}){3}:\d+$/.test(raw)
+    || /^\[[\da-f:%]+\]:\d+$/i.test(raw);
+}
+
 function formatMistDeviceId(raw) {
-  const digits = String(raw || '').replace(/\D/g, '');
+  if (!isMistDeviceIdInput(raw)) return String(raw || '');
+  const digits = normalizeMistDigits(raw);
   if (digits.length === 8) return `${digits.slice(0, 4)} ${digits.slice(4)}`;
   if (digits.length === 6) return `${digits.slice(0, 3)} ${digits.slice(3)}`;
   return String(raw || '');
@@ -273,19 +279,10 @@ function autoDetectQuickProto(val) {
     mistState.quickProtoManual = false;
     return;
   }
-  if (isMistDeviceIdInput(trimmed)) {
-    if (mistState.quickProto !== 'mist_stream') {
-      setQuickProto('mist_stream', false);
-    }
-    return;
-  }
-  if (!mistState.quickProtoManual) {
-    // Contains letters or IPv4 dots (without explicit :port MistStream direct) -> switch to RDP
-    if (/[a-zA-Z]/.test(trimmed) || (/^\d{1,3}(\.\d{1,3}){1,3}$/.test(trimmed) && !trimmed.includes(':'))) {
-      if (mistState.quickProto !== 'rdp') {
-        setQuickProto('rdp', false);
-      }
-    }
+  if (isMistDeviceIdInput(trimmed) || /^mist:\/\//i.test(trimmed)) {
+    setQuickProto('mist_stream');
+  } else if (!mistState.quickProtoManual) {
+    setQuickProto(isMistDirectInput(trimmed) ? 'mist_stream' : 'rdp');
   }
 }
 
@@ -742,6 +739,10 @@ function renderMistHostCard() {
   card.classList.remove('hidden');
 
   $('mistHostDeviceId').textContent = st.formatted_device_id || '---- ----';
+  const lan = $('mistHostLanAddresses');
+  const addresses = st.lan_addresses || [];
+  lan.classList.toggle('hidden', addresses.length === 0);
+  lan.textContent = tr('mistHostLanAddresses', { addresses: addresses.join(', ') });
 
   const badge = $('mistHostStatusBadge');
   let badgeText = tr('mistSvcStopped');
@@ -760,6 +761,9 @@ function renderMistHostCard() {
     badgeClass = 'mist-badge danger';
   } else if (st.relay_online) {
     badgeText = tr('mistRelayOnline');
+    badgeClass = 'mist-badge ok';
+  } else if (!st.relay?.trim() && st.lan_listening) {
+    badgeText = tr('mistLanOnline');
     badgeClass = 'mist-badge ok';
   } else if (!st.relay?.trim()) {
     badgeText = tr('mistRelayUnconfigured');

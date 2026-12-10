@@ -1,6 +1,6 @@
 [package]
 name = "mist-stream"
-version = "0.7.6"
+version = "0.7.7"
 edition = "2024"
 description = "MistStream: low-latency 120fps True 4:4:4 remote desktop streaming with MistVDD dynamic resolution, 8-digit ID rooms, dual auth & secure desktop"
 
@@ -20,6 +20,7 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "
 zeroize = { version = "1", features = ["derive"] }
 
 [target.'cfg(windows)'.dependencies]
+socket2 = "0.6"
 windows-core = "0.62"
 windows = { version = "0.62", features = [
   "Win32_Devices_DeviceAndDriverInstallation",
@@ -32,6 +33,9 @@ windows = { version = "0.62", features = [
   "Win32_Graphics_Dxgi_Common",
   "Win32_Graphics_Gdi",
   "Win32_Media_MediaFoundation",
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_NetworkManagement_Ndis",
+  "Win32_Networking_WinSock",
   "Win32_Security",
   "Win32_Security_Authorization",
   "Win32_Storage_FileSystem",

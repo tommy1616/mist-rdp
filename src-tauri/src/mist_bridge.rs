@@ -441,6 +441,8 @@ pub struct MistHostStatusDto {
     pub service_version: Option<String>,
     pub service_bin_path: String,
     pub relay_online: bool,
+    pub lan_listening: bool,
+    pub lan_addresses: Vec<std::net::SocketAddr>,
     pub id_in_use: bool,
     pub vdd_installed: bool,
     pub status_fresh: bool,
@@ -512,6 +514,11 @@ fn collect_host_status() -> MistHostStatusDto {
             .as_ref()
             .is_some_and(|st| now_ms.saturating_sub(st.updated_at_ms) < 20_000);
 
+    let (lan_listening, lan_addresses) = runtime
+        .as_ref()
+        .filter(|_| status_fresh)
+        .map(|st| (st.lan_listening, st.lan_addresses.clone()))
+        .unwrap_or_default();
     let (relay_online, id_in_use, active_viewer, vdd_installed, runtime_id, service_version) = match runtime {
         Some(st) if status_fresh => (
             st.relay_online,
@@ -578,6 +585,8 @@ fn collect_host_status() -> MistHostStatusDto {
         service_version,
         service_bin_path: svc.bin_path,
         relay_online,
+        lan_listening,
+        lan_addresses,
         id_in_use,
         vdd_installed,
         status_fresh,
@@ -606,6 +615,8 @@ fn collect_host_status() -> MistHostStatusDto {
         service_version: None,
         service_bin_path: String::new(),
         relay_online: false,
+        lan_listening: false,
+        lan_addresses: Vec::new(),
         id_in_use: false,
         vdd_installed: false,
         status_fresh: false,
@@ -1018,24 +1029,22 @@ pub fn mist_connect(
         return Err("請輸入 8 碼裝置 ID 或 IP:埠號".into());
     }
 
-    let (device_id, direct, relay, use_auth, target_display) = if target_trimmed.contains(':') {
-        let auth = password.is_some();
-        (
-            None,
-            Some(target_trimmed.to_string()),
-            None,
-            auth,
-            target_trimmed.to_string(),
-        )
-    } else if let Some(norm) = host_config::normalize_connect_device_id(target_trimmed) {
+    let (device_id, direct, relay, target_display) = if let Some(addr) =
+        host_config::parse_direct_target(target_trimmed)
+    {
+        let display = addr.to_string();
+        (None, Some(display.clone()), None, display)
+    } else if !target_trimmed.contains([':', '.'])
+        && let Some(norm) = host_config::normalize_connect_device_id(target_trimmed)
+    {
         let disp = host_config::format_device_id(&norm);
         let r = relay_opt
             .or_else(|| resolve_default_mist_relay(&state, req.vault_id.as_deref()))
             .ok_or_else(|| "尚未設定中繼伺服器，請輸入中繼伺服器位址後再連線".to_string())?;
         mist_stream::net::relay_host_and_port(&r).map_err(|e| e.to_string())?;
-        (Some(norm), None, Some(r), true, disp)
+        (Some(norm), None, Some(r), disp)
     } else {
-        return Err("裝置 ID 必須為 8 位數字（亦相容舊版 6 位數字，或輸入 IP:埠號 直連）".into());
+        return Err("請輸入裝置 ID、IP:埠號或 mist://IP".into());
     };
 
     let session_id = Uuid::new_v4().to_string();
@@ -1082,7 +1091,7 @@ pub fn mist_connect(
         unlock_secret: unlock_secret.take(),
         client_name: Some(host_config::local_device_name()),
         label: Some(label.clone()),
-        use_auth,
+        use_auth: true,
         enable_clip: clipboard_enabled,
         no_punch: req.no_punch.unwrap_or(false),
         force_sw: req.force_sw.unwrap_or(false),

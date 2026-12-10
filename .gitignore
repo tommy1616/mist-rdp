@@ -1,6 +1,7 @@
 # Build outputs
 /src-tauri/target/
 /src-tauri/gen/
+/crates/mist-stream/target/
 /dist/
 *.exe
 *.dmg

@@ -12,13 +12,35 @@ use ring::digest;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Write;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub const DEFAULT_RELAY: &str = "";
+pub const DEFAULT_LAN_PORT: u16 = 7700;
+
+fn default_lan_port() -> u16 {
+    DEFAULT_LAN_PORT
+}
+
+/// Parse a literal MistStream direct target. The caller has selected MistStream.
+pub fn parse_direct_target(raw: &str) -> Option<SocketAddr> {
+    let raw = raw.trim();
+    let address = raw
+        .get(..7)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("mist://"))
+        .map_or(raw, |_| &raw[7..]);
+    if let Ok(addr) = address.parse::<SocketAddr>() {
+        return (addr.port() != 0).then_some(addr);
+    }
+    let literal = address
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(address);
+    literal.parse::<IpAddr>().ok().map(|ip| SocketAddr::new(ip, DEFAULT_LAN_PORT))
+}
 pub const MAX_AUTH_MSG_BYTES: usize = 16 * 1024;
 pub const RATE_LIMIT_MAX_FAILS: usize = 5;
 pub const RATE_LIMIT_WINDOW_SECS: u64 = 60;
@@ -300,6 +322,12 @@ pub struct HostConfig {
     pub password_hash: Option<String>,
     #[serde(default = "default_relay")]
     pub relay: String,
+    #[serde(default = "default_true")]
+    pub lan_enabled: bool,
+    #[serde(default = "default_lan_port")]
+    pub lan_port: u16,
+    #[serde(default = "default_true")]
+    pub lan_private_only: bool,
     #[serde(default = "default_fps")]
     pub fps: u32,
     #[serde(default = "default_bitrate")]
@@ -328,6 +356,12 @@ pub struct PublicHostConfig {
     pub has_password: bool,
     #[serde(default = "default_relay")]
     pub relay: String,
+    #[serde(default = "default_true")]
+    pub lan_enabled: bool,
+    #[serde(default = "default_lan_port")]
+    pub lan_port: u16,
+    #[serde(default = "default_true")]
+    pub lan_private_only: bool,
     #[serde(default = "default_fps")]
     pub fps: u32,
     #[serde(default = "default_bitrate")]
@@ -349,6 +383,9 @@ impl From<&HostConfig> for PublicHostConfig {
             access_policy: c.access_policy,
             has_password: c.has_password(),
             relay: c.relay.clone(),
+            lan_enabled: c.lan_enabled,
+            lan_port: c.lan_port,
+            lan_private_only: c.lan_private_only,
             fps: c.fps,
             bitrate_kbps: c.bitrate_kbps,
             lock_on_disconnect: c.lock_on_disconnect,
@@ -367,6 +404,9 @@ impl HostConfig {
             access_policy: AccessPolicy::ConsentOrPassword,
             password_hash: None,
             relay: default_relay(),
+            lan_enabled: true,
+            lan_port: DEFAULT_LAN_PORT,
+            lan_private_only: true,
             fps: default_fps(),
             bitrate_kbps: default_bitrate(),
             lock_on_disconnect: false,
@@ -443,6 +483,10 @@ pub struct HostRuntimeStatus {
     pub device_id: String,
     pub relay: String,
     pub relay_online: bool,
+    #[serde(default)]
+    pub lan_listening: bool,
+    #[serde(default)]
+    pub lan_addresses: Vec<SocketAddr>,
     pub id_in_use: bool,
     pub active_viewer: Option<ActiveViewerInfo>,
     pub updated_at_ms: u64,
@@ -1494,6 +1538,23 @@ pub fn local_device_name() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lan_direct_target_parsing() {
+        for input in ["192.168.1.49", "192.168.1.49:7700", "MIST://192.168.1.49"] {
+            assert_eq!(parse_direct_target(input).unwrap().to_string(), "192.168.1.49:7700");
+        }
+        for (input, output) in [
+            ("mist://192.168.1.49:8800", "192.168.1.49:8800"),
+            ("mist://fd00::1", "[fd00::1]:7700"),
+            ("[fe80::1%3]:8800", "[fe80::1%3]:8800"),
+        ] {
+            assert_eq!(parse_direct_target(input).unwrap().to_string(), output);
+        }
+        for input in ["4829 1734", "mist://192.168.1.49:0", "mist://host.example", "192.168.1.999"] {
+            assert_eq!(parse_direct_target(input), None, "{input}");
+        }
+    }
     use std::net::Ipv4Addr;
 
     #[test]
@@ -1655,6 +1716,9 @@ mod tests {
         assert_eq!(migrated.device_id.len(), 8);
         assert_eq!(migrated.host_secret, cfg.host_secret);
         assert!(migrated.verify_password("secret-home-123"));
+        assert!(migrated.lan_enabled);
+        assert_eq!(migrated.lan_port, DEFAULT_LAN_PORT);
+        assert!(migrated.lan_private_only);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -31,6 +31,7 @@ use crate::host_config::{
     HostConfig, HostRuntimeStatus, PublicHostConfig, RateLimitKey, ReconnectTokenStore,
     SessionMeta,
 };
+use crate::host_log::{herr, hlog};
 use crate::keymap::{DecodedKeyAction, HostKeyState};
 use crate::mf_dec::enable_d3d11_multithread;
 use crate::net::*;
@@ -41,25 +42,13 @@ use crate::win_cursor;
 use crate::win_desktop;
 use crate::win_input::{InputCmd, InputInjector};
 use crate::win_privacy::LocalInputBlocker;
-use crate::win_service::{self, WorkerControlEvents, log_timestamp};
+use crate::win_service::{self, WorkerControlEvents};
 use crate::win_session_bar::{SessionBarEvent, SessionBarHandle};
 use crate::win_unlock;
 
 #[link(name = "winmm")]
 unsafe extern "system" {
     fn timeBeginPeriod(u_period: u32) -> u32;
-}
-
-macro_rules! hlog {
-    ($($arg:tt)*) => {{
-        println!("[{}] [host] {}", log_timestamp(), format_args!($($arg)*));
-    }};
-}
-
-macro_rules! herr {
-    ($($arg:tt)*) => {{
-        eprintln!("[{}] [host] {}", log_timestamp(), format_args!($($arg)*));
-    }};
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -631,10 +620,17 @@ fn run_capture_encode_loop(
                 {
                     std::thread::sleep(Duration::from_millis(20));
                 }
+                let t_open = Instant::now();
                 match VddSession::open() {
-                    Ok(s) => Some(s),
+                    Ok(s) => {
+                        hlog!("MistVDD opened in {}ms", t_open.elapsed().as_millis());
+                        Some(s)
+                    }
                     Err(e) => {
-                        herr!("MistVDD open failed ({e:#}), using physical monitor");
+                        herr!(
+                            "MistVDD open failed after {}ms ({e:#}), using physical monitor",
+                            t_open.elapsed().as_millis()
+                        );
                         None
                     }
                 }
@@ -683,15 +679,17 @@ fn run_capture_encode_loop(
                         .lock()
                         .unwrap()
                         .unwrap_or((cfg.w, cfg.h));
+                    let t_apply = Instant::now();
                     match vdd.apply_mode(req_w, req_h, cfg.fps) {
                         Ok(target) => {
                             hlog!(
-                                "MistVDD active: {} ({}x{}@{}Hz, gen={})",
+                                "MistVDD active: {} ({}x{}@{}Hz, gen={}, apply={}ms)",
                                 target.device_name,
                                 target.width,
                                 target.height,
                                 target.refresh_hz,
-                                target.generation
+                                target.generation,
+                                t_apply.elapsed().as_millis()
                             );
                             vdd_device_name = Some(target.device_name);
                             applied_resize_gen = cur_gen;
@@ -699,7 +697,8 @@ fn run_capture_encode_loop(
                         }
                         Err(e) => {
                             herr!(
-                                "MistVDD apply_mode({req_w}x{req_h}) failed ({e:#}), falling back to primary monitor"
+                                "MistVDD apply_mode({req_w}x{req_h}) failed after {}ms ({e:#}), falling back to primary monitor",
+                                t_apply.elapsed().as_millis()
                             );
                             vdd_device_name = None;
                             applied_resize_gen = cur_gen;
@@ -1523,7 +1522,7 @@ async fn send_denied_and_close(
 
 async fn authenticate_incoming_v2(
     conn: quinn::Connection,
-    sh_lookup: HostShimHandle,
+    sh_lookup: Option<HostShimHandle>,
     shared_cfg: Arc<RwLock<HostConfig>>,
     rate_limiter: Arc<Mutex<AuthRateLimiter>>,
     consent_sem: Arc<tokio::sync::Semaphore>,
@@ -1565,16 +1564,22 @@ async fn authenticate_incoming_v2(
     };
 
     // Resolve real peer IP AFTER BI_AUTH arrived (>= 1 RTT) so relay QP has already populated the slot.
-    let local_port = conn.remote_address().port();
-    let looked_up_ip = sh_lookup.lookup_peer_ip(local_port);
-    let peer_ip = looked_up_ip.unwrap_or_else(|| conn.remote_address().ip());
-    let rl_key = match looked_up_ip {
-        Some(ip) => RateLimitKey::Ip(ip),
-        None if conn.remote_address().ip().is_loopback() => RateLimitKey::LocalPort(local_port),
-        None => RateLimitKey::Ip(conn.remote_address().ip()),
+    let remote = conn.remote_address();
+    let looked_up_ip = sh_lookup.as_ref().and_then(|shim| shim.lookup_peer_ip(remote.port()));
+    let peer_ip = looked_up_ip.unwrap_or_else(|| remote.ip()).to_canonical();
+    let rl_key = if sh_lookup.is_some() && looked_up_ip.is_none() && peer_ip.is_loopback() {
+        RateLimitKey::LocalPort(remote.port())
+    } else {
+        RateLimitKey::Ip(peer_ip)
     };
 
     let cfg_snap = shared_cfg.read().unwrap().clone();
+    if sh_lookup.is_none()
+        && (!cfg_snap.lan_enabled || (cfg_snap.lan_private_only && !is_lan_ip(peer_ip)))
+    {
+        conn.close(ERR_AUTH_FAILED.into(), b"LAN direct unavailable for this source");
+        return None;
+    }
 
     // 0. Check short-lived Host-issued reconnect token first (seamless auto-reconnect after brief network drop).
     if let Some(ref tok) = req.reconnect_token {
@@ -2141,6 +2146,11 @@ async fn handle_session(
         },
         cfg.fps,
     );
+    if win_desktop::has_active_rdp_session() {
+        hlog!("active RDP / RdpIdd session detected at session start; MistVDD will stay on the physical display");
+    } else if !win_desktop::current_session_state().is_some_and(|s| s.is_active_console()) {
+        hlog!("host not on the active console session; MistVDD will be skipped");
+    }
 
     unsafe {
         let _ = SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
@@ -2792,6 +2802,9 @@ async fn handle_session(
 
     let reason = DisconnectReason::from_u8(cancel_reason.load(Ordering::Acquire));
     let quic_reason = conn.close_reason();
+    hlog!(
+        "session ending: reason={reason:?}, quic={quic_reason:?}, frames_sent={sent_frames}"
+    );
 
     if matches!(
         reason,
@@ -2807,10 +2820,20 @@ async fn handle_session(
     meta_stop.store(true, Ordering::Release);
     monitor_stop.store(true, Ordering::Release);
     drop(rx);
-    let _ = tokio::task::spawn_blocking(move || {
+    // The capture/encode thread owns the VddSession, so its Drop normally does the
+    // remove_all. Give it 5 s; if the driver is wedged, abandon the wait and let the
+    // driver's own 5 s keep-alive watchdog drop the virtual monitor. Timing out a
+    // spawn_blocking handle does not cancel the closure, it just stops us waiting.
+    let join_task = tokio::task::spawn_blocking(move || {
         let _ = enc_join.join();
-    })
-    .await;
+    });
+    match tokio::time::timeout(Duration::from_secs(5), join_task).await {
+        Ok(Ok(())) => hlog!("capture/encode thread joined"),
+        Ok(Err(e)) => herr!("capture/encode join task failed: {e}"),
+        Err(_) => herr!(
+            "enc_join timed out after 5s; abandoning capture thread and letting the MistVDD watchdog finish teardown"
+        ),
+    }
 
     if cfg.lock_on_disconnect
         && !cfg.view_only
@@ -2977,6 +3000,83 @@ async fn run_accept_loop_v1(
     Ok(())
 }
 
+fn is_lan_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => {
+            let [first, second, ..] = ip.octets();
+            ip.is_private()
+                || ip.is_link_local()
+                || ip.is_loopback()
+                || (first == 100 && (64..=127).contains(&second))
+        }
+        IpAddr::V6(ip) => ip.is_unique_local() || ip.is_unicast_link_local() || ip.is_loopback(),
+    }
+}
+
+fn start_lan_listener(port: u16) -> Option<quinn::Endpoint> {
+    if port == 0 {
+        herr!("LAN direct disabled: lan_port must be between 1 and 65535");
+        return None;
+    }
+
+    match lan_server_endpoint(port) {
+        Ok(endpoint) => {
+            hlog!("LAN direct listening on UDP {:?}", endpoint.local_addr());
+            Some(endpoint)
+        }
+        Err(error) => {
+            herr!("LAN direct could not bind UDP {port}; relay remains available: {error:#}");
+            None
+        }
+    }
+}
+
+fn lan_addresses(endpoint: &quinn::Endpoint) -> Vec<SocketAddr> {
+    use windows::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GetUnicastIpAddressTable, MIB_UNICASTIPADDRESS_ROW, MIB_UNICASTIPADDRESS_TABLE,
+    };
+    use windows::Win32::Networking::WinSock::{
+        AF_INET, AF_INET6, AF_UNSPEC, IpDadStatePreferred,
+    };
+
+    let Ok(bind) = endpoint.local_addr() else {
+        return Vec::new();
+    };
+    let mut table: *mut MIB_UNICASTIPADDRESS_TABLE = std::ptr::null_mut();
+    let mut addresses = Vec::new();
+    // Windows allocates an aligned variable-length table and reports its row count.
+    unsafe {
+        if GetUnicastIpAddressTable(AF_UNSPEC, &mut table).is_ok() && !table.is_null() {
+            let first = std::ptr::addr_of!((*table).Table).cast::<MIB_UNICASTIPADDRESS_ROW>();
+            let rows = std::slice::from_raw_parts(first, (*table).NumEntries as usize);
+            for row in rows {
+                if row.DadState != IpDadStatePreferred {
+                    continue;
+                }
+                let ip = match row.Address.si_family {
+                    AF_INET => IpAddr::from(row.Address.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes()),
+                    AF_INET6 if bind.is_ipv6() => {
+                        let ip = std::net::Ipv6Addr::from(row.Address.Ipv6.sin6_addr.u.Byte);
+                        // Link-local scope IDs belong to the viewer's interface.
+                        if ip.is_unicast_link_local() {
+                            continue;
+                        }
+                        IpAddr::from(ip)
+                    }
+                    _ => continue,
+                };
+                if is_lan_ip(ip) && !ip.is_loopback() {
+                    addresses.push(SocketAddr::new(ip, bind.port()));
+                }
+            }
+            FreeMibTable(table.cast());
+        }
+    }
+    addresses.sort_unstable();
+    addresses.dedup();
+    addresses
+}
+
 /// Unified v2 MistRDP Host loop:
 /// - Hot-reloads `C:\ProgramData\MistStream\host.json` (ID, policy, password hash, relay, video opts)
 /// - Maintains `shim_host_v2` registration + `status.json` heartbeat
@@ -3000,28 +3100,31 @@ async fn run_v2_host_loop(service_managed: bool) -> Result<()> {
 
     let ep = server_endpoint("127.0.0.1:0".parse()?)?;
     let qa = ep.local_addr()?;
+    let mut lan_port = initial_cfg.lan_enabled.then_some(initial_cfg.lan_port);
+    let mut lan_endpoint = lan_port.and_then(start_lan_listener);
 
     let mut cur_id = initial_cfg.device_id.clone();
     let mut cur_secret = initial_cfg.host_secret.clone();
     let mut cur_relay = initial_cfg.relay.clone();
 
-    async fn start_shim(relay_str: &str, id: &str, secret_hex: &str, qa: SocketAddr) -> Result<Option<HostShimHandle>> {
-        if relay_str.trim().is_empty() {
-            return Ok(None);
+    async fn start_shim(cfg: HostConfig, qa: SocketAddr) -> (HostConfig, Result<Option<HostShimHandle>>) {
+        let result = async {
+            if cfg.relay.trim().is_empty() {
+                return Ok(None);
+            }
+            let relay_addr = resolve_relay(&cfg.relay).await?;
+            let id_bytes = host_config::device_id_bytes(&cfg.device_id).unwrap_or(*b"00000000");
+            let secret_bytes = host_config::decode_secret_hex(&cfg.host_secret).unwrap_or([0u8; 16]);
+            shim_host_v2(relay_addr, id_bytes, secret_bytes, qa).await.map(Some)
         }
-        let relay_addr = resolve_relay(relay_str).await?;
-        let id_bytes = host_config::device_id_bytes(id).unwrap_or(*b"00000000");
-        let secret_bytes = host_config::decode_secret_hex(secret_hex).unwrap_or([0u8; 16]);
-        shim_host_v2(relay_addr, id_bytes, secret_bytes, qa).await.map(Some)
+        .await;
+        (cfg, result)
     }
 
-    let mut shim_handle = match start_shim(&cur_relay, &cur_id, &cur_secret, qa).await {
-        Ok(handle) => handle,
-        Err(e) => {
-            herr!("無法啟動中繼連線: {e:#}");
-            None
-        }
-    };
+    let mut shim_handle = None;
+    // Keep relay DNS and setup in their own select branch so they cannot stall LAN authentication.
+    let mut pending_shim = (!cur_relay.trim().is_empty())
+        .then(|| Box::pin(start_shim(initial_cfg.clone(), qa)));
     hlog!(
         "MistRDP Unified Host v{} ready | ID: {} | Relay: {} | Policy: {:?} | Service: {}",
         env!("CARGO_PKG_VERSION"),
@@ -3041,12 +3144,15 @@ async fn run_v2_host_loop(service_managed: bool) -> Result<()> {
     let write_status = |id: &str,
                         relay: &str,
                         sh: &Option<HostShimHandle>,
+                        lan: &Option<quinn::Endpoint>,
                         act: &Option<ActiveSessionHandle>| {
         let st = sh.as_ref().map(HostShimHandle::status);
         let snap = HostRuntimeStatus {
             device_id: id.to_string(),
             relay: relay.to_string(),
             relay_online: st.as_ref().is_some_and(|st| st.is_relay_online()),
+            lan_listening: lan.is_some(),
+            lan_addresses: lan.as_ref().map(lan_addresses).unwrap_or_default(),
             id_in_use: st.as_ref().is_some_and(|st| st.is_id_in_use()),
             active_viewer: act.as_ref().map(|a| {
                 let mut info = a.viewer_info.clone();
@@ -3077,7 +3183,7 @@ async fn run_v2_host_loop(service_managed: bool) -> Result<()> {
         if active.as_ref().is_some_and(|a| a.join.is_finished()) {
             let finished = active.take().unwrap();
             let _ = finished.join.await;
-            write_status(&cur_id, &cur_relay, &shim_handle, &active);
+            write_status(&cur_id, &cur_relay, &shim_handle, &lan_endpoint, &active);
             hlog!("session finished; waiting for next viewer...");
         }
 
@@ -3086,6 +3192,13 @@ async fn run_v2_host_loop(service_managed: bool) -> Result<()> {
             last_cfg_poll = Instant::now();
             if let Ok(fresh) = host_config::load_host_config_from(&host_config::host_config_path())
             {
+                let next_lan_port = fresh.lan_enabled.then_some(fresh.lan_port);
+                if next_lan_port != lan_port {
+                    lan_port = next_lan_port;
+                    lan_endpoint = lan_port.and_then(start_lan_listener);
+                    last_status_write = Instant::now() - Duration::from_secs(2);
+                }
+
                 let need_reshim = fresh.device_id != cur_id
                     || fresh.host_secret != cur_secret
                     || fresh.relay != cur_relay
@@ -3099,26 +3212,8 @@ async fn run_v2_host_loop(service_managed: bool) -> Result<()> {
                     }
                     *cfg_w = fresh.clone();
                 }
-                if need_reshim {
-                    hlog!(
-                        "host.json changed (ID {} -> {}, relay {}); restarting v2 relay shim",
-                        cur_id,
-                        fresh.device_id,
-                        fresh.relay
-                    );
-                    match start_shim(&fresh.relay, &fresh.device_id, &fresh.host_secret, qa).await {
-                        Ok(new_sh) => {
-                            if let Some(old) = shim_handle.take() {
-                                old.stop();
-                            }
-                            shim_handle = new_sh;
-                            cur_id.clone_from(&fresh.device_id);
-                            cur_secret.clone_from(&fresh.host_secret);
-                            cur_relay.clone_from(&fresh.relay);
-                        }
-                        Err(e) => herr!("無法套用中繼設定，保留原連線: {e:#}"),
-                    }
-                    write_status(&cur_id, &cur_relay, &shim_handle, &active);
+                if need_reshim && pending_shim.is_none() {
+                    pending_shim = Some(Box::pin(start_shim(fresh, qa)));
                 }
             }
         }
@@ -3127,10 +3222,40 @@ async fn run_v2_host_loop(service_managed: bool) -> Result<()> {
 
         if last_status_write.elapsed() >= Duration::from_secs(2) {
             last_status_write = Instant::now();
-            write_status(&cur_id, &cur_relay, &shim_handle, &active);
+            write_status(&cur_id, &cur_relay, &shim_handle, &lan_endpoint, &active);
         }
 
         tokio::select! {
+            (attempt, result) = async {
+                match &mut pending_shim {
+                    Some(pending) => pending.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                pending_shim = None;
+                let still_current = {
+                    let cfg = shared_cfg.read().unwrap();
+                    cfg.device_id == attempt.device_id
+                        && cfg.host_secret == attempt.host_secret
+                        && cfg.relay == attempt.relay
+                };
+                match result {
+                    Ok(new_shim) if still_current => {
+                        if let Some(old) = shim_handle.take() {
+                            old.stop();
+                        }
+                        shim_handle = new_shim;
+                        cur_id = attempt.device_id;
+                        cur_secret = attempt.host_secret;
+                        cur_relay = attempt.relay;
+                        write_status(&cur_id, &cur_relay, &shim_handle, &lan_endpoint, &active);
+                    }
+                    Ok(Some(stale)) => stale.stop(),
+                    Ok(None) => {}
+                    Err(e) if still_current => herr!("無法套用中繼設定，保留原連線: {e:#}"),
+                    Err(_) => {}
+                }
+            }
             Some(mut viewer) = auth_rx.recv() => {
                 // Only kick previous active viewer AFTER new viewer passed authentication!
                 if let Some(prev) = active.take() {
@@ -3260,15 +3385,33 @@ async fn run_v2_host_loop(service_managed: bool) -> Result<()> {
                     viewer_info,
                     live_view_only: live_vo,
                 });
-                write_status(&cur_id, &cur_relay, &shim_handle, &active);
+                write_status(&cur_id, &cur_relay, &shim_handle, &lan_endpoint, &active);
             }
-            accept_res = tokio::time::timeout(Duration::from_millis(250), ep.accept()) => {
-                if let Ok(Some(inc)) = accept_res {
-                    let Ok(permit) = pending_auth_sem.clone().try_acquire_owned() else {
+            incoming = async {
+                tokio::select! {
+                    inc = ep.accept() => (inc, false),
+                    inc = async {
+                        match &lan_endpoint {
+                            Some(lan) => lan.accept().await,
+                            None => std::future::pending().await,
+                        }
+                    } => (inc, true),
+                }
+            } => {
+                if let (Some(inc), direct) = incoming {
+                    let sh_lookup = if direct {
+                        if shared_cfg.read().unwrap().lan_private_only && !is_lan_ip(inc.remote_address().ip()) {
+                            inc.refuse();
+                            continue;
+                        }
+                        None
+                    } else if let Some(shim) = shim_handle.clone() {
+                        Some(shim)
+                    } else {
                         inc.refuse();
                         continue;
                     };
-                    let Some(sh_lookup) = shim_handle.clone() else {
+                    let Ok(permit) = pending_auth_sem.clone().try_acquire_owned() else {
                         inc.refuse();
                         continue;
                     };
@@ -3292,6 +3435,7 @@ async fn run_v2_host_loop(service_managed: bool) -> Result<()> {
                     });
                 }
             }
+            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
         }
     }
 
@@ -3305,6 +3449,8 @@ async fn run_v2_host_loop(service_managed: bool) -> Result<()> {
         device_id: cur_id,
         relay: cur_relay,
         relay_online: false,
+        lan_listening: false,
+        lan_addresses: Vec::new(),
         id_in_use: false,
         active_viewer: None,
         updated_at_ms: host_config::epoch_ms(),
@@ -3474,6 +3620,91 @@ async fn run_legacy_host_async(a: Vec<String>) -> Result<()> {
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn lan_source_allowlist() {
+        for addr in [
+            "10.0.0.1", "172.16.0.1", "172.31.255.255", "192.168.0.1",
+            "169.254.1.1", "100.64.0.1", "100.127.255.255", "127.0.0.1",
+            "::1", "fc00::1", "fd00::1", "fe80::1", "::ffff:192.168.0.1",
+        ] {
+            assert!(is_lan_ip(addr.parse().unwrap()), "{addr}");
+        }
+        for addr in [
+            "0.0.0.0", "172.15.0.1", "172.32.0.1", "100.63.255.255", "100.128.0.1",
+            "203.0.113.1", "::", "2001:db8::1", "::ffff:203.0.113.1",
+        ] {
+            assert!(!is_lan_ip(addr.parse().unwrap()), "{addr}");
+        }
+    }
+
+    #[tokio::test]
+    async fn lan_direct_quic_auth_without_relay() {
+        let listener = lan_server_endpoint(0).unwrap();
+        let bind = listener.local_addr().unwrap();
+        assert!(start_lan_listener(bind.port()).is_none(), "an occupied LAN port must be skipped");
+        let mut config = HostConfig::new_default();
+        config.access_policy = AccessPolicy::PasswordOnly;
+        config.set_password("lan-test-password").unwrap();
+        let config = Arc::new(RwLock::new(config));
+        let limiter = Arc::new(Mutex::new(AuthRateLimiter::new()));
+
+        let ipv4 = IpAddr::from([127, 0, 0, 1]);
+        let wrong_peer = if bind.is_ipv6() { IpAddr::from(std::net::Ipv6Addr::LOCALHOST) } else { ipv4 };
+        for (ip, password, expected_success) in [
+            (ipv4, "lan-test-password", true),
+            (wrong_peer, "incorrect-password", false),
+        ] {
+            let target = SocketAddr::new(ip, bind.port());
+            let endpoint = client_endpoint_for(target).unwrap();
+            let exchange = async {
+                let server = async {
+                    let incoming = listener.accept().await.unwrap();
+                    assert!(is_lan_ip(incoming.remote_address().ip()));
+                    let authorized = authenticate_incoming_v2(
+                        incoming.await.unwrap(),
+                        None,
+                        config.clone(),
+                        limiter.clone(),
+                        Arc::new(tokio::sync::Semaphore::new(1)),
+                        Arc::new(Mutex::new(ReconnectTokenStore::new())),
+                    )
+                    .await;
+                    if expected_success {
+                        let authorized = authorized.expect("LAN password must authorize the viewer");
+                        assert_eq!(authorized.peer_ip, ip);
+                        assert!(authorized.used_password);
+                    } else {
+                        assert!(authorized.is_none());
+                    }
+                };
+                let client = async {
+                    let conn = endpoint.connect(target, "mist").unwrap().await.unwrap();
+                    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+                    send.write_all(&[BI_AUTH]).await.unwrap();
+                    host_config::write_auth_msg(&mut send, &AuthRequest {
+                        client_name: "LAN integration test".into(),
+                        password: Some(password.into()),
+                        unlock_secret: None,
+                        reconnect_token: None,
+                        interactive: false,
+                    })
+                    .await
+                    .unwrap();
+                    if expected_success {
+                        // Keep the viewer connected until the host has completed authorization.
+                        let _ = recv.read_chunk(1, true).await;
+                    } else {
+                        let event = host_config::read_auth_msg::<AuthEvent>(&mut recv).await.unwrap();
+                        assert!(matches!(event, AuthEvent::Denied { ref code, .. } if code == "wrong_password"), "{event:?}");
+                    }
+                };
+                tokio::join!(server, client);
+            };
+            tokio::time::timeout(Duration::from_secs(10), exchange).await.unwrap();
+            eprintln!("{target}: {}", if expected_success { "password accepted" } else { "wrong_password denied" });
+        }
+    }
 
     #[test]
     fn dxgi_pointer_state_tracks_hardware_vs_software_cursor() {

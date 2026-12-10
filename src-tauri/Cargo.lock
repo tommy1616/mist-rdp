@@ -3627,7 +3627,7 @@ dependencies = [
 
 [[package]]
 name = "mist-rdp"
-version = "0.7.6"
+version = "0.7.7"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",
@@ -3671,7 +3671,7 @@ dependencies = [
 
 [[package]]
 name = "mist-stream"
-version = "0.7.6"
+version = "0.7.7"
 dependencies = [
  "anyhow",
  "argon2",
@@ -3685,6 +3685,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "socket2",
  "tokio",
  "windows",
  "windows-core",

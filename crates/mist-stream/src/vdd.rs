@@ -44,6 +44,8 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::core::{GUID, PCWSTR};
 
+use crate::host_log::{herr, hlog};
+
 const DISPLAYCONFIG_PATH_ACTIVE: u32 = 0x0000_0001;
 const DISPLAYCONFIG_PATH_MODE_IDX_INVALID: u32 = 0xFFFF_FFFF;
 
@@ -717,9 +719,40 @@ impl Drop for VddSession {
                 cvar.notify_all();
             }
         }
-        if let Ok(guard) = self.handle.lock() {
-            let _ = guard.remove_all();
+
+        // `remove_all` is a synchronous IOCTL. If the driver is wedged it must not pin
+        // session teardown forever, so run it on a helper thread holding its own Arc and
+        // wait at most 2 s; on timeout we abandon it (no UAF: the Arc keeps the handle
+        // alive, and the driver's own 5 s keep-alive watchdog removes the monitor).
+        let t_remove = Instant::now();
+        let handle = self.handle.clone();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let spawned = std::thread::Builder::new()
+            .name("mist-vdd-remove".into())
+            .spawn(move || {
+                if let Ok(guard) = handle.lock() {
+                    let _ = guard.remove_all();
+                }
+                let _ = tx.send(());
+            });
+        match spawned {
+            Ok(_) => match rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(()) => hlog!(
+                    "MistVDD remove_all finished in {}ms",
+                    t_remove.elapsed().as_millis()
+                ),
+                Err(_) => herr!(
+                    "MistVDD remove_all still blocked after 2s; abandoning it to the driver 5s watchdog"
+                ),
+            },
+            Err(e) => {
+                herr!("could not spawn MistVDD remove thread ({e}); removing inline");
+                if let Ok(guard) = self.handle.lock() {
+                    let _ = guard.remove_all();
+                }
+            }
         }
+
         // Only restore physical display topology when still on the active physical console
         // with no RDP session taking over and not shutting down.
         let skip = self.skip_topology_restore.load(Ordering::Acquire)
@@ -731,7 +764,18 @@ impl Drop for VddSession {
             }
         }
         if let Some(j) = self.watchdog.take() {
-            let _ = j.join();
+            // Bounded join: a watchdog blocked behind a stuck `remove_all` must not
+            // block this Drop. Dropping the JoinHandle detaches it instead.
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            let spawned = std::thread::Builder::new()
+                .name("mist-vdd-join".into())
+                .spawn(move || {
+                    let _ = j.join();
+                    let _ = tx.send(());
+                });
+            if spawned.is_ok() && rx.recv_timeout(Duration::from_secs(1)).is_err() {
+                herr!("MistVDD watchdog thread did not exit within 1s; detaching it");
+            }
         }
     }
 }

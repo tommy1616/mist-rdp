@@ -520,6 +520,9 @@ async fn run_network(
     let mut active_reconnect_token: Option<String> = None;
     let mut ever_connected = false;
     let mut reconnect_attempt: u32 = 0;
+    // Kept for the current session so every exit path can flush the CONNECTION_CLOSE
+    // frame before the process ends (see `drain_endpoint_on_close`).
+    let mut session_endpoint: Option<quinn::Endpoint> = None;
 
     'session: loop {
         if shared.stop.load(Ordering::Acquire) {
@@ -540,9 +543,10 @@ async fn run_network(
             if let Some(ref direct) = opts.direct {
                 match direct.parse::<std::net::SocketAddr>() {
                     Err(_) => Err(("invalid_direct".into(), format!("無效的直連位址: {direct}"))),
-                    Ok(addr) => match client_endpoint().and_then(|ep| Ok((ep.clone(), ep.connect(addr, "mist")?))) {
+                    Ok(addr) => match client_endpoint_for(addr).and_then(|ep| { let c = ep.connect(addr, "mist")?; Ok((ep, c)) }) {
                         Err(e) => Err(("connect_failed".into(), format!("建立直連端點失敗: {e}"))),
-                        Ok((_ep, connecting)) => {
+                        Ok((ep, connecting)) => {
+                            session_endpoint = Some(ep);
                             let dial_fut = tokio::time::timeout(Duration::from_secs(12), connecting);
                             if let Some(rx) = cmd_rx.as_mut() {
                                 tokio::select! {
@@ -583,9 +587,10 @@ async fn run_network(
                                 match shim_viewer_v2_any(relay_addr, &id_bytes).await {
                                     Err(e) => Err(("relay_error".into(), format!("中繼連線失敗: {e}"))),
                                     Ok((la, status)) => {
-                                        match client_endpoint().and_then(|ep| Ok((ep.clone(), ep.connect(la, "mist")?))) {
+                                        match client_endpoint().and_then(|ep| { let c = ep.connect(la, "mist")?; Ok((ep, c)) }) {
                                             Err(e) => Err(("connect_failed".into(), format!("建立 QUIC 端點失敗: {e}"))),
-                                            Ok((_ep, connecting)) => {
+                                            Ok((ep, connecting)) => {
+                                                session_endpoint = Some(ep);
                                                 let status_watch = status.clone();
                                                 let offline_wait = async move {
                                                     let mut offline_since: Option<Instant> = None;
@@ -640,11 +645,14 @@ async fn run_network(
                             }
                         } else {
                             match shim_with_status(relay_addr, b'V', None).await {
-                                Ok((la, status)) => match client_endpoint().and_then(|ep| Ok(ep.connect(la, "mist")?)) {
-                                    Ok(connecting) => match connecting.await {
-                                        Ok(c) => Ok((c, Some(status))),
-                                        Err(e) => Err(("connect_failed".into(), format!("建立 QUIC 連線失敗: {e}"))),
-                                    },
+                                Ok((la, status)) => match client_endpoint().and_then(|ep| { let c = ep.connect(la, "mist")?; Ok((ep, c)) }) {
+                                    Ok((ep, connecting)) => {
+                                        session_endpoint = Some(ep);
+                                        match connecting.await {
+                                            Ok(c) => Ok((c, Some(status))),
+                                            Err(e) => Err(("connect_failed".into(), format!("建立 QUIC 連線失敗: {e}"))),
+                                        }
+                                    }
                                     Err(e) => Err(("connect_failed".into(), format!("建立 QUIC 端點失敗: {e}"))),
                                 },
                                 Err(e) => Err(("relay_error".into(), format!("中繼連線失敗: {e}"))),
@@ -798,6 +806,7 @@ async fn run_network(
                 Err((code, message)) => {
                     emit_viewer_status(emit, &ViewerStatusEvent::Error { code, message });
                     conn.close(ERR_AUTH_FAILED.into(), b"auth_denied");
+                    drain_endpoint_on_close(session_endpoint.take()).await;
                     shared.stop.store(true, Ordering::Release);
                     return Ok(());
                 }
@@ -1113,6 +1122,7 @@ async fn run_network(
         let (should_reconnect, close_reason) =
             classify_disconnect(&conn, &shared.stop, opts.seconds > 0);
         conn.close(ERR_NORMAL_CLOSE.into(), b"viewer_closed");
+        drain_endpoint_on_close(session_endpoint.take()).await;
 
         if should_reconnect
             && ever_connected

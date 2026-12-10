@@ -1602,11 +1602,8 @@ function updateNavPanels() {
 function doQuickConnect() {
   const address = $('quickAddr').value.trim();
   if (!address) { notify(tr('enterHostAddress'), true); return; }
-  const autoMist = typeof isMistDeviceIdInput === 'function' && isMistDeviceIdInput(address);
-  if (autoMist && typeof setQuickProto === 'function' && mistState.quickProto !== 'mist_stream') {
-    setQuickProto('mist_stream', false);
-  }
-  if (autoMist || (typeof mistState !== 'undefined' && mistState.quickProto === 'mist_stream')) {
+  autoDetectQuickProto(address);
+  if (mistState.quickProto === 'mist_stream') {
     launchMistConnect({
       target: address,
       relay: $('quickMistRelay').value.trim(),

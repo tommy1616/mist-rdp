@@ -276,7 +276,11 @@ pub fn close_code_label(code: u32) -> &'static str {
 
 fn transport() -> Arc<TransportConfig> {
     let mut t = TransportConfig::default();
-    t.max_idle_timeout(Some(Duration::from_secs(30).try_into().unwrap()));
+    // Both ends share this config. Keep-alive every 2 s means a healthy idle link
+    // still sends ~5 probes inside the 10 s window, so weak networks are not
+    // misjudged as dead, while a killed viewer or dropped link is reaped quickly
+    // enough that MistVDD / capture / NVENC teardown starts without the old 30 s lag.
+    t.max_idle_timeout(Some(Duration::from_secs(10).try_into().unwrap()));
     t.keep_alive_interval(Some(Duration::from_secs(2)));
     t.initial_rtt(Duration::from_millis(15));
     t.max_concurrent_uni_streams(256u32.into());
@@ -286,7 +290,7 @@ fn transport() -> Arc<TransportConfig> {
     Arc::new(t)
 }
 
-pub fn server_endpoint(addr: SocketAddr) -> Result<Endpoint> {
+fn server_config() -> Result<ServerConfig> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let cert = rcgen::generate_simple_self_signed(vec!["mist".into()])?;
     let der = CertificateDer::from(cert.cert.der().to_vec());
@@ -298,7 +302,39 @@ pub fn server_endpoint(addr: SocketAddr) -> Result<Endpoint> {
     cfg.alpn_protocols = vec![b"mist/1".to_vec()];
     let mut sc = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(cfg)?));
     sc.transport_config(transport());
-    Ok(Endpoint::server(sc, addr)?)
+    Ok(sc)
+}
+
+pub fn server_endpoint(addr: SocketAddr) -> Result<Endpoint> {
+    Ok(Endpoint::server(server_config()?, addr)?)
+}
+
+#[cfg(windows)]
+pub(crate) fn lan_server_endpoint(port: u16) -> Result<Endpoint> {
+    let mut config = server_config()?;
+    config.migration(false);
+    let addr = SocketAddr::from(([0; 8], port));
+    let dual_stack = || -> std::io::Result<std::net::UdpSocket> {
+        let socket = socket2::Socket::new(
+            socket2::Domain::IPV6,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )?;
+        socket.set_only_v6(false)?;
+        socket.bind(&addr.into())?;
+        Ok(socket.into())
+    };
+    match dual_stack() {
+        Ok(socket) => Ok(Endpoint::new(
+            quinn::EndpointConfig::default(),
+            Some(config),
+            socket,
+            Arc::new(quinn::TokioRuntime),
+        )?),
+        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => Err(error.into()),
+        Err(error) => Endpoint::server(config, SocketAddr::from(([0; 4], port)))
+            .with_context(|| format!("dual-stack bind failed: {error}")),
+    }
 }
 
 #[derive(Debug)]
@@ -338,6 +374,18 @@ impl ServerCertVerifier for NoVerify {
 }
 
 pub fn client_endpoint() -> Result<Endpoint> {
+    client_endpoint_at(SocketAddr::from(([0; 4], 0)))
+}
+
+pub fn client_endpoint_for(peer: SocketAddr) -> Result<Endpoint> {
+    if peer.is_ipv6() {
+        client_endpoint_at(SocketAddr::from(([0; 8], 0)))
+    } else {
+        client_endpoint()
+    }
+}
+
+fn client_endpoint_at(bind: SocketAddr) -> Result<Endpoint> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut cfg = rustls::ClientConfig::builder()
         .dangerous()
@@ -346,9 +394,22 @@ pub fn client_endpoint() -> Result<Endpoint> {
     cfg.alpn_protocols = vec![b"mist/1".to_vec()];
     let mut cc = ClientConfig::new(Arc::new(QuicClientConfig::try_from(cfg)?));
     cc.transport_config(transport());
-    let mut ep = Endpoint::client("0.0.0.0:0".parse()?)?;
+    let mut ep = Endpoint::client(bind)?;
     ep.set_default_client_config(cc);
     Ok(ep)
+}
+
+/// Give the endpoint a bounded window to actually transmit the `CONNECTION_CLOSE`
+/// frame queued by `conn.close()` before the viewer exits or reconnects.
+///
+/// `conn.close()` (and `Endpoint::close()`) only queues the close; if the process
+/// exits immediately the packet may never leave the machine, so the host waits for
+/// its idle timeout instead of tearing down MistVDD / capture / NVENC right away.
+/// `wait_idle` returns once every connection on the endpoint has been drained.
+pub async fn drain_endpoint_on_close(endpoint: Option<Endpoint>) {
+    if let Some(ep) = endpoint {
+        let _ = tokio::time::timeout(Duration::from_millis(1500), ep.wait_idle()).await;
+    }
 }
 
 /// Bi-stream 1-byte tags so auth, clock-sync, start-video, and on-demand file fetches never collide.
