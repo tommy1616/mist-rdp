@@ -1,6 +1,6 @@
 use crate::vault::{
     decrypt_envelope_with_password, now_epoch_ms, write_atomic_text, MergeStats, VaultManager,
-    VaultPublicData,
+    VaultPublicData, WRONG_PASSWORD,
 };
 use anyhow::{anyhow, Context, Result};
 use reqwest::header::{CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH};
@@ -18,6 +18,8 @@ const KEYCHAIN_SERVICE: &str = "pw.shxj.mistrdp";
 const KEYCHAIN_WEBDAV_ACCOUNT: &str = "sync-webdav-password";
 const MAX_REMOTE_VAULT_BYTES: usize = 10 * 1024 * 1024; // 10 MiB safety cap
 const MAX_WEBDAV_RETRIES: usize = 3;
+/// Prefix the UI matches to ask for the password set on another device.
+pub const REMOTE_PASSWORD_CHANGED: &str = "REMOTE_PASSWORD_CHANGED";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -540,7 +542,7 @@ async fn sync_webdav(
     let mut total_stats = MergeStats::default();
     let mut any_pulled = false;
 
-    for attempt in 0..MAX_WEBDAV_RETRIES {
+    for _ in 0..MAX_WEBDAV_RETRIES {
         let master_pwd = {
             let v = vault.lock().map_err(|e| anyhow!("{e}"))?;
             v.master_password_clone()?
@@ -549,11 +551,7 @@ async fn sync_webdav(
         let (remote_raw, etag) = download_webdav(&client, &target_url, cfg, webdav_pwd.as_deref()).await?;
 
         let remote_payload = match remote_raw {
-            Some(raw) => Some(
-                decrypt_remote_off_thread(raw, master_pwd)
-                    .await
-                    .context("解密遠端 WebDAV 保管庫失敗（請確認各裝置保管庫密碼一致）")?,
-            ),
+            Some(raw) => Some(decrypt_remote_off_thread(raw, master_pwd).await.map_err(remote_decrypt_error)?),
             None => None,
         };
 
@@ -584,53 +582,92 @@ async fn sync_webdav(
         if !should_upload {
             return Ok((total_stats, false, any_pulled, pub_data));
         }
-        if merged_json.len() > MAX_REMOTE_VAULT_BYTES {
-            return Err(anyhow!("保管庫超過 WebDAV 同步大小上限（10 MB）"));
+        if put_webdav(&client, &target_url, cfg, webdav_pwd.as_deref(), merged_json, pulled, etag).await? {
+            // Re-read latest public_data after async PUT so concurrent local edits are never masked in UI.
+            let latest_pub = vault
+                .lock()
+                .ok()
+                .and_then(|v| v.public_data().ok())
+                .unwrap_or(pub_data);
+            return Ok((total_stats, true, any_pulled, latest_pub));
         }
-
-        let mut put_req = client
-            .put(&target_url)
-            .header(CONTENT_TYPE, "application/json; charset=utf-8")
-            .body(merged_json);
-        if !cfg.webdav_username.is_empty() {
-            put_req = put_req.basic_auth(
-                &cfg.webdav_username,
-                webdav_pwd.as_deref().map(|s| s.as_str()),
-            );
-        }
-        match (pulled, etag) {
-            (_, Some(etag)) => put_req = put_req.header(IF_MATCH, etag),
-            (false, None) => put_req = put_req.header(IF_NONE_MATCH, "*"),
-            (true, None) => return Err(anyhow!("WebDAV 未回傳可用的 ETag，已停止上傳以避免覆蓋遠端資料")),
-        }
-
-        let put_resp = put_req.send().await.context("上傳至 WebDAV 失敗")?;
-        match put_resp.status() {
-            StatusCode::OK | StatusCode::CREATED | StatusCode::NO_CONTENT => {
-                // Re-read latest public_data after async PUT so concurrent local edits are never masked in UI.
-                let latest_pub = vault
-                    .lock()
-                    .ok()
-                    .and_then(|v| v.public_data().ok())
-                    .unwrap_or(pub_data);
-                return Ok((total_stats, true, any_pulled, latest_pub));
-            }
-            StatusCode::PRECONDITION_FAILED => {
-                if attempt + 1 < MAX_WEBDAV_RETRIES {
-                    tracing::info!("WebDAV ETag conflict (412), retrying pull-merge-push...");
-                    continue;
-                }
-                return Err(anyhow!("WebDAV 並發衝突過多，請稍後重試"));
-            }
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-                return Err(anyhow!("WebDAV 寫入權限不足或認證失敗"));
-            }
-            code => {
-                return Err(anyhow!("WebDAV 上傳失敗，狀態碼：{code}"));
-            }
-        }
+        tracing::info!("WebDAV ETag conflict (412), retrying pull-merge-push...");
     }
 
+    Err(anyhow!("WebDAV 並發衝突過多，請稍後重試"))
+}
+
+fn remote_decrypt_error(err: anyhow::Error) -> anyhow::Error {
+    if err.to_string() == WRONG_PASSWORD {
+        anyhow!("{REMOTE_PASSWORD_CHANGED}：遠端保管庫的密碼已在其他裝置變更，請輸入新的保管庫密碼")
+    } else {
+        err.context("解密遠端 WebDAV 保管庫失敗")
+    }
+}
+
+/// PUT guarded by the ETag from the last pull. `Ok(false)` means 412: pull and merge again.
+async fn put_webdav(
+    client: &Client,
+    target_url: &str,
+    cfg: &SyncConfig,
+    password: Option<&String>,
+    body: String,
+    pulled: bool,
+    etag: Option<String>,
+) -> Result<bool> {
+    if body.len() > MAX_REMOTE_VAULT_BYTES {
+        return Err(anyhow!("保管庫超過 WebDAV 同步大小上限（10 MB）"));
+    }
+    let mut put_req = client
+        .put(target_url)
+        .header(CONTENT_TYPE, "application/json; charset=utf-8")
+        .body(body);
+    if !cfg.webdav_username.is_empty() {
+        put_req = put_req.basic_auth(&cfg.webdav_username, password);
+    }
+    match (pulled, etag) {
+        (_, Some(etag)) => put_req = put_req.header(IF_MATCH, etag),
+        (false, None) => put_req = put_req.header(IF_NONE_MATCH, "*"),
+        (true, None) => return Err(anyhow!("WebDAV 未回傳可用的 ETag，已停止上傳以避免覆蓋遠端資料")),
+    }
+    let put_resp = put_req.send().await.context("上傳至 WebDAV 失敗")?;
+    match put_resp.status() {
+        StatusCode::OK | StatusCode::CREATED | StatusCode::NO_CONTENT => Ok(true),
+        StatusCode::PRECONDITION_FAILED => Ok(false),
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(anyhow!("WebDAV 寫入權限不足或認證失敗")),
+        code => Err(anyhow!("WebDAV 上傳失敗，狀態碼：{code}")),
+    }
+}
+
+/// Change the master password of a WebDAV vault. The remote copy is re-encrypted first
+/// (pull, merge, conditional PUT); the local cache only switches after the upload lands,
+/// so a failed upload leaves both sides on the old password.
+pub async fn change_remote_password(
+    vault: &Mutex<VaultManager>,
+    cfg: &SyncConfig,
+    webdav_pwd: Option<Zeroizing<String>>,
+    current: Zeroizing<String>,
+    next: &str,
+) -> Result<VaultPublicData> {
+    if cfg.mode != SyncMode::WebDav {
+        return Err(anyhow!("同步功能尚未啟用"));
+    }
+    let target_url = build_webdav_target_url(&cfg.webdav_url, &cfg.webdav_file_name)?;
+    let client = build_http_client(cfg.webdav_allow_invalid_certs)?;
+    let rekey = vault.lock().map_err(|e| anyhow!("{e}"))?.prepare_rekey(&current, next)?;
+    for _ in 0..MAX_WEBDAV_RETRIES {
+        let (remote_raw, etag) = download_webdav(&client, &target_url, cfg, webdav_pwd.as_deref()).await?;
+        let pulled = remote_raw.is_some();
+        let remote = match remote_raw {
+            Some(raw) => Some(decrypt_remote_off_thread(raw, current.clone()).await.map_err(remote_decrypt_error)?),
+            None => None,
+        };
+        let (body, merged) = vault.lock().map_err(|e| anyhow!("{e}"))?.rekeyed_envelope(&rekey, remote.as_ref())?;
+        if put_webdav(&client, &target_url, cfg, webdav_pwd.as_deref(), body, pulled, etag).await? {
+            return vault.lock().map_err(|e| anyhow!("{e}"))?.commit_rekey(rekey, merged)
+                .context("遠端已改用新密碼，但本機更新失敗；請鎖定後用新密碼重新解鎖");
+        }
+    }
     Err(anyhow!("WebDAV 並發衝突過多，請稍後重試"))
 }
 
@@ -915,4 +952,134 @@ mod tests {
         server_task.abort();
         let _ = fs::remove_dir_all(&dir);
     }
+
+    /// Minimal WebDAV file: GET returns body + ETag, PUT honours If-Match / If-None-Match.
+    async fn spawn_dav(body: Option<String>) -> (std::net::SocketAddr, Arc<Mutex<(Option<String>, u32)>>, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = Arc::new(Mutex::new((body, 1u32)));
+        let srv = state.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = Vec::new();
+                let mut chunk = vec![0u8; 65536];
+                let (head, body) = loop {
+                    let n = sock.read(&mut chunk).await.unwrap_or(0);
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                        let len: usize = head.lines().find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok()).flatten()
+                        }).unwrap_or(0);
+                        if buf.len() >= end + 4 + len || n == 0 {
+                            break (head, String::from_utf8_lossy(&buf[end + 4..]).to_string());
+                        }
+                    } else if n == 0 {
+                        break (String::new(), String::new());
+                    }
+                };
+                let header = |name: &str| head.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+                });
+                let resp = {
+                    let mut st = srv.lock().unwrap();
+                    let etag = format!("\"v{}\"", st.1);
+                    if head.starts_with("GET") {
+                        match &st.0 {
+                            Some(b) => format!("HTTP/1.1 200 OK\r\nETag: {etag}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len()),
+                            None => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+                        }
+                    } else if header("if-match").is_some_and(|m| m == etag) || (header("if-none-match").is_some() && st.0.is_none()) {
+                        st.0 = Some(body);
+                        st.1 += 1;
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+                    } else {
+                        "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+                    }
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (addr, state, task)
+    }
+
+    #[tokio::test]
+    async fn remote_password_change_reaches_other_devices() {
+        let dir = mk_temp_dir("remote_rekey");
+        let dev_a = Mutex::new(VaultManager::with_exact_path(dir.join("a.vault.json")));
+        let dev_b = Mutex::new(VaultManager::with_exact_path(dir.join("b.vault.json")));
+        dev_a.lock().unwrap().create("OldPass#1").unwrap();
+        dev_a.lock().unwrap().save_host(mk_host("ha", "Alpha", "10.1.0.1")).unwrap();
+        let initial = dev_a.lock().unwrap().build_sync_envelope_json().unwrap();
+        dev_b.lock().unwrap().restore_webdav(&initial, "OldPass#1").unwrap();
+        let (addr, server, task) = spawn_dav(Some(initial)).await;
+        let cfg = SyncConfig {
+            mode: SyncMode::WebDav,
+            webdav_url: format!("http://{addr}/dav"),
+            ..SyncConfig::default()
+        };
+
+        // B adds a host and syncs first, so A's change has to merge it.
+        dev_b.lock().unwrap().save_host(mk_host("hb", "Beta", "10.1.0.2")).unwrap();
+        run_sync_with_vault(&dev_b, &cfg, None).await.unwrap();
+
+        let wrong = change_remote_password(&dev_a, &cfg, None, Zeroizing::new("nope".into()), "NewPass#2").await;
+        assert!(wrong.unwrap_err().to_string().contains("目前的保管庫密碼錯誤"));
+        let data = change_remote_password(&dev_a, &cfg, None, Zeroizing::new("OldPass#1".into()), "NewPass#2").await.unwrap();
+        assert_eq!(data.hosts.len(), 2);
+        let remote = server.lock().unwrap().0.clone().unwrap();
+        assert!(decrypt_envelope_with_password(&remote, "OldPass#1").is_err());
+        assert_eq!(decrypt_envelope_with_password(&remote, "NewPass#2").unwrap().0.hosts.len(), 2);
+
+        // B still holds the old password: its sync asks for the new one and keeps its offline edit.
+        dev_b.lock().unwrap().save_host(mk_host("hb2", "BetaTwo", "10.1.0.3")).unwrap();
+        let err = run_sync_with_vault(&dev_b, &cfg, None).await.unwrap_err();
+        assert!(err.to_string().starts_with(REMOTE_PASSWORD_CHANGED));
+        let raw = fetch_webdav_vault(&cfg, None).await.unwrap();
+        dev_b.lock().unwrap().adopt_remote_password(&raw, "NewPass#2").unwrap();
+        let (_, uploaded, _, data) = run_sync_with_vault(&dev_b, &cfg, None).await.unwrap();
+        assert!(uploaded);
+        assert_eq!(data.hosts.len(), 3);
+        let remote = server.lock().unwrap().0.clone().unwrap();
+        assert_eq!(decrypt_envelope_with_password(&remote, "NewPass#2").unwrap().0.hosts.len(), 3);
+
+        task.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn failed_remote_upload_keeps_old_password_everywhere() {
+        let dir = mk_temp_dir("remote_rekey_fail");
+        let dev = Mutex::new(VaultManager::with_exact_path(dir.join("a.vault.json")));
+        dev.lock().unwrap().create("OldPass#1").unwrap();
+        let initial = dev.lock().unwrap().build_sync_envelope_json().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 65536];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let resp = if buf[..n].starts_with(b"GET") {
+                    format!("HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{initial}", initial.len())
+                } else {
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let cfg = SyncConfig { mode: SyncMode::WebDav, webdav_url: format!("http://{addr}/dav"), ..SyncConfig::default() };
+        assert!(change_remote_password(&dev, &cfg, None, Zeroizing::new("OldPass#1".into()), "NewPass#2").await.is_err());
+        let mut v = dev.lock().unwrap();
+        v.lock();
+        assert!(v.unlock("NewPass#2").is_err());
+        v.unlock("OldPass#1").unwrap();
+        drop(v);
+        task.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
 }

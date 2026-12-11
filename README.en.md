@@ -199,7 +199,7 @@ cargo build --release
 
 ## Building a release
 
-Push a tag matching the app version, such as `v0.7.7`, to build Windows x64, macOS Apple Silicon and MistRelay for Linux x86_64 and ARM64 from the tagged public source. After the tests pass, GitHub Actions creates a release draft with the packages and SHA-256 checksums. The macOS packages are ad-hoc signed and are not notarized.
+Push a tag matching the app version, such as `v0.7.8`, to build Windows x64, macOS Apple Silicon and MistRelay for Linux x86_64 and ARM64 from the tagged public source. After the tests pass, GitHub Actions creates a release draft with the packages and SHA-256 checksums. The macOS packages are ad-hoc signed and are not notarized.
 
 Use **Actions → Build release → Run workflow** to test packaging and download the build artifacts.
 

@@ -20,6 +20,8 @@ const BACKUP_DIR_NAME: &str = ".mist-rdp-backups";
 const MAX_ROLLING_BACKUPS: usize = 5;
 const KEYCHAIN_SERVICE: &str = "pw.shxj.mistrdp";
 const KEYCHAIN_ACCOUNT: &str = "vault-master-password";
+/// Error text for a master password that cannot decrypt the vault.
+pub const WRONG_PASSWORD: &str = "保管庫密碼錯誤";
 
 pub fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -292,6 +294,25 @@ pub struct MergeStats {
     pub remote_needs_update: bool,
 }
 
+/// New key material for a master-password change, ready before anything is written.
+pub struct Rekey {
+    key: Zeroizing<[u8; 32]>,
+    salt: [u8; 16],
+    password: Zeroizing<String>,
+}
+
+impl Rekey {
+    fn new(password: &str) -> Result<Self> {
+        if password.chars().count() < 4 {
+            return Err(anyhow!("保管庫密碼至少 4 碼"));
+        }
+        let mut salt = [0u8; 16];
+        rand::thread_rng().fill_bytes(&mut salt);
+        let key = Zeroizing::new(derive_key(password, &salt)?);
+        Ok(Self { key, salt, password: Zeroizing::new(password.to_owned()) })
+    }
+}
+
 pub struct VaultManager {
     path: PathBuf,
     keychain_account: String,
@@ -383,7 +404,7 @@ pub fn decrypt_envelope_with_password(
     let plaintext = Zeroizing::new(
         cipher
             .decrypt(Nonce::from_slice(&nonce_vec), ciphertext.as_ref())
-            .map_err(|_| anyhow!("保管庫密碼錯誤"))?,
+            .map_err(|_| anyhow!(WRONG_PASSWORD))?,
     );
 
     let mut payload: VaultPayload =
@@ -709,7 +730,7 @@ impl VaultManager {
             Err(err) => {
                 // Only remove keychain entry when decryption failed due to wrong master password;
                 // preserve it on transient file I/O errors.
-                if err.to_string().contains("保管庫密碼錯誤") {
+                if err.to_string() == WRONG_PASSWORD {
                     let _ = keychain_delete(&self.keychain_account);
                     self.remember_keychain = false;
                 }
@@ -1008,6 +1029,80 @@ impl VaultManager {
         self.install_unlocked(remote, *key, salt, master_password)
     }
 
+    /// Replace a local cache that no longer opens with this password (the password was
+    /// changed on another device). The old cache stays in the rolling backups.
+    pub fn replace_with_remote(&mut self, json: &str, master_password: &str) -> Result<VaultPublicData> {
+        let (mut remote, key, salt) = decrypt_envelope_with_password(json, master_password)?;
+        remote.device_id = Uuid::new_v4().to_string();
+        write_encrypted(&self.path, &key, &salt, &remote)?;
+        self.install_unlocked(remote, key, salt, master_password)
+    }
+
+    /// Check `current` against the unlocked vault and derive key material for `next`.
+    pub fn prepare_rekey(&self, current: &str, next: &str) -> Result<Rekey> {
+        let key = self.key.as_ref().ok_or_else(|| anyhow!("保管庫尚未解鎖"))?;
+        let salt = self.salt.as_ref().ok_or_else(|| anyhow!("salt 遺失"))?;
+        let check = Zeroizing::new(derive_key(current, salt)?);
+        if check.iter().zip(key).fold(0u8, |acc, (a, b)| acc | (a ^ b)) != 0 {
+            return Err(anyhow!("目前的保管庫密碼錯誤"));
+        }
+        if current == next {
+            return Err(anyhow!("新密碼不能與目前密碼相同"));
+        }
+        Rekey::new(next)
+    }
+
+    /// Envelope for the local payload (merged with `remote` when given) under the new key.
+    pub fn rekeyed_envelope(&self, rekey: &Rekey, remote: Option<&VaultPayload>) -> Result<(String, Option<VaultPayload>)> {
+        let local = self.payload.as_ref().ok_or_else(|| anyhow!("保管庫尚未解鎖"))?;
+        let merged = remote.map(|remote| merge_vault_payloads(local, remote).0);
+        let json = encrypt_payload_to_json(&rekey.key, &rekey.salt, merged.as_ref().unwrap_or(local))?;
+        Ok((json, merged))
+    }
+
+    /// Switch to the new password: rewrite the file, drop backups that the old password
+    /// still opens, and update the keychain. `merged` is folded into the current payload
+    /// so edits made while a remote upload was in flight are kept.
+    pub fn commit_rekey(&mut self, rekey: Rekey, merged: Option<VaultPayload>) -> Result<VaultPublicData> {
+        let local = self.payload.as_ref().ok_or_else(|| anyhow!("保管庫尚未解鎖"))?;
+        let merged = merged.map(|m| merge_vault_payloads(local, &m).0);
+        let payload = merged.as_ref().unwrap_or(local);
+        write_atomic_text(&self.path, &encrypt_payload_to_json(&rekey.key, &rekey.salt, payload)?)?;
+        purge_backups(&self.path);
+        if let Some(merged) = merged {
+            self.payload = Some(merged);
+        }
+        if let Some(mut old) = self.key.replace(*rekey.key) {
+            old.zeroize();
+        }
+        self.salt = Some(rekey.salt);
+        self.master_password = Some(rekey.password);
+        if self.remember_keychain {
+            let pwd = self.master_password.as_ref().map(|p| p.as_str()).unwrap_or_default();
+            if keychain_save(&self.keychain_account, pwd).is_err() {
+                let _ = keychain_delete(&self.keychain_account);
+                self.remember_keychain = false;
+            }
+        }
+        self.public_data()
+    }
+
+    pub fn change_master_password(&mut self, current: &str, next: &str) -> Result<VaultPublicData> {
+        let rekey = self.prepare_rekey(current, next)?;
+        self.commit_rekey(rekey, None)
+    }
+
+    /// Follow a password change made on another device: open the remote copy with the new
+    /// password and fold in local edits that never reached it.
+    pub fn adopt_remote_password(&mut self, json: &str, password: &str) -> Result<VaultPublicData> {
+        if self.payload.is_none() {
+            return Err(anyhow!("保管庫尚未解鎖"));
+        }
+        let (remote, key, salt) = decrypt_envelope_with_password(json, password)?;
+        let rekey = Rekey { key: Zeroizing::new(key), salt, password: Zeroizing::new(password.to_owned()) };
+        self.commit_rekey(rekey, Some(remote))
+    }
+
     fn install_unlocked(
         &mut self,
         payload: VaultPayload,
@@ -1107,6 +1202,13 @@ fn create_rolling_backup(path: &Path) {
                 let _ = fs::remove_file(old);
             }
         }
+    }
+}
+
+/// Delete rolling backups; after a password change they would still open with the old one.
+fn purge_backups(path: &Path) {
+    if let Some(dir) = path.parent().map(|p| p.join(BACKUP_DIR_NAME)) {
+        let _ = fs::remove_dir_all(dir);
     }
 }
 
@@ -1594,4 +1696,74 @@ mod tests {
 
         cleanup_temp_vault(&path);
     }
+
+    #[test]
+    fn change_master_password_rekeys_file_and_drops_old_backups() {
+        let path = temp_vault_path("rekey");
+        let mut vault = VaultManager::with_exact_path(path.clone());
+        vault.create("OldPass#1").unwrap();
+        vault.save_host(sample_host("h1", "One", 1)).unwrap();
+        vault.save_host(sample_host("h2", "Two", 2)).unwrap();
+        let backups = path.parent().unwrap().join(BACKUP_DIR_NAME);
+        assert!(backups.exists());
+        let before = fs::read_to_string(&path).unwrap();
+
+        let err = vault.change_master_password("WrongPass", "NewPass#2").unwrap_err();
+        assert!(err.to_string().contains("目前的保管庫密碼錯誤"));
+        assert!(vault.change_master_password("OldPass#1", "abc").is_err());
+        assert!(vault.change_master_password("OldPass#1", "OldPass#1").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+
+        let data = vault.change_master_password("OldPass#1", "NewPass#2").unwrap();
+        assert_eq!(data.hosts.len(), 2);
+        assert!(!backups.exists());
+        let after = fs::read_to_string(&path).unwrap();
+        assert_ne!(
+            serde_json::from_str::<VaultEnvelope>(&after).unwrap().salt_b64,
+            serde_json::from_str::<VaultEnvelope>(&before).unwrap().salt_b64
+        );
+        assert_eq!(decrypt_envelope_with_password(&after, "OldPass#1").unwrap_err().to_string(), WRONG_PASSWORD);
+
+        vault.save_host(sample_host("h3", "Three", 3)).unwrap();
+        vault.lock();
+        assert!(vault.unlock("OldPass#1").is_err());
+        let data = vault.unlock("NewPass#2").unwrap();
+        assert_eq!(data.hosts.len(), 3);
+        assert_eq!(vault.get_host_secret("h1").unwrap().password.as_deref(), Some("Secret123!"));
+        cleanup_temp_vault(&path);
+    }
+
+    #[test]
+    fn adopt_remote_password_keeps_unsynced_local_edits() {
+        let a_path = temp_vault_path("adopt_a");
+        let b_path = temp_vault_path("adopt_b");
+        let mut a = VaultManager::with_exact_path(a_path.clone());
+        a.create("OldPass#1").unwrap();
+        a.save_host(sample_host("shared", "Shared", 1)).unwrap();
+        let mut b = VaultManager::with_exact_path(b_path.clone());
+        b.restore_webdav(&a.build_sync_envelope_json().unwrap(), "OldPass#1").unwrap();
+
+        a.change_master_password("OldPass#1", "NewPass#2").unwrap();
+        b.save_host(sample_host("offline", "Offline", 5)).unwrap();
+        let remote = a.build_sync_envelope_json().unwrap();
+
+        assert_eq!(b.adopt_remote_password(&remote, "OldPass#1").unwrap_err().to_string(), WRONG_PASSWORD);
+        let data = b.adopt_remote_password(&remote, "NewPass#2").unwrap();
+        assert_eq!(data.hosts.len(), 2);
+        b.lock();
+        assert!(b.unlock("OldPass#1").is_err());
+        assert_eq!(b.unlock("NewPass#2").unwrap().hosts.len(), 2);
+
+        // A stale cache that the new password cannot open is rebuilt from the remote copy.
+        let c_path = temp_vault_path("adopt_c");
+        let mut c = VaultManager::with_exact_path(c_path.clone());
+        c.create("OldPass#1").unwrap();
+        c.lock();
+        assert_eq!(c.unlock("NewPass#2").unwrap_err().to_string(), WRONG_PASSWORD);
+        assert_eq!(c.replace_with_remote(&remote, "NewPass#2").unwrap().hosts.len(), 1);
+        for path in [&a_path, &b_path, &c_path] {
+            cleanup_temp_vault(path);
+        }
+    }
+
 }

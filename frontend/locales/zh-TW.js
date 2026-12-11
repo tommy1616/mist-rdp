@@ -273,5 +273,14 @@ window.I18N['zh-TW'] = {
   "mistRelayPromptDesc": "透過裝置 ID 連線需要自架 MistRelay 位址，設定一次後即可自動套用到後續連線",
   "mistRelaySaveAsDefault": "設為預設中繼（快速連線、最近連線與未指定中繼的主機共用）",
   "hudScreenshot": "截圖",
-  "hudScreenshotTip": "傳送 Shift+Win+S 遠端截圖"
+  "hudScreenshotTip": "傳送 Shift+Win+S 遠端截圖",
+  "changeVaultPassword": "修改保管庫密碼",
+  "currentVaultPassword": "目前保管庫密碼",
+  "newVaultPassword": "新的保管庫密碼",
+  "confirmNewVaultPassword": "確認新的保管庫密碼",
+  "vaultPasswordMismatch": "兩次輸入的新密碼不同",
+  "vaultPasswordChanged": "已修改保管庫密碼",
+  "vaultPasswordRemoteHint": "會先更新 WebDAV 上的保管庫，其他裝置下次同步時會要求輸入新密碼。若伺服器有保留檔案版本（例如 Nextcloud），舊版本仍是舊密碼加密，請到伺服器上清除",
+  "remotePasswordChanged": "保管庫密碼已在其他裝置變更",
+  "remotePasswordChangedDesc": "請輸入新的保管庫密碼，這台裝置尚未同步的修改會一起合併上去"
 };

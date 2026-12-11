@@ -17,10 +17,11 @@ use crate::keyboard_hook::{start_hook, HookAction, KeyboardHookState};
 use crate::profiles::{PendingProfile, WebDavProfileView, WebDavProfiles};
 use crate::rdp::{ConnectParams, RdpManager};
 use crate::sync::{
-    build_sync_outcome, create_webdav_vault, fetch_webdav_vault, run_sync_with_vault, test_sync_connection,
+    build_sync_outcome, change_remote_password, create_webdav_vault, fetch_webdav_vault, run_sync_with_vault,
+    test_sync_connection,
     SaveSyncConfigInput, SyncMode, SyncOutcome,
 };
-use crate::vault::{AppSettings, HostProtocol, SavedHost, VaultManager, VaultPublicData, VaultStatus};
+use crate::vault::{AppSettings, HostProtocol, SavedHost, VaultManager, VaultPublicData, VaultStatus, WRONG_PASSWORD};
 use crate::ws_stream::StreamHub;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
@@ -561,17 +562,80 @@ async fn remote_vault_unlock(
         Some(fetch_webdav_vault(&cfg, password.as_deref()).await.map_err(|e| format!("{e:#}"))?)
     };
     let pass = zeroize::Zeroizing::new(master_password);
+    let unlocked = raw.is_none() && match profile.vault.lock().map_err(|e| e.to_string())?.unlock(&pass) {
+        Ok(_) => true,
+        // The cache may still use a password that was changed on another device.
+        Err(e) if e.to_string() == WRONG_PASSWORD => false,
+        Err(e) => return Err(format!("{e:#}")),
+    };
+    let raw = match raw {
+        Some(raw) => Some(raw),
+        None if unlocked => None,
+        None => {
+            let (cfg, password) = {
+                let sync = profile.sync.lock().map_err(|e| e.to_string())?;
+                (sync.config_clone(), sync.stored_password())
+            };
+            let remote = fetch_webdav_vault(&cfg, password.as_deref()).await
+                .map_err(|e| format!("{WRONG_PASSWORD}（無法向遠端確認是否已改密碼：{e:#}）"))?;
+            profile.vault.lock().map_err(|e| e.to_string())?
+                .replace_with_remote(&remote, &pass).map_err(|e| format!("{e:#}"))?;
+            None
+        }
+    };
     let mut vault = profile.vault.lock().map_err(|e| e.to_string())?;
     if let Some(raw) = raw {
         vault.restore_webdav(&raw, &pass).map_err(|e| format!("{e:#}"))?;
-    } else {
-        vault.unlock(&pass).map_err(|e| format!("{e:#}"))?;
     }
     if let Err(error) = vault.set_remember_keychain(remember_keychain) {
         vault.lock();
         return Err(format!("{error:#}"));
     }
     vault.public_data().map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn vault_change_password(
+    state: State<'_, AppState>,
+    vault_id: Option<String>,
+    current: String,
+    next: String,
+) -> Result<VaultPublicData, String> {
+    let current = zeroize::Zeroizing::new(current);
+    let next = zeroize::Zeroizing::new(next);
+    let Some(id) = vault_id else {
+        return state.vault.lock().map_err(|e| e.to_string())?
+            .change_master_password(&current, &next).map_err(|e| format!("{e:#}"));
+    };
+    let profile = state.profiles.get(&id)?;
+    let _guard = profile.gate.lock().await;
+    let (cfg, password) = {
+        let sync = profile.sync.lock().map_err(|e| e.to_string())?;
+        (sync.config_clone(), sync.stored_password())
+    };
+    change_remote_password(&profile.vault, &cfg, password, current, &next).await.map_err(|e| format!("{e:#}"))
+}
+
+/// Another device changed the WebDAV vault password: switch this device to it and sync.
+#[tauri::command]
+async fn remote_vault_adopt_password(
+    state: State<'_, AppState>,
+    vault_id: String,
+    password: String,
+) -> Result<SyncOutcome, String> {
+    let profile = state.profiles.get(&vault_id)?;
+    let _guard = profile.gate.lock().await;
+    let (cfg, webdav_password) = {
+        let sync = profile.sync.lock().map_err(|e| e.to_string())?;
+        (sync.config_clone(), sync.stored_password())
+    };
+    let raw = fetch_webdav_vault(&cfg, webdav_password.as_deref()).await.map_err(|e| format!("{e:#}"))?;
+    let password = zeroize::Zeroizing::new(password);
+    profile.vault.lock().map_err(|e| e.to_string())?
+        .adopt_remote_password(&raw, &password).map_err(|e| format!("{e:#}"))?;
+    let (stats, uploaded, pulled, vault_data) = run_sync_with_vault(&profile.vault, &cfg, webdav_password)
+        .await.map_err(|e| format!("{e:#}"))?;
+    Ok(build_sync_outcome(stats, uploaded, pulled, vault_data, &profile.sync))
 }
 
 #[tauri::command]
@@ -1180,6 +1244,8 @@ fn main() {
             vault_import_json,
             webdav_profiles,
             remote_vault_unlock,
+            remote_vault_adopt_password,
+            vault_change_password,
             sync_save_config,
             sync_test_connection,
             sync_now,

@@ -272,6 +272,17 @@
                   <strong data-i18n="rememberVaultPasswordIn">系統鑰匙圈記住保管庫密碼</strong>
                   <button type="button" class="toggle" id="toggleRememberKeychain"></button>
                 </div>
+                <details id="vaultPasswordSettings">
+                  <summary data-i18n="changeVaultPassword">修改保管庫密碼</summary>
+                  <form class="gate-form app-security-form" id="vaultPasswordForm">
+                    <div class="field"><label data-i18n="currentVaultPassword" for="vaultCurrentPassword">目前保管庫密碼</label><input id="vaultCurrentPassword" type="password" autocomplete="current-password" required></div>
+                    <div class="field"><label data-i18n="newVaultPassword" for="vaultNewPassword">新的保管庫密碼</label><input id="vaultNewPassword" type="password" autocomplete="new-password" minlength="4" required></div>
+                    <div class="field"><label data-i18n="confirmNewVaultPassword" for="vaultNewPasswordConfirm">確認新的保管庫密碼</label><input id="vaultNewPasswordConfirm" type="password" autocomplete="new-password" minlength="4" required></div>
+                    <p data-i18n="vaultPasswordRemoteHint" class="vault-caption hidden" id="vaultPasswordRemoteHint">會先更新 WebDAV 上的保管庫，其他裝置下次同步時會要求輸入新密碼。若伺服器有保留檔案版本（例如 Nextcloud），舊版本仍是舊密碼加密，請到伺服器上清除</p>
+                    <button data-i18n="changeVaultPassword" class="btn" id="btnVaultPasswordSave">修改保管庫密碼</button>
+                    <p class="gate-feedback" id="vaultPasswordFeedback" role="status"></p>
+                  </form>
+                </details>
 
                 <div class="switch-row">
                   <strong data-i18n="macosMapCommandTo">macOS Command 對應 Ctrl</strong>
@@ -564,6 +575,16 @@
         <button data-i18n="cancel" type="button" class="btn" id="btnGroupCancel">取消</button>
         <button data-i18n="save" type="submit" class="btn btn-primary" id="btnGroupSubmit">儲存</button>
       </div>
+    </form>
+  </dialog>
+  <dialog class="group-dialog webdav-dialog" id="vaultAdoptDialog" aria-labelledby="vaultAdoptTitle">
+    <form class="gate-form" id="vaultAdoptForm">
+      <h2 data-i18n="remotePasswordChanged" id="vaultAdoptTitle">保管庫密碼已在其他裝置變更</h2>
+      <p id="vaultAdoptName" class="vault-caption vault-mono"></p>
+      <p data-i18n="remotePasswordChangedDesc" class="vault-caption">請輸入新的保管庫密碼，這台裝置尚未同步的修改會一起合併上去</p>
+      <div class="field"><label data-i18n="newVaultPassword" for="vaultAdoptPwd">新的保管庫密碼</label><input id="vaultAdoptPwd" type="password" autocomplete="current-password" required></div>
+      <p id="vaultAdoptFeedback" class="gate-feedback" role="status"></p>
+      <div class="gate-actions"><button data-i18n="cancel" type="button" class="btn" id="btnVaultAdoptCancel">取消</button><button data-i18n="save" type="submit" class="btn btn-primary" id="btnVaultAdoptSave">儲存</button></div>
     </form>
   </dialog>
   <dialog class="group-dialog webdav-dialog" id="webdavDialog" aria-labelledby="webdavDialogTitle">

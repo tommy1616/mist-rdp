@@ -238,6 +238,7 @@ function renderVaultSettings() {
   $('toggleMacCmd').classList.toggle('on', owner.data.settings.mac_cmd_to_ctrl);
   $('toggleSelfSigned').classList.toggle('on', owner.data.settings.accept_self_signed_tls);
   $('btnImportVault').hidden = owner.id !== LOCAL_VAULT;
+  $('vaultPasswordRemoteHint').classList.toggle('hidden', owner.id === LOCAL_VAULT);
   const relayInput = $('settingsMistRelay');
   if (relayInput && document.activeElement !== relayInput) {
     relayInput.value = owner.data.settings.default_mist_relay || '';
@@ -315,6 +316,20 @@ async function updateVaultSetting(property) {
   } catch (e) { notify(String(e),true); }
 }
 
+const REMOTE_PASSWORD_CHANGED = /^REMOTE_PASSWORD_CHANGED：/;
+
+function openAdoptDialog(vault) {
+  const dialog = $('vaultAdoptDialog');
+  if (dialog.open || appGate.locked) return;
+  vault.adoptPrompted = true;
+  dialog.dataset.vault = vault.id;
+  $('vaultAdoptName').textContent = vault.name;
+  $('vaultAdoptFeedback').textContent = '';
+  dialog.showModal();
+  setModalOpenFlag(true);
+  $('vaultAdoptPwd').focus();
+}
+
 async function runSyncNow(id,{silent=false}={}) {
   const vault = getVault(id);
   if (appGate.locked || !vault?.config || !vault.data || vault.syncRunning) return;
@@ -326,10 +341,13 @@ async function runSyncNow(id,{silent=false}={}) {
     const refresh = !silent || result.local_changed || vault.syncError || vault.config.last_sync_status !== result.config.last_sync_status;
     vault.config = result.config;
     vault.syncError = '';
+    vault.adoptPrompted = false;
     if (vault.data && refresh) applyVaultData(result.vault_data,id);
     if (!appGate.locked && (!silent || changed)) notify(vault.name + ' · ' + result.summary);
   } catch (error) {
-    const message = String(error);
+    const raw = String(error);
+    const message = raw.replace(REMOTE_PASSWORD_CHANGED,'');
+    if (message !== raw && (!silent || !vault.adoptPrompted)) openAdoptDialog(vault);
     const refresh = !silent || vault.syncError !== message;
     vault.syncError = message;
     if (refresh && vault.data && !appGate.locked) {
@@ -483,6 +501,46 @@ function wireVaultUi() {
       vault.testRunning = false;
       renderVaultSettings();
     }
+  };
+  $('vaultPasswordForm').onsubmit = async (event) => {
+    event.preventDefault();
+    const owner = settingsOwner();
+    const button = $('btnVaultPasswordSave');
+    if (!owner || button.disabled) return;
+    const fields = ['vaultCurrentPassword','vaultNewPassword','vaultNewPasswordConfirm'].map($);
+    const [current,next,confirm] = fields.map(field => field.value);
+    const feedback = $('vaultPasswordFeedback');
+    if (next !== confirm) { feedback.textContent = tr('vaultPasswordMismatch'); return; }
+    button.disabled = true;
+    feedback.textContent = '';
+    try {
+      applyVaultData(await invoke('vault_change_password',{...vaultArgs(owner.id),current,next}),owner.id);
+      fields.forEach(field => { field.value = ''; });
+      owner.syncError = '';
+      feedback.textContent = tr('vaultPasswordChanged');
+      notify(owner.name + ' · ' + tr('vaultPasswordChanged'));
+    } catch (e) { feedback.textContent = String(e); }
+    finally { button.disabled = false; }
+  };
+  const adoptDialog = $('vaultAdoptDialog');
+  adoptDialog.onclose = () => { $('vaultAdoptPwd').value = ''; setModalOpenFlag(false); };
+  adoptDialog.oncancel = e => { if ($('btnVaultAdoptSave').disabled) e.preventDefault(); };
+  $('btnVaultAdoptCancel').onclick = () => { if (!$('btnVaultAdoptSave').disabled) adoptDialog.close(); };
+  $('vaultAdoptForm').onsubmit = async (event) => {
+    event.preventDefault();
+    const button = $('btnVaultAdoptSave');
+    const vault = getVault(adoptDialog.dataset.vault);
+    if (!vault || button.disabled) return;
+    button.disabled = true;
+    $('vaultAdoptFeedback').textContent = '';
+    try {
+      const result = await invoke('remote_vault_adopt_password',{vaultId:vault.id,password:$('vaultAdoptPwd').value});
+      Object.assign(vault,{config:result.config,syncError:'',adoptPrompted:false});
+      applyVaultData(result.vault_data,vault.id);
+      adoptDialog.close();
+      notify(vault.name + ' · ' + result.summary);
+    } catch (e) { $('vaultAdoptFeedback').textContent = String(e); }
+    finally { button.disabled = false; renderVaultWorkspace(); }
   };
   const dialog = $('webdavDialog');
   dialog.onclose = () => { $('editDavPwd').value = ''; setModalOpenFlag(false); };

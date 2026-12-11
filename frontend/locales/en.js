@@ -273,5 +273,14 @@ window.I18N['en'] = {
   "mistRelayPromptDesc": "Connecting by Device ID requires a MistRelay address. Set it once and future sessions will reuse it automatically.",
   "mistRelaySaveAsDefault": "Save as default relay (shared across Quick Connect, Recent Sessions, and hosts)",
   "hudScreenshot": "Screenshot",
-  "hudScreenshotTip": "Send Shift+Win+S remote screenshot"
+  "hudScreenshotTip": "Send Shift+Win+S remote screenshot",
+  "changeVaultPassword": "Change vault password",
+  "currentVaultPassword": "Current vault password",
+  "newVaultPassword": "New vault password",
+  "confirmNewVaultPassword": "Confirm new vault password",
+  "vaultPasswordMismatch": "The new passwords do not match",
+  "vaultPasswordChanged": "Vault password changed",
+  "vaultPasswordRemoteHint": "The WebDAV copy is updated first; other devices will ask for the new password on their next sync. If the server keeps file versions (e.g. Nextcloud), old versions still use the old password, so remove them on the server",
+  "remotePasswordChanged": "Vault password changed on another device",
+  "remotePasswordChangedDesc": "Enter the new vault password. Changes on this device that were not synced yet will be merged in"
 };
