@@ -1,6 +1,6 @@
 [package]
 name = "mist-relay"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "MistRelay — Cross-platform high-performance MistStream UDP relay with built-in Web dashboard & quick-deploy wizard"
 authors = ["SHXJ"]

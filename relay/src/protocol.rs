@@ -1,5 +1,5 @@
 use crate::config::{atomic_write_bytes, hex_decode, hex_encode};
-use crate::stats::RelayStats;
+use crate::stats::{suppressed_suffix, RelayStats};
 use anyhow::Result;
 use ring::hmac;
 use ring::rand::{SecureRandom, SystemRandom};
@@ -96,6 +96,8 @@ struct RoomHost {
     ts: u64,
     nonce: [u8; 8],
     prev_nonce: Option<[u8; 8]>,
+    /// Whether the offline event has already been logged for this host episode.
+    offline_logged: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -312,7 +314,25 @@ impl RelayCore {
         pruned
     }
 
-    pub fn cleanup_stale(&mut self, now_ms: u64) -> (usize, usize) {
+    pub fn cleanup_stale(&mut self, now_ms: u64, stats: &RelayStats) -> (usize, usize) {
+        for (device_id, room) in self.rooms.iter_mut() {
+            if let Some(host) = room.host.as_mut() {
+                let idle_ms = now_ms.saturating_sub(host.ts);
+                if idle_ms > HOST_TTL_MS && !host.offline_logged {
+                    host.offline_logged = true;
+                    stats.log(
+                        "INFO",
+                        "room",
+                        format!(
+                            "主機 {} 離線（最後心跳 {} 秒前，最後位址 {}）",
+                            device_id,
+                            idle_ms / 1000,
+                            host.addr
+                        ),
+                    );
+                }
+            }
+        }
         self.rooms.retain(|_, room| {
             room.viewers
                 .retain(|_, v| now_ms.saturating_sub(v.ts) <= VIEWER_TTL_MS * 2);
@@ -327,6 +347,7 @@ impl RelayCore {
             arr.retain(|t| now_ms.saturating_sub(*t) < NEW_REG_WINDOW_MS);
             !arr.is_empty()
         });
+        stats.prune_throttle(now_ms);
         self.active_counts(now_ms)
     }
 
@@ -523,6 +544,21 @@ impl RelayCore {
                     let eq = ct_eq(existing.secret.as_bytes(), secret_hex.as_bytes());
                     if !eq {
                         stats.v2_drop.fetch_add(1, Ordering::Relaxed);
+                        stats.log_throttled(
+                            "WARN",
+                            "security",
+                            &device_id,
+                            "eid_in_use",
+                            now_ms,
+                            |n| {
+                                format!(
+                                    "主機 {} 註冊被拒：ID 已被其他 secret 佔用（來源 {}）{}",
+                                    device_id,
+                                    src,
+                                    suppressed_suffix(n)
+                                )
+                            },
+                        );
                         push_safe(out, src, b"QEID_IN_USE".to_vec(), stats);
                         return;
                     }
@@ -536,15 +572,21 @@ impl RelayCore {
                 if is_new_owner {
                     if let Some(err_pkt) = self.check_new_owner_quota(src.ip(), now_ms) {
                         stats.rate_limit_blocks.fetch_add(1, Ordering::Relaxed);
-                        stats.log(
+                        stats.log_throttled(
                             "WARN",
                             "security",
-                            format!(
-                                "阻擋來源 {} 註冊新 ID {} ({})",
-                                src.ip(),
-                                device_id,
-                                String::from_utf8_lossy(&err_pkt[2..])
-                            ),
+                            &device_id,
+                            "reg_blocked",
+                            now_ms,
+                            |n| {
+                                format!(
+                                    "阻擋來源 {} 註冊新 ID {} ({}){}",
+                                    src.ip(),
+                                    device_id,
+                                    String::from_utf8_lossy(&err_pkt[2..]),
+                                    suppressed_suffix(n)
+                                )
+                            },
                         );
                         push_safe(out, src, err_pkt.to_vec(), stats);
                         return;
@@ -566,6 +608,21 @@ impl RelayCore {
                 if !self.rooms.contains_key(&device_id) && self.rooms.len() >= self.limits.max_rooms
                 {
                     stats.rate_limit_blocks.fetch_add(1, Ordering::Relaxed);
+                    stats.log_throttled(
+                        "WARN",
+                        "room",
+                        &device_id,
+                        "relay_full",
+                        now_ms,
+                        |n| {
+                            format!(
+                                "主機 {} 註冊失敗：中繼房間數已滿 QERELAY_FULL（來源 {}）{}",
+                                device_id,
+                                src,
+                                suppressed_suffix(n)
+                            )
+                        },
+                    );
                     push_safe(out, src, b"QERELAY_FULL".to_vec(), stats);
                     return;
                 }
@@ -585,6 +642,7 @@ impl RelayCore {
                     ts: now_ms,
                     nonce: next_nonce,
                     prev_nonce,
+                    offline_logged: false,
                 });
                 room.viewers
                     .retain(|_, v| now_ms.saturating_sub(v.ts) <= VIEWER_TTL_MS);
@@ -612,22 +670,84 @@ impl RelayCore {
                     .map(|o| now_ms.saturating_sub(o.ts) < OWNER_EXPIRE_MS)
                     .unwrap_or(false);
                 if !owner_valid {
+                    stats.log_throttled(
+                        "WARN",
+                        "security",
+                        &device_id,
+                        "hb_no_owner",
+                        now_ms,
+                        |n| {
+                            format!(
+                                "主機 {} 心跳被拒：裝置歸屬已過期或不存在（來源 {}）{}",
+                                device_id,
+                                src,
+                                suppressed_suffix(n)
+                            )
+                        },
+                    );
                     push_safe(out, src, b"QN".to_vec(), stats);
                     return;
                 }
 
                 let Some(room) = self.rooms.get_mut(&device_id) else {
+                    stats.log_throttled(
+                        "WARN",
+                        "room",
+                        &device_id,
+                        "hb_no_room",
+                        now_ms,
+                        |n| {
+                            format!(
+                                "主機 {} 心跳被拒：尚未建立房間（來源 {}）{}",
+                                device_id,
+                                src,
+                                suppressed_suffix(n)
+                            )
+                        },
+                    );
                     push_safe(out, src, b"QN".to_vec(), stats);
                     return;
                 };
                 let Some(host) = room.host.as_mut() else {
+                    stats.log_throttled(
+                        "WARN",
+                        "room",
+                        &device_id,
+                        "hb_no_host",
+                        now_ms,
+                        |n| {
+                            format!(
+                                "主機 {} 心跳被拒：房間內沒有主機紀錄（來源 {}）{}",
+                                device_id,
+                                src,
+                                suppressed_suffix(n)
+                            )
+                        },
+                    );
                     push_safe(out, src, b"QN".to_vec(), stats);
                     return;
                 };
 
                 if self.limits.pin_host_heartbeat_ip && host.addr.ip() != src.ip() {
+                    let reg_addr = host.addr;
                     stats.hijack_drops.fetch_add(1, Ordering::Relaxed);
                     stats.v2_drop.fetch_add(1, Ordering::Relaxed);
+                    stats.log_throttled(
+                        "WARN",
+                        "security",
+                        &device_id,
+                        "hb_ip_pin",
+                        now_ms,
+                        |n| {
+                            format!(
+                                "主機 {} 心跳遭丟棄：來源 IP 與註冊 IP 不符（註冊 {}，目前 {}）{}",
+                                device_id,
+                                reg_addr,
+                                src,
+                                suppressed_suffix(n)
+                            )
+                        },
+                    );
                     return;
                 }
 
@@ -642,6 +762,21 @@ impl RelayCore {
                         .unwrap_or(false);
 
                 if !matches_cur && !matches_prev {
+                    stats.log_throttled(
+                        "WARN",
+                        "security",
+                        &device_id,
+                        "hb_bad_nonce",
+                        now_ms,
+                        |n| {
+                            format!(
+                                "主機 {} 心跳被拒：nonce 不符（來源 {}）{}",
+                                device_id,
+                                src,
+                                suppressed_suffix(n)
+                            )
+                        },
+                    );
                     push_safe(out, src, b"QN".to_vec(), stats);
                     return;
                 }
@@ -661,6 +796,7 @@ impl RelayCore {
                 let lan = sanitize_lan(&msg[mac_end..]);
                 let mut next_nonce = [0u8; 8];
                 let _ = self.rng.fill(&mut next_nonce);
+                let prev_addr = host.addr;
                 host.addr = src;
                 if !lan.is_empty() {
                     host.lan = lan;
@@ -668,6 +804,25 @@ impl RelayCore {
                 host.ts = now_ms;
                 host.prev_nonce = Some(host.nonce);
                 host.nonce = next_nonce;
+                host.offline_logged = false;
+
+                if prev_addr != src {
+                    stats.log_throttled(
+                        "INFO",
+                        "room",
+                        &device_id,
+                        "host_addr",
+                        now_ms,
+                        |_n| {
+                            format!(
+                                "主機 {} 對外位址變更：{} → {}",
+                                device_id,
+                                prev_addr,
+                                src
+                            )
+                        },
+                    );
+                }
 
                 room.viewers
                     .retain(|_, v| now_ms.saturating_sub(v.ts) <= VIEWER_TTL_MS);
@@ -696,14 +851,64 @@ impl RelayCore {
                 stats.v2_hello.fetch_add(1, Ordering::Relaxed);
 
                 let Some(room) = self.rooms.get_mut(&device_id) else {
+                    stats.log_throttled(
+                        "INFO",
+                        "room",
+                        &device_id,
+                        "viewer_no_room",
+                        now_ms,
+                        |n| {
+                            format!(
+                                "檢視器 tag={} 請求房間 {} 失敗：房間從未註冊（來源 {}）{}",
+                                tag,
+                                device_id,
+                                src,
+                                suppressed_suffix(n)
+                            )
+                        },
+                    );
                     push_safe(out, src, b"QO".to_vec(), stats);
                     return;
                 };
                 let Some(host) = room.host.as_ref() else {
+                    stats.log_throttled(
+                        "INFO",
+                        "room",
+                        &device_id,
+                        "viewer_no_host",
+                        now_ms,
+                        |n| {
+                            format!(
+                                "檢視器 tag={} 請求房間 {} 失敗：房間沒有主機紀錄（來源 {}）{}",
+                                tag,
+                                device_id,
+                                src,
+                                suppressed_suffix(n)
+                            )
+                        },
+                    );
                     push_safe(out, src, b"QO".to_vec(), stats);
                     return;
                 };
                 if now_ms.saturating_sub(host.ts) > HOST_TTL_MS {
+                    let idle_secs = now_ms.saturating_sub(host.ts) / 1000;
+                    stats.log_throttled(
+                        "INFO",
+                        "room",
+                        &device_id,
+                        "viewer_stale_host",
+                        now_ms,
+                        |n| {
+                            format!(
+                                "檢視器 tag={} 請求房間 {} 失敗：主機心跳已過期 {} 秒（來源 {}）{}",
+                                tag,
+                                device_id,
+                                idle_secs,
+                                src,
+                                suppressed_suffix(n)
+                            )
+                        },
+                    );
                     push_safe(out, src, b"QO".to_vec(), stats);
                     return;
                 }
@@ -1152,6 +1357,114 @@ mod tests {
             );
         }
         assert!(core.ip_new_reg.len() <= MAX_IP_NEW_REG_TRACKED);
+    }
+
+    #[test]
+    fn viewer_qo_logs_once_per_throttle_window() {
+        let stats = RelayStats::new();
+        let mut core = RelayCore::new(ProtocolLimits::default());
+        let mut out = Vec::new();
+        let now = 1_700_000_000_000u64;
+
+        let mut vhello = b"Rv482917".to_vec();
+        vhello.extend_from_slice(&101u16.to_le_bytes());
+
+        core.handle_packet(&vhello, sa(5001), now, &stats, &mut out);
+        assert_eq!(out[0].data, b"QO");
+        assert_eq!(
+            stats
+                .recent_logs(10)
+                .iter()
+                .filter(|l| l.message.contains("房間從未註冊"))
+                .count(),
+            1
+        );
+
+        // Within 60s: throttled, no new line.
+        core.handle_packet(&vhello, sa(5001), now + 1_000, &stats, &mut out);
+        assert_eq!(
+            stats
+                .recent_logs(20)
+                .iter()
+                .filter(|l| l.message.contains("房間從未註冊"))
+                .count(),
+            1
+        );
+
+        // After the window: logged again with the suppressed count.
+        core.handle_packet(&vhello, sa(5001), now + 62_000, &stats, &mut out);
+        let logs = stats.recent_logs(20);
+        let last = logs
+            .iter()
+            .rev()
+            .find(|l| l.message.contains("房間從未註冊"))
+            .unwrap();
+        assert!(last.message.contains("期間另有 1 次"));
+    }
+
+    #[test]
+    fn host_offline_logged_exactly_once() {
+        let stats = RelayStats::new();
+        let mut core = RelayCore::new(ProtocolLimits::default());
+        let mut out = Vec::new();
+        let now = 1_700_000_000_000u64;
+
+        let mut hhello = b"Rh482917".to_vec();
+        hhello.extend_from_slice(&[0xAAu8; 16]);
+        hhello.extend_from_slice(b"192.168.1.10:5000");
+        core.handle_packet(&hhello, sa(4001), now, &stats, &mut out);
+        assert_eq!(&out[0].data[..2], b"QK");
+
+        // Past HOST_TTL_MS but before the room is dropped (TTL * 2).
+        core.cleanup_stale(now + 13_000, &stats);
+        core.cleanup_stale(now + 14_000, &stats);
+        // Room gets removed here; the offline event must not be emitted again.
+        core.cleanup_stale(now + 25_000, &stats);
+
+        let offline: Vec<_> = stats
+            .recent_logs(50)
+            .into_iter()
+            .filter(|l| l.message.contains("離線"))
+            .collect();
+        assert_eq!(offline.len(), 1);
+        assert!(offline[0].message.contains("482917"));
+        assert!(offline[0].message.contains("最後位址"));
+    }
+
+    #[test]
+    fn heartbeat_qn_reasons_are_logged() {
+        let stats = RelayStats::new();
+        let mut core = RelayCore::new(ProtocolLimits::default());
+        let mut out = Vec::new();
+        let now = 1_700_000_000_000u64;
+
+        let nonce = [0x42u8; 8];
+        let mut ra = b"Ra482917".to_vec();
+        ra.extend_from_slice(&nonce);
+        ra.extend_from_slice(&[0x11u8; 16]);
+
+        // No owner record -> QN + "歸屬已過期或不存在".
+        core.handle_packet(&ra, sa(4001), now, &stats, &mut out);
+        assert_eq!(out[0].data, b"QN");
+        assert!(stats
+            .recent_logs(10)
+            .iter()
+            .any(|l| l.message.contains("歸屬已過期或不存在")));
+
+        // Owner exists but no room -> QN + "尚未建立房間".
+        let mut hhello = b"Rh482917".to_vec();
+        hhello.extend_from_slice(&[0xAAu8; 16]);
+        core.handle_packet(&hhello, sa(4001), now, &stats, &mut out);
+        core.kick_room("482917");
+        let mut ra2 = b"Ra482917".to_vec();
+        ra2.extend_from_slice(&nonce);
+        ra2.extend_from_slice(&[0x11u8; 16]);
+        core.handle_packet(&ra2, sa(4001), now + 100, &stats, &mut out);
+        assert_eq!(out[0].data, b"QN");
+        assert!(stats
+            .recent_logs(10)
+            .iter()
+            .any(|l| l.message.contains("尚未建立房間")));
     }
 
     #[test]

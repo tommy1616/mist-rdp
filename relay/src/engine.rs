@@ -225,7 +225,7 @@ impl RelayEngine {
                     _ = cleanup_tick.tick() => {
                         let now = now_epoch_ms();
                         let mut guard = core.lock().unwrap_or_else(|e| e.into_inner());
-                        let _ = guard.cleanup_stale(now);
+                        let _ = guard.cleanup_stale(now, &stats);
                     }
                 }
             }
