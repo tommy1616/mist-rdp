@@ -1186,14 +1186,22 @@ pub async fn shim_host_v2(
                             let tag = u16::from_le_bytes([b[2], b[3]]);
                             if tag != 0 {
                                 let mut g = state_r.lock().unwrap();
-                                if let Some(slot) = g.slots.get_mut(&tag) {
-                                    let now = Instant::now();
-                                    slot.direct = Some((from, now));
-                                    slot.last_seen = now;
-                                    if slot.real_ip.is_none() {
-                                        slot.real_ip = Some(from.ip());
+                                // Only an ack (K,1) proves our probes reach this viewer; a bare
+                                // K,0 shows one direction only, and switching QUIC replies to an
+                                // unproven path silently black-holes the handshake.
+                                if ack != 0 {
+                                    if let Some(slot) = g.slots.get_mut(&tag) {
+                                        let now = Instant::now();
+                                        if slot.direct.map(|x| x.0 != from).unwrap_or(true) {
+                                            eprintln!("[shim-host] direct path up: tag={tag} {from}");
+                                        }
+                                        slot.direct = Some((from, now));
+                                        slot.last_seen = now;
+                                        if slot.real_ip.is_none() {
+                                            slot.real_ip = Some(from.ip());
+                                        }
+                                        status_inner.lock().unwrap().direct = Some((from, now));
                                     }
-                                    status_inner.lock().unwrap().direct = Some((from, now));
                                 }
                                 if ack == 0 {
                                     let _ = ext_r.try_send_to(&[b'K', 1, b[2], b[3]], from);
@@ -1439,13 +1447,16 @@ pub async fn shim_viewer_v2_any(
                             b'K' if n >= 4 => {
                                 let rtag = u16::from_le_bytes([b[2], b[3]]);
                                 if rtag == tag {
-                                    let first = s.direct.map(|x| x.0 != from).unwrap_or(true);
-                                    if first {
-                                        eprintln!("[shim-v2] direct path up: {from}");
+                                    // Only K,1 proves the host receives our probes (see host shim).
+                                    if b[1] != 0 {
+                                        let first = s.direct.map(|x| x.0 != from).unwrap_or(true);
+                                        if first {
+                                            eprintln!("[shim-v2] direct path up: {from}");
+                                        }
+                                        let now = Instant::now();
+                                        s.direct = Some((from, now));
+                                        status_inner.lock().unwrap().direct = Some((from, now));
                                     }
-                                    let now = Instant::now();
-                                    s.direct = Some((from, now));
-                                    status_inner.lock().unwrap().direct = Some((from, now));
                                     if b[1] == 0 {
                                         let _ = ext.try_send_to(&[b'K', 1, tb[0], tb[1]], from);
                                     }
