@@ -108,10 +108,13 @@ pub fn wake_display_nudge() {
 
 /// Move cursor to normalized primary-monitor coordinates (`0..=65535`).
 pub fn inject_mouse_move(norm_x: i32, norm_y: i32) {
+    send_inputs(&[primary_mouse_move(norm_x, norm_y)]);
+}
+
+fn primary_mouse_move(norm_x: i32, norm_y: i32) -> INPUT {
     let x = norm_x.clamp(0, 65535);
     let y = norm_y.clamp(0, 65535);
-    let inp = mouse_input(x, y, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE);
-    send_inputs(&[inp]);
+    mouse_input(x, y, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE)
 }
 
 /// Map normalized `(0..=65535)` monitor-local coordinates onto a specific monitor rectangle
@@ -140,10 +143,13 @@ pub fn map_norm_to_virtual_desktop(
 /// Move cursor accurately inside a specific captured monitor rectangle (essential for MistVDD
 /// multi-monitor / extended virtual display sessions).
 pub fn inject_mouse_move_in_rect(norm_x: i32, norm_y: i32, rect: (i32, i32, i32, i32)) {
+    send_inputs(&[mouse_move_in_rect(norm_x, norm_y, rect)]);
+}
+
+fn mouse_move_in_rect(norm_x: i32, norm_y: i32, rect: (i32, i32, i32, i32)) -> INPUT {
     let (left, top, right, bottom) = rect;
     if right <= left || bottom <= top {
-        inject_mouse_move(norm_x, norm_y);
-        return;
+        return primary_mouse_move(norm_x, norm_y);
     }
     let (vx, vy, vw, vh) = unsafe {
         (
@@ -154,21 +160,25 @@ pub fn inject_mouse_move_in_rect(norm_x: i32, norm_y: i32, rect: (i32, i32, i32,
         )
     };
     if vw <= 0 || vh <= 0 {
-        inject_mouse_move(norm_x, norm_y);
-        return;
+        return primary_mouse_move(norm_x, norm_y);
     }
     let (abs_x, abs_y) = map_norm_to_virtual_desktop(norm_x, norm_y, rect, (vx, vy, vw, vh));
-    let inp = mouse_input(
+    mouse_input(
         abs_x,
         abs_y,
         0,
         MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-    );
-    send_inputs(&[inp]);
+    )
 }
 
 /// Inject mouse button transition (`0` left, `1` right, `2` middle, `3` X1, `4` X2).
 pub fn inject_mouse_button(button: i32, down: bool) {
+    if let Some(input) = mouse_button_input(button, down) {
+        send_inputs(&[input]);
+    }
+}
+
+fn mouse_button_input(button: i32, down: bool) -> Option<INPUT> {
     let (flags, data) = match (button, down) {
         (0, true) => (MOUSEEVENTF_LEFTDOWN, 0),
         (0, false) => (MOUSEEVENTF_LEFTUP, 0),
@@ -180,9 +190,9 @@ pub fn inject_mouse_button(button: i32, down: bool) {
         (3, false) => (MOUSEEVENTF_XUP, 1),
         (4, true) => (MOUSEEVENTF_XDOWN, 2),
         (4, false) => (MOUSEEVENTF_XUP, 2),
-        _ => return,
+        _ => return None,
     };
-    send_inputs(&[mouse_input(0, 0, data, flags)]);
+    Some(mouse_input(0, 0, data, flags))
 }
 
 /// Inject vertical (`delta_y`) and/or horizontal (`delta_x`) mouse wheel deltas (120 = 1 notch).
@@ -310,6 +320,7 @@ pub enum InputCmd {
     MouseButton {
         button: i32,
         down: bool,
+        point: Option<(i32, i32, (i32, i32, i32, i32))>,
     },
     MouseWheel {
         delta_y: i32,
@@ -357,8 +368,14 @@ impl InputInjector {
                         InputCmd::MouseMoveInRect { norm_x, norm_y, rect } => {
                             inject_mouse_move_in_rect(norm_x, norm_y, rect);
                         }
-                        InputCmd::MouseButton { button, down } => {
-                            inject_mouse_button(button, down);
+                        InputCmd::MouseButton { button, down, point } => {
+                            if let Some((x, y, rect)) = point {
+                                if let Some(click) = mouse_button_input(button, down) {
+                                    send_inputs(&[mouse_move_in_rect(x, y, rect), click]);
+                                }
+                            } else {
+                                inject_mouse_button(button, down);
+                            }
                         }
                         InputCmd::MouseWheel { delta_y, delta_x } => {
                             inject_mouse_wheel(delta_y, delta_x);

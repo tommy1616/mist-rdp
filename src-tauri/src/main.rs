@@ -61,6 +61,8 @@ fn app_security_idle(state: State<'_, AppState>, minutes: u16) -> Result<app_sec
 fn app_lock(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<app_security::AppSecurityStatus, String> {
     let status = state.security.lock().map_err(|e| e.to_string())?.lock().map_err(|e| format!("{e:#}"))?;
     mist_bridge::set_embed_suppressed(&app, true);
+    state.rdp.set_active_session(None);
+    mist_bridge::stop_detached_viewers();
     Ok(status)
 }
 

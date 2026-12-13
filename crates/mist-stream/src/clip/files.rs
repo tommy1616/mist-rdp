@@ -437,17 +437,32 @@ pub trait FileFetcher: Send + Sync {
 /// QUIC-backed on-demand file fetcher using a tokio runtime handle and live `quinn::Connection`.
 #[derive(Clone)]
 pub struct QuicFileFetcher {
+    access: Option<super::ClipAccess>,
     conn: quinn::Connection,
     rt: tokio::runtime::Handle,
 }
 
 impl QuicFileFetcher {
     pub fn new(conn: quinn::Connection, rt: tokio::runtime::Handle) -> Self {
-        Self { conn, rt }
+        Self { conn, rt, access: None }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn with_access(mut self, access: super::ClipAccess) -> Self {
+        self.access = Some(access);
+        self
     }
 }
 
+fn check_access(access: &Option<super::ClipAccess>) -> Result<()> {
+    if access.as_ref().is_some_and(|policy| policy.is_paused()) {
+        anyhow::bail!("clipboard is no longer active");
+    }
+    Ok(())
+}
+
 struct QuicStreamReader {
+    access: Option<super::ClipAccess>,
     total_size: u64,
     rx: std::sync::mpsc::Receiver<Result<Vec<u8>>>,
     cur: Vec<u8>,
@@ -473,7 +488,9 @@ impl FileStreamReader for QuicStreamReader {
             return Ok(0);
         }
         while self.cur_pos >= self.cur.len() {
-            match self.rx.recv() {
+            check_access(&self.access)?;
+            match self.rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                 Ok(Ok(chunk)) => {
                     if chunk.is_empty() {
                         return Ok(0);
@@ -485,6 +502,7 @@ impl FileStreamReader for QuicStreamReader {
                 Err(_) => return Ok(0),
             }
         }
+        check_access(&self.access)?;
         let avail = self.cur.len() - self.cur_pos;
         let take = avail.min(dst.len());
         dst[..take].copy_from_slice(&self.cur[self.cur_pos..self.cur_pos + take]);
@@ -495,6 +513,8 @@ impl FileStreamReader for QuicStreamReader {
 
 impl FileFetcher for QuicFileFetcher {
     fn open_file(&self, offer_id: u64, file_index: u32, offset: u64) -> Result<Box<dyn FileStreamReader>> {
+        check_access(&self.access)?;
+        let access = self.access.clone();
         let conn = self.conn.clone();
         let (hdr_tx, hdr_rx) = std::sync::mpsc::sync_channel::<Result<u64>>(1);
         // Bounded channel provides natural backpressure so huge files never blow up RAM.
@@ -502,7 +522,10 @@ impl FileFetcher for QuicFileFetcher {
         let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
 
         self.rt.spawn(async move {
-            let opened = conn.open_bi().await;
+            let opened = tokio::select! {
+                _ = &mut cancel_rx => return,
+                result = conn.open_bi() => result,
+            };
             let (mut send, mut recv) = match opened {
                 Ok(pair) => pair,
                 Err(e) => {
@@ -510,6 +533,10 @@ impl FileFetcher for QuicFileFetcher {
                     return;
                 }
             };
+            if let Err(e) = check_access(&access) {
+                let _ = hdr_tx.send(Err(e));
+                return;
+            }
             let mut req = [0u8; 21];
             req[0] = BI_FILE_FETCH;
             req[1..9].copy_from_slice(&offer_id.to_le_bytes());
@@ -522,7 +549,11 @@ impl FileFetcher for QuicFileFetcher {
             let _ = send.finish();
 
             let mut hdr = [0u8; 9];
-            if let Err(e) = recv.read_exact(&mut hdr).await {
+            let header = tokio::select! {
+                _ = &mut cancel_rx => return,
+                result = recv.read_exact(&mut hdr) => result,
+            };
+            if let Err(e) = header {
                 let _ = hdr_tx.send(Err(anyhow!("read file resp hdr failed: {e}")));
                 return;
             }
@@ -535,6 +566,10 @@ impl FileFetcher for QuicFileFetcher {
 
             let mut buf = vec![0u8; CHUNK_SIZE];
             loop {
+                if let Err(e) = check_access(&access) {
+                    let _ = chunk_tx.send(Err(e));
+                    return;
+                }
                 tokio::select! {
                     _ = &mut cancel_rx => {
                         let _ = recv.stop(0u32.into());
@@ -562,8 +597,21 @@ impl FileFetcher for QuicFileFetcher {
             }
         });
 
-        let total_size = hdr_rx.recv().map_err(|_| anyhow!("file fetch worker dropped"))??;
+        let start = std::time::Instant::now();
+        let total_size = loop {
+            check_access(&self.access)?;
+            if start.elapsed() >= std::time::Duration::from_secs(30) {
+                anyhow::bail!("file fetch header timeout");
+            }
+            match hdr_rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                Ok(size) => break size?,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(_) => anyhow::bail!("file fetch worker dropped"),
+            }
+        };
+        check_access(&self.access)?;
         Ok(Box::new(QuicStreamReader {
+            access: self.access.clone(),
             total_size,
             rx: chunk_rx,
             cur: Vec::new(),
@@ -571,6 +619,25 @@ impl FileFetcher for QuicFileFetcher {
             cancel_tx: Some(cancel_tx),
         }))
     }
+}
+
+#[test]
+fn delayed_fetch_observes_focus_loss_even_with_buffered_data() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let active = std::sync::Arc::new(AtomicBool::new(true));
+    let access = super::ClipAccess {
+        paused: std::sync::Arc::new(AtomicBool::new(false)),
+        viewer_active: Some(active.clone()),
+        #[cfg(windows)]
+        foreground_group: None,
+    };
+    let mut stream = QuicStreamReader {
+        access: Some(access), total_size: 2, rx: std::sync::mpsc::channel().1,
+        cur: vec![1, 2], cur_pos: 0, cancel_tx: None,
+    };
+    assert_eq!(stream.read_some(&mut [0]).unwrap(), 1);
+    active.store(false, Ordering::Release);
+    assert!(stream.read_some(&mut [0]).is_err());
 }
 
 #[cfg(test)]

@@ -609,6 +609,11 @@ impl ISequentialStream_Impl for LazyFileStream_Impl {
             let res = st.reader.as_mut().unwrap().read_some(&mut dst[total..]);
             match res {
                 Ok(0) => {
+                    if st.pos < self.size {
+                        st.reader = None;
+                        if !pcbread.is_null() { unsafe { *pcbread = total as u32; } }
+                        return windows::Win32::Foundation::E_FAIL;
+                    }
                     st.eof = true;
                     break;
                 }
@@ -617,10 +622,10 @@ impl ISequentialStream_Impl for LazyFileStream_Impl {
                     st.pos += n as u64;
                 }
                 Err(_) => {
-                    if total == 0 {
-                        return windows::Win32::Foundation::E_FAIL;
-                    }
-                    break;
+                    // S_FALSE is a normal EOF to Explorer, even after a partial read.
+                    st.reader = None;
+                    if !pcbread.is_null() { unsafe { *pcbread = total as u32; } }
+                    return windows::Win32::Foundation::E_FAIL;
                 }
             }
         }
@@ -907,6 +912,34 @@ impl IDataObject_Impl for RemoteFilesDataObject_Impl {
 mod tests {
     use super::*;
     use crate::clip::files::FileEntry;
+
+    struct Interrupted(bool);
+
+    impl FileFetcher for Interrupted {
+        fn open_file(&self, _: u64, _: u32, _: u64) -> Result<Box<dyn FileStreamReader>> {
+            Ok(Box::new(Interrupted(false)))
+        }
+    }
+
+    impl FileStreamReader for Interrupted {
+        fn total_size(&self) -> u64 { 2 }
+        fn read_some(&mut self, dst: &mut [u8]) -> Result<usize> {
+            if self.0 { bail!("cancelled"); }
+            self.0 = true;
+            dst[0] = 1;
+            Ok(1)
+        }
+    }
+
+    #[test]
+    fn interrupted_paste_is_not_a_successful_short_read() {
+        let stream: IStream = LazyFileStream::new(1, 0, 2, Arc::new(Interrupted(false))).into();
+        let mut buf = [0u8; 2];
+        let mut n = 0;
+        let hr = unsafe { stream.Read(buf.as_mut_ptr().cast(), 2, Some(&mut n)) };
+        assert!(hr.is_err());
+        assert_eq!(n, 1);
+    }
 
     struct UnusedFetcher;
 

@@ -75,6 +75,9 @@ function wireAppSecurity() {
       updateAppSecurity(await invoke('app_unlock',{password}));
       setModalOpenFlag(false);
       await loadWorkspace();
+      if (state.sessions.has(state.activeTabId)) {
+        await invoke('set_active_rdp_tab', {sessionId: state.activeTabId});
+      }
       if (!$('viewVaultGate').classList.contains('hidden')) $('gatePwd').focus();
     } catch (error) {
       $('appUnlockFeedback').textContent = String(error);

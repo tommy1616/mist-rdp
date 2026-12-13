@@ -76,6 +76,7 @@ fn default_cliprdr_temp_dir() -> String {
 #[cfg(windows)]
 #[derive(Debug)]
 struct LoggingCliprdrBackend {
+    proxy: SessionClipboardProxy,
     inner: Box<dyn ironrdp_cliprdr::backend::CliprdrBackend>,
     gate: Arc<WinClipGate>,
     temp_dir: String,
@@ -117,16 +118,30 @@ impl ironrdp_cliprdr::backend::CliprdrBackend for LoggingCliprdrBackend {
         self.inner.on_process_negotiated_capabilities(capabilities)
     }
     fn on_remote_copy(&mut self, available_formats: &[ironrdp_cliprdr::pdu::ClipboardFormat]) {
+        if !self.gate.is_active() {
+            return;
+        }
         info!(count = available_formats.len(), "CLIPRDR backend: server copied (format list)");
         self.inner.on_remote_copy(available_formats)
     }
     fn on_format_data_request(&mut self, request: ironrdp_cliprdr::pdu::FormatDataRequest) {
+        if !self.gate.is_active() {
+            self.proxy.send_clipboard_message(ClipboardMessage::SendFormatData(ironrdp_cliprdr::pdu::OwnedFormatDataResponse::new_error()));
+            return;
+        }
         self.inner.on_format_data_request(request)
     }
     fn on_format_data_response(&mut self, response: ironrdp_cliprdr::pdu::FormatDataResponse<'_>) {
+        if !self.gate.is_active() {
+            return;
+        }
         self.inner.on_format_data_response(response)
     }
     fn on_file_contents_request(&mut self, request: ironrdp_cliprdr::pdu::FileContentsRequest) {
+        if !self.gate.is_active() {
+            self.proxy.send_clipboard_message(ClipboardMessage::SendFileContentsResponse(ironrdp_cliprdr::pdu::FileContentsResponse::new_error(request.stream_id)));
+            return;
+        }
         if request.flags.contains(ironrdp_cliprdr::pdu::FileContentsFlags::SIZE) {
             info!(
                 stream_id = request.stream_id,
@@ -146,6 +161,10 @@ impl ironrdp_cliprdr::backend::CliprdrBackend for LoggingCliprdrBackend {
         self.inner.on_file_contents_request(request)
     }
     fn on_file_contents_response(&mut self, response: ironrdp_cliprdr::pdu::FileContentsResponse<'_>) {
+        if !self.gate.is_active() {
+            self.inner.on_file_contents_response(ironrdp_cliprdr::pdu::FileContentsResponse::new_error(response.stream_id()));
+            return;
+        }
         if response.is_error() {
             warn!(
                 stream_id = response.stream_id(),
@@ -173,6 +192,9 @@ impl ironrdp_cliprdr::backend::CliprdrBackend for LoggingCliprdrBackend {
         files: &[ironrdp_cliprdr::pdu::FileDescriptor],
         clip_data_id: Option<u32>,
     ) {
+        if !self.gate.is_active() {
+            return;
+        }
         info!(count = files.len(), clip_data_id = ?clip_data_id, "CLIPRDR backend: server file list");
         self.inner.on_remote_file_list(files, clip_data_id)
     }
@@ -251,8 +273,11 @@ impl WinClipGate {
         if owner_is_self_process {
             return false;
         }
-        let active = self.active_gen.load(Ordering::Acquire);
-        active == 0 || active == self.session_gen
+        self.is_active()
+    }
+
+    fn is_active(&self) -> bool {
+        self.active_gen.load(Ordering::Acquire) == self.session_gen
     }
 }
 
@@ -418,7 +443,7 @@ fn spawn_win_clipboard(
             }
 
             let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
-            match ironrdp_cliprdr_native::WinClipboard::with_file_transfer(proxy, true) {
+            match ironrdp_cliprdr_native::WinClipboard::with_file_transfer(proxy.clone(), true) {
                 Ok(win_cb) => {
                     let gate_for_backend = gate.clone();
                     let patched = patch_win_clipboard_always_listen(tid, gate);
@@ -430,6 +455,7 @@ fn spawn_win_clipboard(
                     let temp_dir = default_cliprdr_temp_dir();
                     let backend: Box<dyn ironrdp_cliprdr::backend::CliprdrBackend> =
                         Box::new(LoggingCliprdrBackend {
+                            proxy,
                             inner: win_cb.backend_factory().build_cliprdr_backend(),
                             gate: gate_for_backend,
                             temp_dir,
@@ -697,6 +723,7 @@ fn normalize_desktop_scale(scale: u32) -> u32 {
 pub enum SessionInput {
     FastPath(Vec<FastPathInputEvent>),
     Clipboard(ClipboardMessage),
+    CancelPaste,
     Resize { width: u16, height: u16, scale: u32 },
     Disconnect,
 }
@@ -729,6 +756,7 @@ struct SessionHandle {
 #[derive(Clone)]
 pub struct RdpManager {
     sessions: Arc<Mutex<HashMap<String, SessionHandle>>>,
+    selected_tab: Arc<Mutex<Option<String>>>,
     active_clip_gen: Arc<AtomicU64>,
     hub: StreamHub,
     rt: TokioHandle,
@@ -910,6 +938,7 @@ impl RdpManager {
     pub fn new(hub: StreamHub, rt: TokioHandle) -> Self {
         let manager = Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            selected_tab: Arc::new(Mutex::new(None)),
             active_clip_gen: Arc::new(AtomicU64::new(0)),
             hub,
             rt,
@@ -960,13 +989,27 @@ impl RdpManager {
     }
 
     pub fn set_active_session(&self, session_id: Option<&str>) {
-        let Some(sid) = session_id else {
-            return;
-        };
-        if let Ok(map) = self.sessions.lock() {
-            if let Some(h) = map.get(sid) {
-                self.active_clip_gen.store(h.generation, Ordering::Release);
+        let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        // Always lock sessions before selected_tab, including during registration.
+        let mut selected = self.selected_tab.lock().unwrap_or_else(|e| e.into_inner());
+        let generation = session_id.and_then(|sid| map.get(sid)).map_or(0, |h| h.generation);
+        #[cfg(target_os = "macos")]
+        let _publication = crate::mac_clipboard::publication_guard();
+        let old = self.active_clip_gen.swap(generation, Ordering::AcqRel);
+        if old != generation {
+            if let Some(previous) = selected.as_ref().and_then(|sid| map.get(sid)) {
+                let _ = previous.tx.send(SessionInput::CancelPaste);
             }
+        }
+        *selected = session_id.map(str::to_owned);
+    }
+
+    fn register_clipboard(&self, sid: &str, generation: u64) {
+        let selected = self.selected_tab.lock().unwrap_or_else(|e| e.into_inner());
+        if selected.as_deref() == Some(sid) {
+            #[cfg(target_os = "macos")]
+            let _publication = crate::mac_clipboard::publication_guard();
+            self.active_clip_gen.store(generation, Ordering::Release);
         }
     }
 
@@ -987,9 +1030,8 @@ impl RdpManager {
                     audio_enabled: audio_enabled.clone(),
                 },
             );
+            self.register_clipboard(&sid, generation);
         }
-
-        self.active_clip_gen.store(generation, Ordering::Release);
 
         let hub = self.hub.clone();
         let sessions = self.sessions.clone();
@@ -1079,8 +1121,9 @@ impl RdpManager {
                 if map.get(&sid).is_some_and(|h| h.generation == generation) {
                     map.remove(&sid);
                     if active_clip_gen.load(Ordering::Acquire) == generation {
-                        let fallback = map.values().next().map_or(0, |h| h.generation);
-                        active_clip_gen.store(fallback, Ordering::Release);
+                        #[cfg(target_os = "macos")]
+                        let _publication = crate::mac_clipboard::publication_guard();
+                        active_clip_gen.store(0, Ordering::Release);
                     }
                 }
             }
@@ -1094,8 +1137,9 @@ impl RdpManager {
             if let Some(handle) = map.remove(session_id) {
                 let _ = handle.tx.send(SessionInput::Disconnect);
                 if self.active_clip_gen.load(Ordering::Acquire) == handle.generation {
-                    let fallback = map.values().next().map_or(0, |h| h.generation);
-                    self.active_clip_gen.store(fallback, Ordering::Release);
+                    #[cfg(target_os = "macos")]
+                    let _publication = crate::mac_clipboard::publication_guard();
+                    self.active_clip_gen.store(0, Ordering::Release);
                 }
             }
         }
@@ -1524,7 +1568,7 @@ async fn run_session(
         }
         #[cfg(target_os = "macos")]
         {
-            let (backend, guard) = crate::mac_clipboard::spawn_mac_clipboard(proxy);
+            let (backend, guard) = crate::mac_clipboard::spawn_mac_clipboard(session_gen, active_clip_gen.clone(), proxy);
             connector.attach_static_channel(ironrdp_cliprdr::Cliprdr::new(backend));
             _mac_clip_guard = Some(guard);
         }
@@ -1764,7 +1808,37 @@ async fn run_session(
                                     }
                                     break 'outer;
                                 }
+                                SessionInput::CancelPaste => {
+                                    if let Some(clip) = active_stage.get_svc_processor_mut::<ironrdp_cliprdr::CliprdrClient>() {
+                                        #[cfg(target_os = "macos")]
+                                        if let Some(mac) = clip.downcast_backend_mut::<crate::mac_clipboard::MacClipboardBackend>() {
+                                            mac.cancel_download();
+                                        }
+                                        clip.cancel_file_requests();
+                                    }
+                                }
                                 SessionInput::Clipboard(cb_msg) => {
+                                    // Recheck at dequeue: focus can change while native clipboard work runs.
+                                    let cb_msg = if active_clip_gen.load(Ordering::Acquire) == session_gen {
+                                        cb_msg
+                                    } else {
+                                        use ironrdp_cliprdr::pdu::{FileContentsResponse, OwnedFormatDataResponse};
+                                        match cb_msg {
+                                            ClipboardMessage::SendInitiateCopy(_) | ClipboardMessage::SendInitiateFileCopy(_) =>
+                                                ClipboardMessage::SendInitiateCopy(Vec::new()),
+                                            ClipboardMessage::SendFormatData(_) =>
+                                                ClipboardMessage::SendFormatData(OwnedFormatDataResponse::new_error()),
+                                            ClipboardMessage::SendFileContentsRequest(req) => {
+                                                if let Some(clip) = active_stage.get_svc_processor_mut::<ironrdp_cliprdr::CliprdrClient>() {
+                                                    clip.reject_file_request(req.stream_id);
+                                                }
+                                                continue;
+                                            }
+                                            ClipboardMessage::SendFileContentsResponse(resp) =>
+                                                ClipboardMessage::SendFileContentsResponse(FileContentsResponse::new_error(resp.stream_id())),
+                                            _ => continue,
+                                        }
+                                    };
                                     if let Some(cliprdr) = active_stage.get_svc_processor_mut::<ironrdp_cliprdr::CliprdrClient>() {
                                         let kind = match &cb_msg {
                                             ClipboardMessage::SendInitiateCopy(f) if f.is_empty() => "SendInitiateCopy(empty)",
@@ -2533,6 +2607,9 @@ mod tests {
         assert!(!tab2.should_forward_clipboard_update(true));
 
         // 5) Switching active tab to tab2 hands host->remote forwarding cleanly to tab2
+        active.store(0, Ordering::Release);
+        assert!(!tab1.should_forward_clipboard_update(false));
+        assert!(!tab2.should_forward_clipboard_update(false));
         active.store(2, Ordering::Release);
         assert!(!tab1.should_forward_clipboard_update(false));
         assert!(tab2.should_forward_clipboard_update(false));
@@ -2792,6 +2869,26 @@ mod tests {
         assert!(matches!(got[0][0], FastPathInputEvent::KeyboardEvent(f, 0x1E) if !f.contains(KeyboardFlags::RELEASE)));
         assert!(matches!(got[1][0], FastPathInputEvent::KeyboardEvent(f, 0x1E) if f.contains(KeyboardFlags::RELEASE)));
         assert!(matches!(got[2][0], FastPathInputEvent::UnicodeKeyboardEvent(_, 0x41)));
+    }
+
+    #[test]
+    fn late_registration_does_not_steal_clipboard() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let hub = rt.block_on(StreamHub::start()).unwrap();
+        let mgr = RdpManager::new(hub, rt.handle().clone());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        mgr.set_active_session(Some("B"));
+        {
+            let mut map = mgr.sessions.lock().unwrap();
+            map.insert("B".into(), SessionHandle { generation: 2, tx, audio_enabled: Arc::new(AtomicBool::new(true)) });
+            mgr.register_clipboard("B", 2);
+            mgr.register_clipboard("A", 1);
+        }
+        assert_eq!(mgr.active_clip_gen.load(Ordering::Acquire), 2);
+        mgr.set_active_session(None);
+        assert!(matches!(rx.try_recv(), Ok(SessionInput::CancelPaste)));
+        mgr.register_clipboard("B", 3);
+        assert_eq!(mgr.active_clip_gen.load(Ordering::Acquire), 0);
     }
 
     #[test]

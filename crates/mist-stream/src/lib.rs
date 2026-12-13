@@ -12,6 +12,7 @@ pub mod d3d11_render;
 pub mod mf_dec;
 pub mod host_config;
 pub mod net;
+mod viewer_session;
 #[cfg(windows)]
 pub mod nvenc;
 #[cfg(windows)]
@@ -20,6 +21,8 @@ pub mod nvenc_sys;
 
 #[cfg(target_os = "macos")]
 pub mod mac_viewer;
+#[cfg(any(target_os = "macos", test))]
+mod mac_viewport;
 #[cfg(target_os = "macos")]
 pub mod vtdec;
 

@@ -439,9 +439,9 @@ pub fn render_mac_hud_xrgb(
     fh: usize,
     spec: &MacHudSpec,
     expanded: bool,
-) -> Vec<MacHudButton> {
+) -> Option<MacHudOverlay> {
     if fw < 160 || fh < 80 || frame.len() < fw * fh {
-        return Vec::new();
+        return None;
     }
     let scale = if fw >= 2200 { 2 } else { 1 };
     if !expanded {
@@ -460,7 +460,7 @@ pub fn render_mac_hud_xrgb(
             0x39C5BB,
             245,
         );
-        return Vec::new();
+        return None;
     }
 
     let (bx, by, bw, bh, buttons) = layout_mac_hud(fw, spec);
@@ -507,7 +507,22 @@ pub fn render_mac_hud_xrgb(
         draw_text_5x7(frame, fw, fh, tx, ty, scale, &b.label, b.fg);
     }
 
-    buttons
+    Some(MacHudOverlay {
+        bounds: (bx, by, bw, bh),
+        buttons,
+    })
+}
+
+pub struct MacHudOverlay {
+    bounds: (i32, i32, i32, i32),
+    pub buttons: Vec<MacHudButton>,
+}
+
+impl MacHudOverlay {
+    pub fn contains(&self, (x, y): (i32, i32)) -> bool {
+        let (left, top, width, height) = self.bounds;
+        (left..left + width).contains(&x) && (top..top + height).contains(&y)
+    }
 }
 
 #[cfg(test)]
@@ -558,7 +573,11 @@ mod tests {
             is_p2p: true,
         };
         let mut fb = vec![0u32; 1280 * 720];
-        let btns = render_mac_hud_xrgb(&mut fb, 1280, 720, &spec, true);
+        let hud = render_mac_hud_xrgb(&mut fb, 1280, 720, &spec, true).unwrap();
+        assert!(!hud.contains((0, 0)));
+        assert!(!hud.contains((1279, 12)));
+        assert!(hud.contains((640, 12)));
+        let btns = hud.buttons;
         assert!(btns.len() >= 6);
         let exit_btn = btns.iter().find(|b| b.action == MacHudAction::Disconnect).unwrap();
         assert_eq!(

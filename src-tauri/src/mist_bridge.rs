@@ -248,10 +248,14 @@ fn send_viewer_cmd(session_id: &str, cmd: &ViewerStdinCmd) -> Result<(), String>
 }
 
 /// Terminate any still-running `--mist-viewer` child processes when MistRDP exits.
-pub fn cleanup_active_viewers() {
+pub fn cleanup_active_viewers() { stop_viewers(false); }
+
+pub fn stop_detached_viewers() { stop_viewers(true); }
+
+fn stop_viewers(detached_only: bool) {
     let procs: Vec<Arc<ActiveViewerProc>> = {
         let mut g = active_viewers().lock().unwrap_or_else(|e| e.into_inner());
-        g.drain().map(|(_, p)| p).collect()
+        g.extract_if(|_, p| !detached_only || !p.embedded).map(|(_, p)| p).collect()
     };
     for p in procs {
         if let Ok(mut guard) = p.stdin.lock() {
@@ -1139,6 +1143,12 @@ pub fn mist_connect(
     let child_pid = child.id();
     {
         let mut g = active_viewers().lock().unwrap_or_else(|e| e.into_inner());
+        if state.security.lock().map(|s| s.status().locked).unwrap_or(true) {
+            drop(g);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("App locked".into());
+        }
         g.insert(
             session_id.clone(),
             Arc::new(ActiveViewerProc {
@@ -1159,6 +1169,7 @@ pub fn mist_connect(
     std::thread::Builder::new()
         .name("mist-viewer-watch".into())
         .spawn(move || {
+            let mut closed = false;
             if let Some(stdout) = child.stdout.take() {
                 let reader = BufReader::new(stdout);
                 for line in reader.lines().map_while(Result::ok) {
@@ -1167,6 +1178,7 @@ pub fn mist_connect(
                         continue;
                     }
                     if let Ok(status) = serde_json::from_str::<ViewerStatusEvent>(trimmed) {
+                        closed |= matches!(&status, ViewerStatusEvent::Closed { .. });
                         let _ = app.emit(
                             "mist-stream-event",
                             MistStreamUiEvent {
@@ -1182,7 +1194,16 @@ pub fn mist_connect(
             let _ = child.wait();
             {
                 let mut g = active_viewers().lock().unwrap_or_else(|e| e.into_inner());
-                g.remove(&sid_clone);
+                if g.remove(&sid_clone).is_none() && !closed {
+                    drop(g);
+                    // The lock handler can terminate a detached viewer before it emits Closed.
+                    let _ = app.emit("mist-stream-event", MistStreamUiEvent {
+                        session_id: sid_clone.clone(),
+                        target_display: target_disp_clone.clone(),
+                        label: label_clone.clone(),
+                        status: ViewerStatusEvent::Closed { reason: "viewer_closed".into() },
+                    });
+                }
             }
             {
                 let mut lay = embed_layout().lock().unwrap_or_else(|e| e.into_inner());

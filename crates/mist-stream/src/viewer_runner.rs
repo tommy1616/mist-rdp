@@ -86,6 +86,7 @@ const WM_APP_FRAME: u32 = WM_APP + 1;
 const WM_APP_CURSOR: u32 = WM_APP + 2;
 const WM_APP_STATUS: u32 = WM_APP + 3;
 const WM_APP_CLOSED: u32 = WM_APP + 4;
+const WM_APP_OFFLINE: u32 = WM_APP + 8;
 const WM_APP_CONNECTED: u32 = WM_APP + 5;
 const WM_APP_EMBED_SYNC: u32 = WM_APP + 6;
 const WM_APP_CLIPBOARD_FILES: u32 = WM_APP + 7;
@@ -291,7 +292,7 @@ struct SharedState {
     session_meta: Mutex<SessionMeta>,
     hud_telem: Mutex<(bool, String, f64, f64)>,
     host_offset_us: AtomicI64,
-    out_tx: mpsc::UnboundedSender<OutEvent>,
+    out_tx: crate::viewer_session::Input<OutEvent>,
     frames_decoded: AtomicU64,
     last_frame_us: AtomicU64,
     preferred_quality: AtomicI32,
@@ -299,6 +300,7 @@ struct SharedState {
     using_d3d11: AtomicBool,
     using_dxva: AtomicBool,
     using_444: AtomicBool,
+    clip_active: Arc<AtomicBool>,
     view_only: AtomicBool,
     stop: AtomicBool,
 }
@@ -324,6 +326,7 @@ struct UiContext {
     last_sent_resize: Option<(u32, u32)>,
     remote_ime: bool,
     saved_himc: HIMC,
+    held_buttons: [bool; 5],
     last_click: POINT,
     fullscreen: bool,
     saved_style: i32,
@@ -422,6 +425,15 @@ fn compute_video_rect(cw: i32, ch: i32, fw: usize, fh: usize) -> (i32, i32, i32,
     }
 }
 
+fn release_mouse_buttons(ctx: &mut UiContext) {
+    let now = ctx.shared.host_now_us();
+    for (button, held) in ctx.held_buttons.iter_mut().enumerate() {
+        if std::mem::take(held) {
+            let _ = ctx.shared.out_tx.send(OutEvent::Reliable(pack_ev(EV_BUTTON, now, button as i32, 0)));
+        }
+    }
+}
+
 fn map_client_mouse(ctx: &UiContext, lparam: LPARAM) -> Option<(i32, i32)> {
     let mut rc = RECT::default();
     unsafe {
@@ -433,8 +445,11 @@ fn map_client_mouse(ctx: &UiContext, lparam: LPARAM) -> Option<(i32, i32)> {
     let (vx, vy, vw, vh) = compute_video_rect(cw, ch, fw, fh);
     let mx = (lparam.0 & 0xFFFF) as i16 as i32;
     let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-    let nx = (((mx - vx) as f64 / vw.max(1) as f64).clamp(0.0, 1.0) * 65535.0).round() as i32;
-    let ny = (((my - vy) as f64 / vh.max(1) as f64).clamp(0.0, 1.0) * 65535.0).round() as i32;
+    if (mx < vx || my < vy || mx >= vx + vw || my >= vy + vh) && !ctx.held_buttons.contains(&true) {
+        return None;
+    }
+    let nx = (((mx - vx) as f64 / (vw - 1).max(1) as f64).clamp(0.0, 1.0) * 65535.0).round() as i32;
+    let ny = (((my - vy) as f64 / (vh - 1).max(1) as f64).clamp(0.0, 1.0) * 65535.0).round() as i32;
     Some((nx, ny))
 }
 
@@ -684,6 +699,7 @@ fn apply_embed_window_state(force_activate: bool) -> bool {
             EmbedWinAction::ShowAt { .. } => ctx.embed_visible_applied = true,
             EmbedWinAction::Noop => {}
         }
+        ctx.shared.clip_active.store(ctx.connected && ctx.embed_visible_applied, Ordering::Release);
         Some((ctx.hwnd, owner, action, was_visible, ctx.embed_visible_applied))
     })
     .flatten();
@@ -1375,9 +1391,21 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             refresh_window_title_and_hud();
             LRESULT(0)
         }
+        WM_APP_OFFLINE => {
+            with_ui_ctx_mut(|ctx| {
+                ctx.connected = false;
+                ctx.held_buttons.fill(false);
+                ctx.mapper.on_blur(ctx.shared.host_now_us());
+                ctx.last_sent_resize = None;
+            });
+            LRESULT(0)
+        }
         WM_APP_CONNECTED => {
             let (is_embedded, reveal) = with_ui_ctx_mut(|ctx| {
                 ctx.connected = true;
+                if ctx.embed_owner.is_none() {
+                    ctx.shared.clip_active.store(unsafe { GetForegroundWindow() } == hwnd, Ordering::Release);
+                }
                 let should_reveal = ctx.reveal_on_connect;
                 ctx.reveal_on_connect = false;
                 (ctx.embed_owner.is_some(), should_reveal)
@@ -1591,36 +1619,36 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 WM_XBUTTONUP => (if ((wparam.0 >> 16) & 0xFFFF) == 1 { 3 } else { 4 }, false),
                 _ => (0, false),
             };
-            let allowed = with_ui_ctx_mut(|ctx| {
-                if ctx.shared.view_only.load(Ordering::Relaxed) {
-                    return false;
+            let capture = with_ui_ctx_mut(|ctx| {
+                if !ctx.connected || ctx.shared.view_only.load(Ordering::Relaxed) {
+                    release_mouse_buttons(ctx);
+                    return Some(false);
                 }
+                let idx = btn as usize;
+                if ctx.held_buttons[idx] == down { return None; }
+                let point = map_client_mouse(ctx, lparam);
+                if down && point.is_none() { return None; }
+                let now = ctx.shared.host_now_us();
+                let button = pack_ev(EV_BUTTON, now, btn, i32::from(down));
+                let event = match point {
+                    Some((x, y)) => OutEvent::ReliableBatch(vec![pack_ev(EV_MOVE, now, x, y), button]),
+                    None => OutEvent::Reliable(button),
+                };
                 if down {
                     ctx.last_click = POINT {
                         x: (lparam.0 & 0xFFFF) as i16 as i32,
                         y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
                     };
                 }
-                if let Some((nx, ny)) = map_client_mouse(ctx, lparam) {
-                    let _ = ctx.shared.out_tx.send(OutEvent::Move(nx, ny));
-                }
-                let pkt = pack_ev(
-                    EV_BUTTON,
-                    ctx.shared.host_now_us(),
-                    btn,
-                    if down { 1 } else { 0 },
-                );
-                let _ = ctx.shared.out_tx.send(OutEvent::Reliable(pkt));
-                true
-            })
-            .unwrap_or(false);
-            if allowed {
-                unsafe {
-                    if down {
-                        SetCapture(hwnd);
-                    } else {
-                        let _ = ReleaseCapture();
-                    }
+                let sent = ctx.shared.out_tx.send(event).is_ok();
+                ctx.held_buttons[idx] = down && sent;
+                Some(ctx.held_buttons.contains(&true))
+            }).flatten();
+            unsafe {
+                match capture {
+                    Some(true) => { SetCapture(hwnd); }
+                    Some(false) => { let _ = ReleaseCapture(); }
+                    None => {}
                 }
             }
             LRESULT(0)
@@ -1694,13 +1722,30 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
         }
+        WM_SETFOCUS => {
+            with_ui_ctx_mut(|ctx| {
+                if ctx.embed_owner.is_none() {
+                    ctx.shared.clip_active.store(ctx.connected, Ordering::Release);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            with_ui_ctx_mut(release_mouse_buttons);
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_KILLFOCUS => {
-            let _ = with_ui_ctx_mut(|ctx| {
+            with_ui_ctx_mut(|ctx| {
+                release_mouse_buttons(ctx);
+                if ctx.embed_owner.is_none() {
+                    ctx.shared.clip_active.store(false, Ordering::Release);
+                }
                 let pkts = ctx.mapper.on_blur(ctx.shared.host_now_us());
                 if !pkts.is_empty() {
                     let _ = ctx.shared.out_tx.send(OutEvent::ReliableBatch(pkts));
                 }
             });
+            unsafe { let _ = ReleaseCapture(); }
             LRESULT(0)
         }
         WM_COMMAND => {
@@ -1736,6 +1781,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
 }
 
 struct DecodeStats {
+    connected: Option<(bool, ViewerStatusEvent)>,
+    recovery: crate::viewer_session::Recovery,
     last_id: u64,
     frames_total: u64,
     win_frames: u64,
@@ -1749,6 +1796,8 @@ struct DecodeStats {
 impl DecodeStats {
     fn new() -> Self {
         Self {
+            connected: None,
+            recovery: Default::default(),
             last_id: 0,
             frames_total: 0,
             win_frames: 0,
@@ -1776,7 +1825,7 @@ fn process_encoded_frame(
     }
     let (id, _t_cap, _t_enc, flags, data) = unpack_flags(buf);
     if stats.frames_total > 0 && id != stats.last_id + 1 {
-        let _ = ctrl_tx.try_send(pack_request_keyframe_ev(shared.host_now_us()));
+        stats.recovery.request(ctrl_tx, shared.host_now_us());
     }
     stats.last_id = id;
     stats.frames_total += 1;
@@ -1788,7 +1837,7 @@ fn process_encoded_frame(
         VideoDecoder::Gpu { main, aux } => {
             if is_444 {
                 let Some((main_bs, aux_bs)) = unpack_avc444_payload(data) else {
-                    let _ = ctrl_tx.try_send(pack_request_keyframe_ev(shared.host_now_us()));
+                    stats.recovery.request(ctrl_tx, shared.host_now_us());
                     return;
                 };
                 let main_res = main.decode(main_bs);
@@ -1804,7 +1853,7 @@ fn process_encoded_frame(
                     (Ok(Some(fm)), aux_other) => {
                         if aux_other.is_err() {
                             aux.flush();
-                            let _ = ctrl_tx.try_send(pack_request_keyframe_ev(shared.host_now_us()));
+                            stats.recovery.request(ctrl_tx, shared.host_now_us());
                         }
                         let dims = (fm.width as usize, fm.height as usize);
                         shared.using_444.store(false, Ordering::Relaxed);
@@ -1815,7 +1864,7 @@ fn process_encoded_frame(
                     (Err(_), _) => {
                         main.flush();
                         aux.flush();
-                        let _ = ctrl_tx.try_send(pack_request_keyframe_ev(shared.host_now_us()));
+                        stats.recovery.request(ctrl_tx, shared.host_now_us());
                         None
                     }
                     (Ok(None), _) => None,
@@ -1832,7 +1881,7 @@ fn process_encoded_frame(
                     Ok(None) => None,
                     Err(_) => {
                         main.flush();
-                        let _ = ctrl_tx.try_send(pack_request_keyframe_ev(shared.host_now_us()));
+                        stats.recovery.request(ctrl_tx, shared.host_now_us());
                         None
                     }
                 }
@@ -1842,7 +1891,7 @@ fn process_encoded_frame(
             let mut slot = shared.recycle_frame.lock().unwrap().take().unwrap_or_default();
             let dims = if is_444 {
                 let Some((main_bs, aux_bs)) = unpack_avc444_payload(data) else {
-                    let _ = ctrl_tx.try_send(pack_request_keyframe_ev(shared.host_now_us()));
+                    stats.recovery.request(ctrl_tx, shared.host_now_us());
                     *shared.recycle_frame.lock().unwrap() = Some(slot);
                     return;
                 };
@@ -1883,7 +1932,7 @@ fn process_encoded_frame(
                         );
                         if let Some(Err(reclaimed)) = other {
                             slot.aux = Some(reclaimed);
-                            let _ = ctrl_tx.try_send(pack_request_keyframe_ev(shared.host_now_us()));
+                            stats.recovery.request(ctrl_tx, shared.host_now_us());
                         }
                         shared.using_444.store(false, Ordering::Relaxed);
                         Some((w, h))
@@ -1892,7 +1941,7 @@ fn process_encoded_frame(
                         if let Some(Ok(Some(reclaimed)) | Err(reclaimed)) = other {
                             slot.aux = Some(reclaimed);
                         }
-                        let _ = ctrl_tx.try_send(pack_request_keyframe_ev(shared.host_now_us()));
+                        stats.recovery.request(ctrl_tx, shared.host_now_us());
                         None
                     }
                     (Ok(None), other) => {
@@ -1914,7 +1963,7 @@ fn process_encoded_frame(
                     }
                     Ok(None) => None,
                     Err(_) => {
-                        let _ = ctrl_tx.try_send(pack_request_keyframe_ev(shared.host_now_us()));
+                        stats.recovery.request(ctrl_tx, shared.host_now_us());
                         None
                     }
                 }
@@ -1928,7 +1977,20 @@ fn process_encoded_frame(
         }
     };
 
+    if matches!(decoder, VideoDecoder::Gpu { .. }) && stats.recovery.fallback(decoded_dims.is_some()) {
+        if let (Ok(main), Ok(aux_worker)) = (Decoder::new(), AuxCpuDecoderWorker::spawn()) {
+            *decoder = VideoDecoder::Cpu { main, aux_worker };
+            shared.using_dxva.store(false, Ordering::Relaxed);
+        }
+        stats.recovery.request(ctrl_tx, shared.host_now_us());
+    }
     if let Some((w, h)) = decoded_dims {
+        if shared.out_tx.ready() {
+            if let Some((emit, event)) = stats.connected.take() {
+                emit_viewer_status(emit, &event);
+            }
+            post(WM_APP_CONNECTED);
+        }
         let dec_us = d0.elapsed().as_micros() as u64;
         post(WM_APP_FRAME);
 
@@ -2072,7 +2134,6 @@ async fn run_network(
     opts: ViewerLaunchOpts,
     shared: Arc<SharedState>,
     mf_mgr: Option<MfDeviceManager>,
-    out_rx: mpsc::UnboundedReceiver<OutEvent>,
     mut cmd_rx: Option<mpsc::UnboundedReceiver<ViewerStdinCmd>>,
     hwnd_raw: isize,
 ) -> Result<()> {
@@ -2099,7 +2160,6 @@ async fn run_network(
         opts.direct.clone().unwrap_or_else(|| "MistStream".into())
     };
     let title_prefix = format!("MistStream ({target_label})");
-    let out_rx_shared = Arc::new(tokio::sync::Mutex::new(out_rx));
 
     let mut active_reconnect_token: Option<String> = None;
     let mut ever_connected = false;
@@ -2307,6 +2367,7 @@ async fn run_network(
 
         // Interactive BI_AUTH handshake (supports reconnect_token fast-path & concurrent password/consent race)
         let do_auth = opts.device_id.is_some() || opts.use_auth;
+        let connected_event;
         if do_auth {
             let client_name = opts
                 .client_name
@@ -2402,14 +2463,10 @@ async fn run_network(
                         active_reconnect_token = approved.reconnect_token.clone();
                     }
                     ever_connected = true;
-                    reconnect_attempt = 0;
-                    emit_viewer_status(
-                        emit,
-                        &ViewerStatusEvent::Connected {
+                    connected_event = ViewerStatusEvent::Connected {
                             view_only: approved.view_only,
                             host_name: approved.host_name.clone(),
-                        },
-                    );
+                        };
                     eprintln!(
                         "[viewer] auth approved (view_only={}, host_name={})",
                         approved.view_only, approved.host_name
@@ -2433,14 +2490,10 @@ async fn run_network(
             }
         } else {
             ever_connected = true;
-            reconnect_attempt = 0;
-            emit_viewer_status(
-                emit,
-                &ViewerStatusEvent::Connected {
+            connected_event = ViewerStatusEvent::Connected {
                     view_only: false,
                     host_name: target_label.clone(),
-                },
-            );
+                };
         }
 
         // Clock sync (12 pings)
@@ -2476,16 +2529,17 @@ async fn run_network(
             eprintln!("[viewer] clock sync: min rtt {} us, offset {} us", best.0, best.1);
         }
 
-        // Input/control stream (borrows out_rx via async Mutex so it survives reconnects)
+        // Input/control stream for this connection only
         let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<[u8; EV]>(32);
+        let ordered_pointer = Arc::new(AtomicBool::new(false));
         let input_task = {
+            let ordered_pointer = ordered_pointer.clone();
             let c = conn.clone();
             let sh = shared.clone();
-            let out_rx_m = out_rx_shared.clone();
+            let mut rx = shared.out_tx.begin();
             let initial_frames = sh.frames_decoded.load(Ordering::Relaxed);
             sh.reduced_quality.store(false, Ordering::Relaxed);
             tokio::spawn(async move {
-                let mut rx = out_rx_m.lock().await;
                 let Ok(mut s) = c.open_uni().await else { return };
                 let _ = s.set_priority(10);
                 if s.write_all(&[UNI_INPUT]).await.is_err() {
@@ -2536,6 +2590,10 @@ async fn run_network(
                                 }
                                 OutEvent::ReliableBatch(pkts) => {
                                     for pkt in pkts {
+                                        if pkt[0] == EV_MOVE && !ordered_pointer.load(Ordering::Acquire) {
+                                            // v0.7.10 and earlier only read motion from datagrams.
+                                            let _ = c.send_datagram(pkt.to_vec().into());
+                                        }
                                         if s.write_all(&pkt).await.is_err() { return; }
                                     }
                                 }
@@ -2555,18 +2613,18 @@ async fn run_network(
             })
         };
 
-        post(WM_APP_CONNECTED);
-
         // Tell host to start streaming video
         if let Ok((mut s, mut r)) = conn.open_bi().await {
             let _ = s.write_all(&[BI_START_VIDEO]).await;
             let _ = s.finish();
-            let mut ack = [0u8; 1];
-            let _ = tokio::time::timeout(Duration::from_millis(500), r.read_exact(&mut ack)).await;
+            if let Ok(Ok(ack)) = tokio::time::timeout(Duration::from_millis(500), r.read_to_end(2)).await {
+                ordered_pointer.store(ordered_pointer_supported(&ack), Ordering::Release);
+            }
         }
 
         let allow_clip = opts.enable_clip;
-        let clip = crate::clip::Clip::new().with_file_status(move |ready| unsafe {
+        let clip = crate::clip::Clip::new().with_viewer_active(shared.clip_active.clone())
+            .with_foreground_group(hwnd_raw, opts.embed_owner_hwnd).with_file_status(move |ready| unsafe {
             let _ = PostMessageW(
                 Some(HWND(hwnd_raw as *mut _)),
                 WM_APP_CLIPBOARD_FILES,
@@ -2593,6 +2651,7 @@ async fn run_network(
             None
         };
 
+        shared.using_dxva.store(false, Ordering::Relaxed);
         let mut decoder = if !opts.force_sw {
             if let Some(mgr) = mf_mgr.clone() {
                 let try_gpu = (|| -> Result<VideoDecoder> {
@@ -2629,6 +2688,7 @@ async fn run_network(
         };
 
         let mut stats = DecodeStats::new();
+        stats.connected = Some((emit, connected_event));
         let t_start = Instant::now();
         let deadline = if opts.seconds > 0 {
             Some(t_start + Duration::from_secs(opts.seconds))
@@ -2636,6 +2696,7 @@ async fn run_network(
             None
         };
         let mut frame_buf = Vec::<u8>::with_capacity(512 * 1024);
+        let receive = async {
 
         loop {
             if shared.stop.load(Ordering::Acquire) {
@@ -2667,7 +2728,7 @@ async fn run_network(
 
             let mut s = next_stream;
             let mut tag = [0u8; 1];
-            if s.read_exact(&mut tag).await.is_err() {
+            if !matches!(tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut tag)).await, Ok(Ok(_))) {
                 continue;
             }
             match tag[0] {
@@ -2735,6 +2796,7 @@ async fn run_network(
 
                     let mut len_hdr = [0u8; 4];
                     let mut header_bytes = 0;
+                    let mut partial_since = None::<Instant>;
                     loop {
                         if shared.stop.load(Ordering::Acquire) {
                             break;
@@ -2755,9 +2817,13 @@ async fn run_network(
                             wait = wait.min(rem);
                         }
                         // Quinn read is cancellation-safe. Keep bytes already received across ticks.
+                        if partial_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(10)) {
+                            break;
+                        }
                         let read_len = tokio::time::timeout(wait, s.read(&mut len_hdr[header_bytes..])).await;
                         match read_len {
                             Ok(Ok(Some(n))) => {
+                                partial_since.get_or_insert_with(Instant::now);
                                 header_bytes += n;
                                 if header_bytes < len_hdr.len() {
                                     continue;
@@ -2767,12 +2833,14 @@ async fn run_network(
                             Err(_) => continue,
                         }
                         header_bytes = 0;
+                        partial_since = None;
                         let plen = u32::from_le_bytes(len_hdr) as usize;
                         if plen == 0 || plen > (12 << 20) {
                             break;
                         }
                         frame_buf.resize(plen, 0);
-                        if s.read_exact(&mut frame_buf).await.is_err() {
+                        if !matches!(tokio::time::timeout(Duration::from_secs(10),
+                            s.read_exact(&mut frame_buf)).await, Ok(Ok(_))) {
                             break;
                         }
                         process_encoded_frame(
@@ -2812,8 +2880,16 @@ async fn run_network(
             }
         }
 
-        input_task.abort();
-        let _ = input_task.await;
+        };
+        crate::viewer_session::supervise(input_task, receive, &shared.frames_decoded).await;
+        shared.clip_active.store(false, Ordering::Release);
+        // Only a decoded frame proves the connection recovered.
+        if stats.connected.is_none() {
+            reconnect_attempt = 0;
+        }
+        shared.out_tx.end();
+        post(WM_APP_OFFLINE);
+
         if let Some(t) = clip_bi_task {
             t.abort();
         }
@@ -2898,7 +2974,7 @@ fn run_viewer_with_cmds(
     let start_hidden = hidden || emit_events || embed_owner.is_some();
     let reveal_on_connect = !hidden && emit_events && embed_owner.is_none();
 
-    let (out_tx, out_rx) = mpsc::unbounded_channel();
+    let out_tx = crate::viewer_session::Input::new();
     let shared = Arc::new(SharedState {
         pending_frame: Mutex::new(None),
         recycle_frame: Mutex::new(None),
@@ -2915,6 +2991,7 @@ fn run_viewer_with_cmds(
         using_d3d11: AtomicBool::new(false),
         using_dxva: AtomicBool::new(false),
         using_444: AtomicBool::new(false),
+        clip_active: Arc::new(AtomicBool::new(false)),
         view_only: AtomicBool::new(false),
         stop: AtomicBool::new(false),
     });
@@ -3024,6 +3101,7 @@ fn run_viewer_with_cmds(
                 last_sent_resize: None,
                 remote_ime: true,
                 saved_himc,
+                held_buttons: [false; 5],
                 last_click: POINT { x: 640, y: 380 },
                 fullscreen: false,
                 saved_style: 0,
@@ -3047,14 +3125,18 @@ fn run_viewer_with_cmds(
                 .enable_all()
                 .build()
                 .unwrap();
-            if let Err(e) = rt.block_on(run_network(
+            if let Err(e) = rt.block_on(async {
+                tokio::select! {
+                    result = run_network(
                 opts,
-                shared_net,
+                shared_net.clone(),
                 mf_mgr,
-                out_rx,
                 cmd_rx,
                 hwnd_raw,
-            )) {
+            ) => result,
+                    _ = crate::viewer_session::stopped(&shared_net.stop) => Ok(()),
+                }
+            }) {
                 eprintln!("[viewer] network error: {e:#}");
                 emit_viewer_status(
                     emit_events,

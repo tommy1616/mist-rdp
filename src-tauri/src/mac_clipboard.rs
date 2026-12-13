@@ -42,7 +42,43 @@ const MAX_REMOTE_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_LOCAL_FILES: usize = 2000;
 const FILE_CHUNK_SIZE: u32 = 1024 * 1024;
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+// Serialize the final pasteboard write (including the helper process) with tab
+// ownership changes. Never acquire an RDP session-map lock inside this section.
+static PUBLISH: Mutex<()> = Mutex::new(());
+pub(crate) fn publication_guard() -> std::sync::MutexGuard<'static, ()> {
+    PUBLISH.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+fn private_dir() -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    let path = std::env::temp_dir().join(format!("mist-{}", uuid::Uuid::new_v4()));
+    fs::DirBuilder::new().mode(0o700).create(&path)?;
+    Ok(path)
+}
+
+fn safe_destination(root: &Path, relative: Option<&str>, name: &str) -> Option<PathBuf> {
+    let valid = |part: &str| !matches!(part, "" | "." | "..")
+        && !part.contains(['/', '\\', ':', '\0']);
+    if !valid(name) { return None; }
+    let mut dest = root.to_owned();
+    if let Some(rel) = relative.filter(|r| !r.is_empty()) {
+        for part in rel.split(['/', '\\']) {
+            if !valid(part) { return None; }
+            dest.push(part);
+        }
+    }
+    Some(dest.join(name))
+}
+
+#[test]
+fn confines_clipboard_paths() {
+    let root = Path::new("/stage");
+    assert_eq!(safe_destination(root, Some("a\\b"), "c"), Some(root.join("a/b/c")));
+    for bad in ["..", ".", "/a", "a/../b", "a\\..", "C:\\a", "a\0b"] {
+        assert!(safe_destination(root, Some(bad), "c").is_none());
+        assert!(safe_destination(root, None, bad).is_none());
+    }
+}
 static STREAM_SEQ: AtomicU32 = AtomicU32::new(1);
 
 #[link(name = "AppKit", kind = "framework")]
@@ -102,10 +138,7 @@ struct TempFileGuard {
 
 impl TempFileGuard {
     fn new(ext: &str) -> Option<Self> {
-        fs::create_dir_all(CLIP_TMP_DIR).ok()?;
-        let pid = std::process::id();
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = Path::new(CLIP_TMP_DIR).join(format!("clip-{pid}-{seq}.{ext}"));
+        let path = private_dir().ok()?.join(format!("clip.{ext}"));
         Some(Self { path })
     }
 
@@ -117,6 +150,7 @@ impl TempFileGuard {
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
+        if let Some(dir) = self.path.parent() { let _ = fs::remove_dir(dir); }
     }
 }
 
@@ -598,6 +632,7 @@ struct QueuedRemoteFile {
 }
 
 struct RemoteDownloadState {
+    stage: Option<PathBuf>,
     clip_data_id: Option<u32>,
     top_level_paths: Vec<PathBuf>,
     queue: Vec<QueuedRemoteFile>,
@@ -610,6 +645,8 @@ struct RemoteDownloadState {
 }
 
 pub struct MacClipboardBackend {
+    generation: u64,
+    active: Arc<AtomicU64>,
     proxy: Box<dyn ClipboardMessageProxy>,
     shared: Arc<Mutex<SharedClipboardState>>,
     writing_local: Arc<AtomicBool>,
@@ -627,6 +664,8 @@ impl core::fmt::Debug for MacClipboardBackend {
 impl_as_any!(MacClipboardBackend);
 
 pub fn spawn_mac_clipboard(
+    generation: u64,
+    active: Arc<AtomicU64>,
     proxy: impl ClipboardMessageProxy + Clone + 'static,
 ) -> (Box<dyn CliprdrBackend>, MacClipboardGuard) {
     let initial_cc = mac_pasteboard_change_count();
@@ -656,6 +695,7 @@ pub fn spawn_mac_clipboard(
     let stop = Arc::new(AtomicBool::new(false));
     let writing_local = Arc::new(AtomicBool::new(false));
 
+    let watcher_active = active.clone();
     let watcher_shared = shared.clone();
     let watcher_stop = stop.clone();
     let watcher_writing = writing_local.clone();
@@ -664,10 +704,22 @@ pub fn spawn_mac_clipboard(
     std::thread::Builder::new()
         .name("mistrdp-mac-cliprdr".to_owned())
         .spawn(move || {
+            let mut watching = watcher_active.load(Ordering::Acquire) == generation;
             while !watcher_stop.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(450));
                 if watcher_stop.load(Ordering::Relaxed) {
                     break;
+                }
+                if watcher_active.load(Ordering::Acquire) != generation {
+                    watching = false;
+                    continue;
+                }
+                if !watching {
+                    watching = true;
+                    if let Ok(mut g) = watcher_shared.lock() {
+                        g.last_change_count = mac_pasteboard_change_count();
+                    }
+                    continue;
                 }
                 if watcher_writing.load(Ordering::SeqCst) {
                     continue;
@@ -797,6 +849,8 @@ pub fn spawn_mac_clipboard(
         .ok();
 
     let backend = MacClipboardBackend {
+        generation,
+        active,
         proxy: Box::new(proxy),
         shared,
         writing_local,
@@ -808,7 +862,50 @@ pub fn spawn_mac_clipboard(
     (Box::new(backend), MacClipboardGuard { stop })
 }
 
+#[test]
+fn cancelling_download_removes_only_its_unpublished_directory() {
+    let root = private_dir().unwrap();
+    let file = root.join("partial");
+    let download = RemoteDownloadState {
+        stage: Some(root.clone()),
+        clip_data_id: None,
+        top_level_paths: vec![file.clone()],
+        queue: vec![],
+        cursor: 0,
+        current_file: Some(File::create_new(&file).unwrap()),
+        bytes_written: 0,
+        total_written: 0,
+        awaiting_size: false,
+        expected_stream_id: 1,
+    };
+    assert!(file.exists());
+    drop(download);
+    assert!(!root.exists());
+}
+
+impl Drop for RemoteDownloadState {
+    fn drop(&mut self) {
+        self.current_file.take();
+        if let Some(dir) = self.stage.take() {
+            // Only the private directory we created, never a path supplied by a peer.
+            if dir.parent() == Some(std::env::temp_dir().as_path())
+                && dir.file_name().and_then(|s| s.to_str()).and_then(|s| s.strip_prefix("mist-"))
+                    .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok()) {
+                let _ = fs::remove_dir_all(dir);
+            }
+        }
+    }
+}
+
 impl MacClipboardBackend {
+    pub(crate) fn cancel_download(&mut self) {
+        self.remote_download.take();
+    }
+
+    fn active(&self) -> bool {
+        self.active.load(Ordering::Acquire) == self.generation
+    }
+
     fn request_next_download_step(&mut self) {
         let Some(dl) = self.remote_download.as_mut() else {
             return;
@@ -820,7 +917,7 @@ impl MacClipboardBackend {
                 if let Some(parent) = item.dest_path.parent() {
                     let _ = fs::create_dir_all(parent);
                 }
-                match File::create(&item.dest_path) {
+                match File::create_new(&item.dest_path) {
                     Ok(f) => {
                         dl.current_file = Some(f);
                         dl.bytes_written = 0;
@@ -885,10 +982,12 @@ impl MacClipboardBackend {
         }
 
         // All queued files finished — publish staged files to macOS pasteboard!
-        if let Some(done) = self.remote_download.take() {
+        if let Some(mut done) = self.remote_download.take() {
             if !done.top_level_paths.is_empty() {
                 let _guard = WritingGuard::acquire(&self.writing_local);
-                if write_mac_pasteboard_files(&done.top_level_paths) {
+                let _publication = publication_guard();
+                if self.active() && write_mac_pasteboard_files(&done.top_level_paths) {
+                    done.stage = None;
                     info!(
                         count = done.top_level_paths.len(),
                         total_bytes = done.total_written,
@@ -928,7 +1027,7 @@ impl CliprdrBackend for MacClipboardBackend {
         let pending_files = {
             let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             g.channel_ready = true;
-            if !g.files_advertised && g.file_transfer_negotiated && !g.local_files.is_empty() {
+            if self.active() && !g.files_advertised && g.file_transfer_negotiated && !g.local_files.is_empty() {
                 g.files_advertised = true;
                 Some(
                     g.local_files
@@ -951,6 +1050,10 @@ impl CliprdrBackend for MacClipboardBackend {
     }
 
     fn on_request_format_list(&mut self) {
+        if !self.active() {
+            self.proxy.send_clipboard_message(ClipboardMessage::SendInitiateCopy(Vec::new()));
+            return;
+        }
         let can_files = {
             let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             g.channel_ready = false;
@@ -1019,6 +1122,9 @@ impl CliprdrBackend for MacClipboardBackend {
     }
 
     fn on_remote_copy(&mut self, available_formats: &[ClipboardFormat]) {
+        if !self.active() {
+            return;
+        }
         self.remote_download = None;
         let can_files = self
             .shared
@@ -1059,16 +1165,13 @@ impl CliprdrBackend for MacClipboardBackend {
     }
 
     fn on_remote_file_list(&mut self, files: &[FileDescriptor], clip_data_id: Option<u32>) {
+        if !self.active() {
+            return;
+        }
         if files.is_empty() {
             return;
         }
-        let pid = std::process::id();
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let stage_root = Path::new(CLIP_TMP_DIR).join(format!("remote-{pid}-{seq}"));
-        if fs::create_dir_all(&stage_root).is_err() {
-            return;
-        }
-
+        let Ok(stage_root) = private_dir() else { return };
         let mut top_level_paths: Vec<PathBuf> = Vec::new();
         let mut queue: Vec<QueuedRemoteFile> = Vec::new();
 
@@ -1076,12 +1179,8 @@ impl CliprdrBackend for MacClipboardBackend {
             let Ok(remote_index) = i32::try_from(idx) else {
                 break;
             };
-            let rel_path = match desc.relative_path.as_deref() {
-                Some(rel) if !rel.is_empty() => {
-                    let normalized = rel.replace('\\', "/");
-                    stage_root.join(normalized).join(&desc.name)
-                }
-                _ => stage_root.join(&desc.name),
+            let Some(rel_path) = safe_destination(&stage_root, desc.relative_path.as_deref(), &desc.name) else {
+                continue;
             };
             let is_top_level = desc
                 .relative_path
@@ -1107,6 +1206,7 @@ impl CliprdrBackend for MacClipboardBackend {
         }
 
         self.remote_download = Some(RemoteDownloadState {
+            stage: Some(stage_root),
             clip_data_id,
             top_level_paths,
             queue,
@@ -1121,6 +1221,10 @@ impl CliprdrBackend for MacClipboardBackend {
     }
 
     fn on_format_data_request(&mut self, request: FormatDataRequest) {
+        if !self.active() {
+            self.proxy.send_clipboard_message(ClipboardMessage::SendFormatData(OwnedFormatDataResponse::new_error()));
+            return;
+        }
         let resp = if request.format == CF_PNG {
             let png = self
                 .shared
@@ -1159,6 +1263,10 @@ impl CliprdrBackend for MacClipboardBackend {
     }
 
     fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
+        let _publication = publication_guard();
+        if !self.active() {
+            return;
+        }
         if response.is_error() {
             return;
         }
@@ -1197,6 +1305,10 @@ impl CliprdrBackend for MacClipboardBackend {
     }
 
     fn on_file_contents_request(&mut self, request: FileContentsRequest) {
+        if !self.active() {
+            self.proxy.send_clipboard_message(ClipboardMessage::SendFileContentsResponse(FileContentsResponse::new_error(request.stream_id)));
+            return;
+        }
         if request.flags.contains(FileContentsFlags::SIZE) {
             info!(
                 stream_id = request.stream_id,
@@ -1253,17 +1365,16 @@ impl CliprdrBackend for MacClipboardBackend {
     }
 
     fn on_file_contents_response(&mut self, response: FileContentsResponse<'_>) {
+        if !self.active() || response.is_error() {
+            if self.remote_download.as_ref().is_some_and(|d| d.expected_stream_id == response.stream_id()) {
+                self.cancel_download();
+            }
+            return;
+        }
         let Some(dl) = self.remote_download.as_mut() else {
             return;
         };
         if response.stream_id() != dl.expected_stream_id {
-            return;
-        }
-        if response.is_error() {
-            dl.current_file = None;
-            dl.bytes_written = 0;
-            dl.cursor += 1;
-            self.request_next_download_step();
             return;
         }
 

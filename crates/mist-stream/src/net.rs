@@ -513,6 +513,20 @@ pub const BI_AUTH: u8 = b'A';
 pub const BI_CLOCK_SYNC: u8 = b'T';
 pub const BI_FILE_FETCH: u8 = b'F';
 pub const BI_START_VIDEO: u8 = b'S';
+// Keep the original first byte for clients that only read a one-byte ACK.
+pub const VIDEO_ACK_ORDERED_POINTER: &[u8] = b"KP";
+
+pub fn ordered_pointer_supported(ack: &[u8]) -> bool {
+    ack == VIDEO_ACK_ORDERED_POINTER
+}
+
+#[test]
+fn legacy_video_ack_keeps_datagram_mouse_position() {
+    assert!(!ordered_pointer_supported(b"K"));
+    assert!(!ordered_pointer_supported(b""));
+    assert!(ordered_pointer_supported(b"KP"));
+    assert_eq!(VIDEO_ACK_ORDERED_POINTER[0], b'K');
+}
 
 /// Uni-stream 1-byte tags.
 /// - `UNI_VIDEO`: single ordered length-prefixed (`[u32 le][frame_pkt]`) H.264 stream (zero reorder / zero IDR storm).

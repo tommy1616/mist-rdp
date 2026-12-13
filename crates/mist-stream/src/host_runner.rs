@@ -2218,7 +2218,7 @@ async fn handle_session(
                             }
                         }
                         BI_START_VIDEO => {
-                            let _ = s.write_all(b"K").await;
+                            let _ = s.write_all(VIDEO_ACK_ORDERED_POINTER).await;
                             let _ = s.finish();
                             ready.notify_one();
                         }
@@ -2301,9 +2301,12 @@ async fn handle_session(
                     }
                     let mut host_keys = HostKeyState::default();
                     let mut win_held = false;
+                    let mut next_button_point = None;
+                    let mut held_buttons = [false; 5];
                     let mut b = [0u8; EV];
                     while s.read_exact(&mut b).await.is_ok() {
                         let (kind, t, a, bv) = unpack_ev(&b);
+                        let button_point = next_button_point.take();
                         {
                             let mut guard = st.lock().unwrap();
                             guard.reliable.push(now_us().saturating_sub(t));
@@ -2349,13 +2352,22 @@ async fn handle_session(
                                     }
                                 }
                             }
+                            // A move on this ordered stream supplies the position for the
+                            // immediately following button. Datagram moves remain independent.
+                            EV_MOVE => next_button_point = Some((a, bv)),
                             EV_BUTTON => {
-                                if !vo.load(Ordering::Acquire) {
-                                    if let Some(ref inj) = inj {
-                                        inj.send(InputCmd::MouseButton {
-                                            button: a,
-                                            down: bv != 0,
-                                        });
+                                let Some(held) = held_buttons.get_mut(a as usize) else {
+                                    continue;
+                                };
+                                let down = bv != 0;
+                                let can_control = !vo.load(Ordering::Acquire);
+                                if let Some(ref inj) = inj {
+                                    if can_control || (*held && !down) {
+                                        *held = down;
+                                        let point = button_point
+                                            .filter(|_| can_control)
+                                            .map(|(x, y)| (x, y, *disp.capture_rect.lock().unwrap()));
+                                        inj.send(InputCmd::MouseButton { button: a, down, point });
                                     }
                                 }
                             }
@@ -2426,6 +2438,17 @@ async fn handle_session(
                                 }
                             }
                             _ => {}
+                        }
+                    }
+                    if let Some(ref inj) = inj {
+                        for (button, held) in held_buttons.into_iter().enumerate() {
+                            if held {
+                                inj.send(InputCmd::MouseButton {
+                                    button: button as i32,
+                                    down: false,
+                                    point: None,
+                                });
+                            }
                         }
                     }
                     let rel = host_keys.on_disconnect();

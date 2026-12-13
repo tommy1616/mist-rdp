@@ -13,51 +13,69 @@ use crate::host_config::{
     ViewerStdinCmd, emit_viewer_status,
 };
 use crate::keymap::{ClientKeyMapper, Scan};
+use crate::mac_viewport;
 use crate::net::*;
 use crate::vtdec::VtDecoder;
 use anyhow::{Context, Result};
-use minifb::{Key, KeyRepeat, MouseButton, MouseMode, ScaleMode, Window, WindowOptions};
+use minifb::{Key, KeyRepeat, ScaleMode, Window, WindowOptions};
+use objc2_app_kit::{NSEvent, NSView, NSWindowCollectionBehavior, NSWindowStyleMask};
 use openh264::decoder::Decoder;
 use openh264::formats::YUVSource;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::collections::BTreeSet;
-use std::ffi::c_void;
 use std::io::BufRead;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-#[link(name = "CoreGraphics", kind = "framework")]
-unsafe extern "C" {
-    fn CGMainDisplayID() -> u32;
-    fn CGDisplayCopyDisplayMode(display: u32) -> *const c_void;
-    fn CGDisplayModeGetWidth(mode: *const c_void) -> usize;
-    fn CGDisplayModeGetHeight(mode: *const c_void) -> usize;
-    fn CGDisplayModeGetPixelWidth(mode: *const c_void) -> usize;
-    fn CGDisplayModeRelease(mode: *const c_void);
+fn toggle_fullscreen(win: &Window) {
+    let Ok(handle) = win.window_handle() else { return };
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else { return };
+    // The MTKView is borrowed from the live minifb window on the main thread.
+    let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+    if let Some(window) = view.window() {
+        let mut behavior = window.collectionBehavior();
+        behavior.remove(NSWindowCollectionBehavior::FullScreenAuxiliary);
+        behavior.insert(NSWindowCollectionBehavior::FullScreenPrimary);
+        window.setCollectionBehavior(behavior);
+        window.toggleFullScreen(None);
+    }
 }
 
-/// Returns `(point_width, point_height, backing_scale)` for the primary macOS display.
-fn main_display_geometry() -> (usize, usize, usize) {
-    unsafe {
-        let id = CGMainDisplayID();
-        let mode = CGDisplayCopyDisplayMode(id);
-        if !mode.is_null() {
-            let pt_w = CGDisplayModeGetWidth(mode);
-            let pt_h = CGDisplayModeGetHeight(mode);
-            let phys_w = CGDisplayModeGetPixelWidth(mode);
-            CGDisplayModeRelease(mode);
-            let (w, h) = if pt_w >= 640 && pt_h >= 480 {
-                (pt_w, pt_h)
-            } else {
-                (1440, 900)
-            };
-            let scale = if pt_w > 0 && phys_w >= pt_w * 2 { 2 } else { 1 };
-            (w, h, scale)
-        } else {
-            (1440, 900, 1)
-        }
-    }
+struct WindowSample {
+    point: (f32, f32),
+    size: (f32, f32),
+    backing_size: (u32, u32),
+    active: bool,
+    fullscreen: bool,
+}
+
+fn sample_window(win: &Window) -> Option<WindowSample> {
+    let handle = win.window_handle().ok()?;
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        return None;
+    };
+    // minifb exposes its MTKView as the AppKit handle. The view stays alive
+    // while the handle borrows the window, on the AppKit main thread.
+    let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+    let window = view.window()?;
+    let bounds = view.bounds();
+    let pointer = view.convertPoint_fromView(window.mouseLocationOutsideOfEventStream(), None);
+    let y = pointer.y - bounds.origin.y;
+    let y = if view.isFlipped() {
+        y
+    } else {
+        bounds.size.height - y
+    };
+    let backing = view.convertSizeToBacking(bounds.size);
+    Some(WindowSample {
+        point: ((pointer.x - bounds.origin.x) as f32, y as f32),
+        size: (bounds.size.width as f32, bounds.size.height as f32),
+        backing_size: (backing.width.round() as u32, backing.height.round() as u32),
+        active: window.isKeyWindow(),
+        fullscreen: window.styleMask().contains(NSWindowStyleMask::FullScreen),
+    })
 }
 
 struct FrameSlot {
@@ -83,9 +101,11 @@ struct SharedState {
     title: Mutex<String>,
     title_dirty: AtomicBool,
     host_offset_us: AtomicI64,
-    out_tx: mpsc::UnboundedSender<OutEvent>,
+    out_tx: crate::viewer_session::Input<OutEvent>,
     frames_decoded: AtomicU64,
+    authenticated: AtomicBool,
     connected: AtomicBool,
+    clip_active: Arc<AtomicBool>,
     view_only: AtomicBool,
     stop: AtomicBool,
 }
@@ -99,6 +119,16 @@ impl SharedState {
     fn set_title(&self, t: String) {
         *self.title.lock().unwrap() = t;
         self.title_dirty.store(true, Ordering::Release);
+    }
+
+    fn send_mouse_button(&self, button: i32, down: bool, point: Option<(i32, i32)>) {
+        let now = self.host_now_us();
+        let event = pack_ev(EV_BUTTON, now, button, i32::from(down));
+        let message = match point {
+            Some((x, y)) => OutEvent::ReliableBatch(vec![pack_ev(EV_MOVE, now, x, y), event]),
+            None => OutEvent::Reliable(event),
+        };
+        let _ = self.out_tx.send(message);
     }
 }
 
@@ -242,6 +272,8 @@ fn yuv420_to_argb_bt709_full(
 }
 
 struct DecodeStats {
+    connected: Option<(bool, ViewerStatusEvent)>,
+    recovery: crate::viewer_session::Recovery,
     last_id: u64,
     frames_total: u64,
     win_frames: u64,
@@ -253,6 +285,8 @@ struct DecodeStats {
 impl DecodeStats {
     fn new() -> Self {
         Self {
+            connected: None,
+            recovery: Default::default(),
             last_id: 0,
             frames_total: 0,
             win_frames: 0,
@@ -280,14 +314,14 @@ fn decode_and_publish(
     }
     let (id, _t_cap, _t_enc, flags, raw_data) = unpack_flags(buf);
     if stats.frames_total > 0 && id != stats.last_id + 1 {
-        let _ = ctrl_tx.try_send(pack_request_keyframe_ev(shared.host_now_us()));
+        stats.recovery.request(ctrl_tx, shared.host_now_us());
     }
     stats.last_id = id;
     stats.frames_total += 1;
 
     let main_bs = if (flags & FLAG_AVC444) != 0 {
         let Some((m, _a)) = unpack_avc444_payload(raw_data) else {
-            let _ = ctrl_tx.try_send(pack_request_keyframe_ev(shared.host_now_us()));
+            stats.recovery.request(ctrl_tx, shared.host_now_us());
             return;
         };
         m
@@ -314,7 +348,7 @@ fn decode_and_publish(
             Ok(false) => {}
             Err(e) => {
                 eprintln!("[mac-viewer] VideoToolbox error ({e}), requesting keyframe");
-                let _ = ctrl_tx.try_send(pack_request_keyframe_ev(shared.host_now_us()));
+                stats.recovery.request(ctrl_tx, shared.host_now_us());
             }
         }
     } else {
@@ -327,12 +361,22 @@ fn decode_and_publish(
             }
             Ok(None) => {}
             Err(_) => {
-                let _ = ctrl_tx.try_send(pack_request_keyframe_ev(shared.host_now_us()));
+                stats.recovery.request(ctrl_tx, shared.host_now_us());
             }
         }
     }
 
+    if vt.is_some() && stats.recovery.fallback(decoded_dims.is_some()) {
+        *vt = None;
+        stats.recovery.request(ctrl_tx, shared.host_now_us());
+    }
     if let Some((w, h)) = decoded_dims {
+        if shared.out_tx.ready() {
+            if let Some((emit, event)) = stats.connected.take() {
+                emit_viewer_status(emit, &event);
+            }
+            shared.connected.store(true, Ordering::Release);
+        }
         let dec_us = d0.elapsed().as_micros() as u64;
         let old = shared
             .latest_frame
@@ -497,7 +541,6 @@ async fn sleep_or_cancel(
 async fn run_network(
     opts: ViewerLaunchOpts,
     shared: Arc<SharedState>,
-    out_rx: mpsc::UnboundedReceiver<OutEvent>,
     mut cmd_rx: Option<mpsc::UnboundedReceiver<ViewerStdinCmd>>,
 ) -> Result<()> {
     let emit = opts.emit_events;
@@ -515,7 +558,6 @@ async fn run_network(
         .or_else(|| opts.direct.clone())
         .unwrap_or_else(|| "MistStream".into());
     let title_prefix = format!("MistStream ({target_label})");
-    let out_rx_shared = Arc::new(tokio::sync::Mutex::new(out_rx));
 
     let mut active_reconnect_token: Option<String> = None;
     let mut ever_connected = false;
@@ -704,6 +746,7 @@ async fn run_network(
         };
 
         let do_auth = opts.device_id.is_some() || opts.use_auth;
+        let connected_event;
         if do_auth {
             let client_name = opts
                 .client_name
@@ -794,14 +837,10 @@ async fn run_network(
                         active_reconnect_token = approved.reconnect_token.clone();
                     }
                     ever_connected = true;
-                    reconnect_attempt = 0;
-                    emit_viewer_status(
-                        emit,
-                        &ViewerStatusEvent::Connected {
+                    connected_event = ViewerStatusEvent::Connected {
                             view_only: approved.view_only,
                             host_name: approved.host_name.clone(),
-                        },
-                    );
+                        };
                 }
                 Err((code, message)) => {
                     emit_viewer_status(emit, &ViewerStatusEvent::Error { code, message });
@@ -813,14 +852,10 @@ async fn run_network(
             }
         } else {
             ever_connected = true;
-            reconnect_attempt = 0;
-            emit_viewer_status(
-                emit,
-                &ViewerStatusEvent::Connected {
+            connected_event = ViewerStatusEvent::Connected {
                     view_only: false,
                     host_name: target_label.clone(),
-                },
-            );
+                };
         }
 
         // Clock sync
@@ -856,12 +891,14 @@ async fn run_network(
         }
 
         let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<[u8; EV]>(32);
+        shared.authenticated.store(true, Ordering::Release);
+        let ordered_pointer = Arc::new(AtomicBool::new(false));
         let input_task = {
+            let ordered_pointer = ordered_pointer.clone();
             let c = conn.clone();
             let sh = shared.clone();
-            let out_rx_m = out_rx_shared.clone();
+            let mut rx = shared.out_tx.begin();
             tokio::spawn(async move {
-                let mut rx = out_rx_m.lock().await;
                 let Ok(mut s) = c.open_uni().await else { return };
                 let _ = s.set_priority(10);
                 if s.write_all(&[UNI_INPUT]).await.is_err() {
@@ -884,6 +921,10 @@ async fn run_network(
                                 }
                                 OutEvent::ReliableBatch(pkts) => {
                                     for pkt in pkts {
+                                        if pkt[0] == EV_MOVE && !ordered_pointer.load(Ordering::Acquire) {
+                                            // v0.7.10 and earlier only read motion from datagrams.
+                                            let _ = c.send_datagram(pkt.to_vec().into());
+                                        }
                                         if s.write_all(&pkt).await.is_err() { return; }
                                     }
                                 }
@@ -894,17 +935,16 @@ async fn run_network(
             })
         };
 
-        shared.connected.store(true, Ordering::Release);
-
         if let Ok((mut s, mut r)) = conn.open_bi().await {
             let _ = s.write_all(&[BI_START_VIDEO]).await;
             let _ = s.finish();
-            let mut ack = [0u8; 1];
-            let _ = tokio::time::timeout(Duration::from_millis(500), r.read_exact(&mut ack)).await;
+            if let Ok(Ok(ack)) = tokio::time::timeout(Duration::from_millis(500), r.read_to_end(2)).await {
+                ordered_pointer.store(ordered_pointer_supported(&ack), Ordering::Release);
+            }
         }
 
         let enable_clip = opts.enable_clip;
-        let clip = crate::clip::Clip::new();
+        let clip = crate::clip::Clip::new().with_viewer_active(shared.clip_active.clone());
         clip.set_paused(shared.view_only.load(Ordering::Acquire));
         let clip_bi_task = if enable_clip {
             clip.spawn_sender(conn.clone());
@@ -935,12 +975,14 @@ async fn run_network(
         };
         let mut sw = Decoder::new()?;
         let mut stats = DecodeStats::new();
+        stats.connected = Some((emit, connected_event));
         let deadline = if opts.seconds > 0 {
             Some(Instant::now() + Duration::from_secs(opts.seconds))
         } else {
             None
         };
         let mut frame_buf = Vec::<u8>::with_capacity(512 * 1024);
+        let receive = async {
 
         loop {
             if shared.stop.load(Ordering::Acquire) {
@@ -972,7 +1014,7 @@ async fn run_network(
 
             let mut s = next_stream;
             let mut tag = [0u8; 1];
-            if s.read_exact(&mut tag).await.is_err() {
+            if !matches!(tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut tag)).await, Ok(Ok(_))) {
                 continue;
             }
             match tag[0] {
@@ -1013,6 +1055,8 @@ async fn run_network(
                             AdaptiveQuality::new(QUALITY_HIGH_444, frames0, Instant::now());
                     }
                     let mut len_hdr = [0u8; 4];
+                    let mut header_bytes = 0;
+                    let mut partial_since = None::<Instant>;
                     loop {
                         if shared.stop.load(Ordering::Acquire) {
                             break;
@@ -1027,16 +1071,24 @@ async fn run_network(
                                 break;
                             }
                         }
+                        if partial_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(10)) {
+                            break;
+                        }
                         let read_len = if let Some(dl) = deadline {
                             let Some(rem) = dl.checked_duration_since(Instant::now()) else { break };
-                            tokio::time::timeout(rem.min(Duration::from_millis(120)), s.read_exact(&mut len_hdr)).await
+                            tokio::time::timeout(rem.min(Duration::from_millis(120)), s.read(&mut len_hdr[header_bytes..])).await
                         } else {
-                            tokio::time::timeout(Duration::from_millis(120), s.read_exact(&mut len_hdr))
+                            tokio::time::timeout(Duration::from_millis(120), s.read(&mut len_hdr[header_bytes..]))
                                 .await
                         };
                         match read_len {
-                            Ok(Ok(())) => {}
-                            Ok(Err(_)) => break,
+                            Ok(Ok(Some(n))) => {
+                                partial_since.get_or_insert_with(Instant::now);
+                                header_bytes += n;
+                                if header_bytes < len_hdr.len() { continue; }
+                                header_bytes = 0;
+                            }
+                            Ok(Ok(None) | Err(_)) => break,
                             Err(_) => {
                                 if deadline.is_some_and(|dl| Instant::now() >= dl) {
                                     break;
@@ -1056,12 +1108,14 @@ async fn run_network(
                                 continue;
                             }
                         }
+                        partial_since = None;
                         let plen = u32::from_le_bytes(len_hdr) as usize;
                         if plen == 0 || plen > (12 << 20) {
                             break;
                         }
                         frame_buf.resize(plen, 0);
-                        if s.read_exact(&mut frame_buf).await.is_err() {
+                        if !matches!(tokio::time::timeout(Duration::from_secs(10),
+                            s.read_exact(&mut frame_buf)).await, Ok(Ok(_))) {
                             break;
                         }
                         decode_and_publish(
@@ -1113,8 +1167,16 @@ async fn run_network(
             }
         }
 
-        input_task.abort();
-        let _ = input_task.await;
+        };
+        crate::viewer_session::supervise(input_task, receive, &shared.frames_decoded).await;
+        shared.clip_active.store(false, Ordering::Release);
+        // Only a decoded frame proves the connection recovered.
+        if stats.connected.is_none() {
+            reconnect_attempt = 0;
+        }
+        shared.out_tx.end();
+        shared.connected.store(false, Ordering::Release);
+
         if let Some(t) = clip_bi_task {
             t.abort();
         }
@@ -1167,16 +1229,11 @@ async fn run_network(
     }
 }
 
-fn create_mac_window(title: &str, w: usize, h: usize, fullscreen: bool) -> Result<Window> {
+fn create_mac_window(title: &str, w: usize, h: usize) -> Result<Window> {
     let mut win_opts = WindowOptions::default();
-    win_opts.resize = !fullscreen;
-    win_opts.borderless = fullscreen;
-    win_opts.title = !fullscreen;
+    win_opts.resize = true;
     win_opts.scale_mode = ScaleMode::AspectRatioStretch;
     let mut win = Window::new(title, w.max(640), h.max(480), win_opts)?;
-    if fullscreen {
-        win.set_position(0, 0);
-    }
     win.set_target_fps(120);
     Ok(win)
 }
@@ -1201,7 +1258,7 @@ fn run_viewer_with_cmds(
 ) -> Result<()> {
     let emit_events = opts.emit_events;
     let wait_until_connected = emit_events && !opts.hidden;
-    let (out_tx, out_rx) = mpsc::unbounded_channel();
+    let out_tx = crate::viewer_session::Input::new();
     let shared = Arc::new(SharedState {
         latest_frame: Mutex::new(None),
         recycle_pixels: Mutex::new(Vec::new()),
@@ -1215,7 +1272,9 @@ fn run_viewer_with_cmds(
         host_offset_us: AtomicI64::new(0),
         out_tx,
         frames_decoded: AtomicU64::new(0),
+        authenticated: AtomicBool::new(false),
         connected: AtomicBool::new(false),
+        clip_active: Arc::new(AtomicBool::new(false)),
         view_only: AtomicBool::new(false),
         stop: AtomicBool::new(false),
     });
@@ -1226,7 +1285,12 @@ fn run_viewer_with_cmds(
             .enable_all()
             .build()
             .unwrap();
-        if let Err(e) = rt.block_on(run_network(opts, net_shared.clone(), out_rx, cmd_rx)) {
+        if let Err(e) = rt.block_on(async {
+                tokio::select! {
+                    result = run_network(opts, net_shared.clone(), cmd_rx) => result,
+                    _ = crate::viewer_session::stopped(&net_shared.stop) => Ok(()),
+                }
+            }) {
             eprintln!("[mac-viewer] network error: {e:#}");
             emit_viewer_status(
                 emit_events,
@@ -1242,7 +1306,7 @@ fn run_viewer_with_cmds(
     // Keep the viewer window closed while the MistRDP GUI auth dialog is active;
     // only create the window once authentication succeeds.
     if wait_until_connected {
-        while !shared.connected.load(Ordering::Acquire) && !shared.stop.load(Ordering::Acquire) {
+        while !shared.authenticated.load(Ordering::Acquire) && !shared.stop.load(Ordering::Acquire) {
             std::thread::sleep(Duration::from_millis(15));
         }
         if shared.stop.load(Ordering::Acquire) {
@@ -1251,20 +1315,18 @@ fn run_viewer_with_cmds(
         }
     }
 
-    let (disp_w, disp_h, hidpi_scale) = main_display_geometry();
-    let mut is_fullscreen = false;
-    let mut saved_window_size = (1280usize, 760usize);
-    let mut win = create_mac_window("MistStream — 連線中...", saved_window_size.0, saved_window_size.1, false)?;
-
+    let mut win = create_mac_window("MistStream ? Connecting", 1280, 760)?;
+    let mut blocked_scans = BTreeSet::new();
+    let mut accepting_keys = false;
     let mut cur_buf = vec![0x0013_1B22u32; 1280 * 760];
     let mut display_buf = vec![0x0013_1B22u32; 1280 * 760];
     let mut cur_dims = (1280usize, 760usize);
-    let mut last_mouse = (-1i32, -1i32);
+    let mut last_mouse = None;
     let mut btn_state = [false; 3];
-    let mut prev_hud_left_down = false;
+    let mut prev_buttons = [false; 3];
     let mut prev_scans: BTreeSet<Scan> = BTreeSet::new();
     let mut mapper = ClientKeyMapper::default();
-    let mut last_win_size = win.get_size();
+    let mut last_backing_size = None;
     let mut resize_dirty_since: Option<Instant> = None;
     let mut last_sent_resize: Option<(u32, u32)> = None;
     let mut sent_initial_resize = false;
@@ -1284,25 +1346,45 @@ fn run_viewer_with_cmds(
         if let Some(frame) = shared.latest_frame.lock().unwrap().take() {
             let old = std::mem::replace(&mut cur_buf, frame.pixels);
             *shared.recycle_pixels.lock().unwrap() = old;
+            if cur_dims != (frame.width, frame.height) {
+                last_mouse = None;
+            }
             cur_dims = (frame.width, frame.height);
         }
 
         let view_only = shared.view_only.load(Ordering::Relaxed);
         if view_only && !prev_view_only {
+            last_mouse = None;
             let rel = mapper.on_blur(shared.host_now_us());
             if !rel.is_empty() {
                 let _ = shared.out_tx.send(OutEvent::ReliableBatch(rel));
             }
             prev_scans.clear();
-            btn_state = [false; 3];
+            for (idx, held) in btn_state.iter_mut().enumerate() {
+                if std::mem::take(held) {
+                    shared.send_mouse_button(idx as i32, false, None);
+                }
+            }
         }
         prev_view_only = view_only;
 
-        // Determine mouse position in framebuffer coordinates (`MouseMode::Discard` => None outside window)
-        let mouse_inside = win.get_mouse_pos(MouseMode::Discard);
+        let sample = sample_window(&win);
+        let mouse = sample
+            .as_ref()
+            .filter(|sample| sample.active)
+            .and_then(|sample| mac_viewport::map_point(sample.size, cur_dims, sample.point));
+        let mouse_inside = mouse.filter(|point| point.inside).map(|point| point.pixel);
+        let held_buttons = NSEvent::pressedMouseButtons();
+        let buttons = [
+            held_buttons & 1 != 0,
+            held_buttons & 2 != 0,
+            held_buttons & 4 != 0,
+        ];
+        let was_down = std::mem::replace(&mut prev_buttons, buttons);
+        let dragging = btn_state.contains(&true);
         let hud_scale = if cur_dims.0 >= 2200 { 2 } else { 1 };
-        let hud_trigger_y = (16 * hud_scale) as f32;
-        let hud_hold_y = (48 * hud_scale) as f32;
+        let hud_trigger_y = 16 * hud_scale;
+        let hud_hold_y = 48 * hud_scale;
         let mouse_in_hud_zone = match mouse_inside {
             Some((_, my)) => {
                 if hud_expanded {
@@ -1313,8 +1395,7 @@ fn run_viewer_with_cmds(
             }
             None => false,
         };
-        hud_expanded = hud_pinned || mouse_in_hud_zone;
-        let hovering_hud = hud_expanded && matches!(mouse_inside, Some((_, my)) if my <= hud_hold_y);
+        hud_expanded = hud_pinned || (!dragging && mouse_in_hud_zone);
 
         // Composite pristine frame -> HUD overlay -> software remote cursor
         let expected_len = cur_dims.0 * cur_dims.1;
@@ -1338,10 +1419,10 @@ fn run_viewer_with_cmds(
             monitor_label: mon_label,
             quality_label: quality_short_label(local_quality_preset).to_string(),
             view_only,
-            fullscreen: is_fullscreen,
+            fullscreen: sample.as_ref().is_some_and(|s| s.fullscreen),
             is_p2p: shared.is_p2p.load(Ordering::Relaxed),
         };
-        let hud_buttons = if shared.connected.load(Ordering::Acquire) {
+        let hud = if shared.connected.load(Ordering::Acquire) {
             cursor_proto::render_mac_hud_xrgb(
                 &mut display_buf,
                 cur_dims.0,
@@ -1350,8 +1431,12 @@ fn run_viewer_with_cmds(
                 hud_expanded,
             )
         } else {
-            Vec::new()
+            None
         };
+        let hovering_hud = !dragging
+            && mouse_inside
+                .zip(hud.as_ref())
+                .is_some_and(|(point, hud)| hud.contains(point));
 
         // Blend remote ARGB cursor or hide OS cursor when Host already composited the pointer
         // into the video stream (prevents double-cursor ghosting on MistVDD / software cursors).
@@ -1371,8 +1456,8 @@ fn run_viewer_with_cmds(
                         cur_dims.0,
                         cur_dims.1,
                         shape,
-                        mx.round() as i32,
-                        my.round() as i32,
+                        mx,
+                        my,
                     );
                 }
             }
@@ -1384,34 +1469,42 @@ fn run_viewer_with_cmds(
             os_cursor_visible = want_os_cursor;
         }
 
-        let _ = win.update_with_buffer(&display_buf, cur_dims.0, cur_dims.1);
-
-        if !shared.connected.load(Ordering::Acquire) {
-            std::thread::sleep(Duration::from_millis(8));
+        let online = shared.connected.load(Ordering::Acquire);
+        let focused = sample.as_ref().is_some_and(|s| s.active);
+        shared.clip_active.store(focused && online, Ordering::Release);
+        let allow = focused && online && !view_only;
+        if !allow || !accepting_keys {
+            // minifb may retain down keys when AppKit routes key-up to another app.
+            blocked_scans = win.get_keys().into_iter().filter_map(minifb_key_to_scan).collect();
+            if accepting_keys {
+                let released = mapper.on_blur(shared.host_now_us());
+                if !released.is_empty() {
+                    let _ = shared.out_tx.send(OutEvent::ReliableBatch(released));
+                }
+                prev_scans.clear();
+            }
+            accepting_keys = allow;
+        }
+        if !online {
+            btn_state.fill(false);
+            last_mouse = None;
+            let _ = win.update_with_buffer(&display_buf, cur_dims.0, cur_dims.1);
             continue;
         }
 
         // Collect HUD click or Ctrl+Option hotkey action
         let mut pending_action: Option<MacHudAction> = None;
 
-        let left_now = win.get_mouse_down(MouseButton::Left);
-        if hovering_hud {
-            if left_now && !prev_hud_left_down {
-                if let Some((mx, my)) = mouse_inside {
-                    pending_action = cursor_proto::hit_test_mac_hud(
-                        &hud_buttons,
-                        mx.round() as i32,
-                        my.round() as i32,
-                    );
-                }
+        if hovering_hud && buttons[0] && !was_down[0] {
+            if let Some(((mx, my), hud)) = mouse_inside.zip(hud.as_ref()) {
+                pending_action = cursor_proto::hit_test_mac_hud(&hud.buttons, mx, my);
             }
         }
-        prev_hud_left_down = left_now;
 
         let ctrl_opt = (win.is_key_down(Key::LeftCtrl) || win.is_key_down(Key::RightCtrl))
             && (win.is_key_down(Key::LeftAlt) || win.is_key_down(Key::RightAlt));
         let mut hotkey_consumed = false;
-        if ctrl_opt {
+        if focused && ctrl_opt && blocked_scans.is_empty() {
             if win.is_key_pressed(Key::Delete, KeyRepeat::No)
                 || win.is_key_pressed(Key::Backspace, KeyRepeat::No)
             {
@@ -1463,6 +1556,7 @@ fn run_viewer_with_cmds(
                     let _ = shared
                         .out_tx
                         .send(OutEvent::Reliable(pack_switch_monitor_ev(th, next_mon as i32)));
+                    last_mouse = None;
                 }
                 MacHudAction::CycleQuality => {
                     local_quality_preset = shared.quality.lock().unwrap().cycle(Instant::now());
@@ -1508,24 +1602,8 @@ fn run_viewer_with_cmds(
                         .send(OutEvent::Reliable(pack_request_keyframe_ev(th)));
                 }
                 MacHudAction::ToggleFullscreen => {
-                    if !is_fullscreen {
-                        saved_window_size = win.get_size();
-                    }
-                    is_fullscreen = !is_fullscreen;
-                    let (nw, nh) = if is_fullscreen {
-                        (disp_w, disp_h)
-                    } else {
-                        saved_window_size
-                    };
-                    let cur_title = shared.title.lock().unwrap().clone();
-                    if let Ok(new_win) = create_mac_window(&cur_title, nw, nh, is_fullscreen) {
-                        win = new_win;
-                        os_cursor_visible = true;
-                        last_win_size = win.get_size();
-                        resize_dirty_since = Some(Instant::now());
-                    } else {
-                        is_fullscreen = !is_fullscreen;
-                    }
+                    toggle_fullscreen(&win);
+                    last_mouse = None;
                 }
                 MacHudAction::Disconnect => {
                     shared.stop.store(true, Ordering::Release);
@@ -1536,27 +1614,24 @@ fn run_viewer_with_cmds(
 
         // Dynamic Retina HiDPI resize tracking -> MistVDD (debounced 350ms)
         if !view_only {
-            let ws = win.get_size();
-            let compute_vdd_dims = |(ww, wh): (usize, usize)| -> (u32, u32) {
-                let w = (((ww * hidpi_scale) as u32).clamp(640, 3840) & !1).max(640);
-                let h = (((wh * hidpi_scale) as u32).clamp(480, 2160) & !1).max(480);
+            let backing_size = sample.as_ref().map(|sample| sample.backing_size);
+            let compute_vdd_dims = |(ww, wh): (u32, u32)| -> (u32, u32) {
+                let w = ww.clamp(640, 3840) & !1;
+                let h = wh.clamp(480, 2160) & !1;
                 (w, h)
             };
-            if !sent_initial_resize && ws.0 >= 640 && ws.1 >= 480 {
-                sent_initial_resize = true;
-                let (w, h) = compute_vdd_dims(ws);
-                last_sent_resize = Some((w, h));
-                let _ = shared
-                    .out_tx
-                    .send(OutEvent::Reliable(pack_resize_ev(shared.host_now_us(), w, h)));
-            } else if ws != last_win_size {
-                last_win_size = ws;
-                resize_dirty_since = Some(Instant::now());
-            } else if let Some(t0) = resize_dirty_since {
-                if t0.elapsed() >= Duration::from_millis(350) {
+            if let Some(size) = backing_size {
+                if !sent_initial_resize || last_backing_size != backing_size {
+                    resize_dirty_since = Some(Instant::now());
+                    last_backing_size = backing_size;
+                }
+                if !sent_initial_resize
+                    || resize_dirty_since.is_some_and(|t| t.elapsed() >= Duration::from_millis(350))
+                {
                     resize_dirty_since = None;
-                    if ws.0 >= 320 && ws.1 >= 240 {
-                        let (w, h) = compute_vdd_dims(ws);
+                    sent_initial_resize = true;
+                    if size.0 >= 320 && size.1 >= 240 {
+                        let (w, h) = compute_vdd_dims(size);
                         if last_sent_resize != Some((w, h)) {
                             last_sent_resize = Some((w, h));
                             let _ = shared.out_tx.send(OutEvent::Reliable(pack_resize_ev(
@@ -1569,36 +1644,28 @@ fn run_viewer_with_cmds(
                 }
             }
 
-            // Mouse & buttons (suppressed while hovering top HUD bar)
-            if !hovering_hud {
-                if let Some((mx, my)) = win.get_mouse_pos(MouseMode::Clamp) {
-                    let (bw, bh) = (cur_dims.0.max(1) as f32, cur_dims.1.max(1) as f32);
-                    let nx = ((mx / bw).clamp(0.0, 1.0) * 65535.0).round() as i32;
-                    let ny = ((my / bh).clamp(0.0, 1.0) * 65535.0).round() as i32;
-                    if (nx, ny) != last_mouse {
-                        last_mouse = (nx, ny);
-                        let _ = shared.out_tx.send(OutEvent::Move(nx, ny));
-                    }
+            // Black bars and the HUD do not start a remote click. An already
+            // forwarded drag follows the frame edge and always forwards its release.
+            let on_desktop = !hovering_hud && mouse_inside.is_some();
+            let target = mouse
+                .filter(|_| on_desktop || dragging)
+                .map(|point| point.normalized(cur_dims));
+            if target != last_mouse {
+                last_mouse = target;
+                if let Some((x, y)) = target {
+                    let _ = shared.out_tx.send(OutEvent::Move(x, y));
                 }
-
-                let buttons = [
-                    (0i32, win.get_mouse_down(MouseButton::Left)),
-                    (1i32, win.get_mouse_down(MouseButton::Right)),
-                    (2i32, win.get_mouse_down(MouseButton::Middle)),
-                ];
-                for (idx, (btn_id, down)) in buttons.into_iter().enumerate() {
-                    if down != btn_state[idx] {
-                        btn_state[idx] = down;
-                        let pkt = pack_ev(
-                            EV_BUTTON,
-                            shared.host_now_us(),
-                            btn_id,
-                            if down { 1 } else { 0 },
-                        );
-                        let _ = shared.out_tx.send(OutEvent::Reliable(pkt));
-                    }
+            }
+            for (idx, held) in btn_state.iter_mut().enumerate() {
+                let pressed = on_desktop && buttons[idx] && !was_down[idx];
+                let released = *held && (!buttons[idx] || mouse.is_none());
+                if pressed || released {
+                    *held = pressed;
+                    shared.send_mouse_button(idx as i32, pressed, target);
                 }
+            }
 
+            if on_desktop {
                 if let Some((sx, sy)) = win.get_scroll_wheel() {
                     // macOS minifb reports high-frequency trackpad deltas; scale gently and clamp
                     // to avoid runaway scrolling on trackpads while keeping wheel clicks responsive.
@@ -1612,13 +1679,22 @@ fn run_viewer_with_cmds(
             }
 
             // Keyboard state diffing (skipped on frames that consumed a local Ctrl+Option hotkey)
-            if !hotkey_consumed {
-                let cur_scans: BTreeSet<Scan> = win
+            if focused && !hotkey_consumed {
+                let mut cur_scans: BTreeSet<Scan> = win
                     .get_keys()
                     .into_iter()
                     .filter_map(minifb_key_to_scan)
                     .collect();
                 let th = shared.host_now_us();
+                blocked_scans.retain(|sc| cur_scans.contains(sc));
+                cur_scans.retain(|sc| !blocked_scans.contains(sc));
+                for sc in win.get_keys_pressed(KeyRepeat::Yes).into_iter().filter_map(minifb_key_to_scan) {
+                    if prev_scans.contains(&sc) && cur_scans.contains(&sc) && !sc.is_modifier() {
+                        if let Some(pkt) = mapper.on_scan_repeat(sc, true, th) {
+                            let _ = shared.out_tx.send(OutEvent::Reliable(pkt));
+                        }
+                    }
+                }
                 for &sc in cur_scans.difference(&prev_scans) {
                     if let Some(pkt) = mapper.on_scan_repeat(sc, true, th) {
                         let _ = shared.out_tx.send(OutEvent::Reliable(pkt));
@@ -1632,8 +1708,12 @@ fn run_viewer_with_cmds(
                 prev_scans = cur_scans;
             }
         }
+        let _ = win.update_with_buffer(&display_buf, cur_dims.0, cur_dims.1);
     }
 
+    if !os_cursor_visible {
+        win.set_cursor_visibility(true);
+    }
     // Release any held keys cleanly
     let release_pkts = mapper.on_blur(shared.host_now_us());
     if !release_pkts.is_empty() {

@@ -1,6 +1,6 @@
 [package]
 name = "mist-stream"
-version = "0.7.10"
+version = "0.7.11"
 edition = "2024"
 description = "MistStream: low-latency 120fps True 4:4:4 remote desktop streaming with MistVDD dynamic resolution, 8-digit ID rooms, dual auth & secure desktop"
 
@@ -69,3 +69,5 @@ debug = 1
 
 [target.'cfg(target_os = "macos")'.dependencies]
 minifb = "0.28"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSEvent", "NSResponder", "NSView", "NSWindow"] }
+raw-window-handle = "0.6"

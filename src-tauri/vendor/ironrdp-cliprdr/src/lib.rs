@@ -642,6 +642,17 @@ impl<R: Role> Cliprdr<R> {
         self.backend.as_any_mut().downcast_mut::<T>()
     }
 
+    /// Wake local paste clients immediately when their tab loses clipboard ownership.
+    pub fn cancel_file_requests(&mut self) {
+        for (id, _) in self.sent_file_contents_requests.drain() {
+            self.backend.on_file_contents_response(FileContentsResponse::new_error(id));
+        }
+    }
+
+    pub fn reject_file_request(&mut self, id: u32) {
+        self.backend.on_file_contents_response(FileContentsResponse::new_error(id));
+    }
+
     fn are_long_format_names_enabled(&self) -> bool {
         self.capabilities
             .flags()

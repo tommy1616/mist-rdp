@@ -145,11 +145,33 @@ struct ClipState {
     last_remote_offer: Option<FileOffer>,
 }
 
+// Copy the live policy without retaining the OLE clipboard that owns the fetcher.
+#[derive(Clone)]
+pub(super) struct ClipAccess {
+    paused: Arc<AtomicBool>,
+    viewer_active: Option<Arc<AtomicBool>>,
+    #[cfg(windows)]
+    foreground_group: Option<(isize, Option<isize>)>,
+}
+
+impl ClipAccess {
+    pub fn is_paused(&self) -> bool {
+        #[cfg(windows)]
+        if let Some((viewer, owner)) = self.foreground_group {
+            let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }.0 as isize;
+            if fg == 0 || (fg != viewer && Some(fg) != owner) { return true; }
+        }
+        self.paused.load(Ordering::Acquire)
+            || self.viewer_active.as_ref().is_some_and(|flag| !flag.load(Ordering::Acquire))
+    }
+
+}
+
 #[derive(Clone)]
 pub struct Clip {
     state: Arc<Mutex<ClipState>>,
     pub offers: OfferStore,
-    paused: Arc<AtomicBool>,
+    access: ClipAccess,
     #[cfg(windows)]
     file_status: Option<Arc<dyn Fn(bool) + Send + Sync>>,
     #[cfg(windows)]
@@ -178,7 +200,12 @@ impl Clip {
         Self {
             state: Arc::new(Mutex::new(ClipState { last_seq, last_digest, last_remote_offer: None })),
             offers: OfferStore::new(),
-            paused,
+            access: ClipAccess {
+                paused,
+                viewer_active: None,
+                #[cfg(windows)]
+                foreground_group: None,
+            },
             #[cfg(windows)]
             file_status: None,
             #[cfg(windows)]
@@ -192,12 +219,23 @@ impl Clip {
         self
     }
 
+    pub(crate) fn with_viewer_active(mut self, active: Arc<AtomicBool>) -> Self {
+        self.access.viewer_active = Some(active);
+        self
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn with_foreground_group(mut self, viewer: isize, owner: Option<isize>) -> Self {
+        self.access.foreground_group = Some((viewer, owner));
+        self
+    }
+
     pub fn is_paused(&self) -> bool {
-        self.paused.load(Ordering::Acquire)
+        self.access.is_paused()
     }
 
     pub fn set_paused(&self, p: bool) {
-        self.paused.store(p, Ordering::Release);
+        self.access.paused.store(p, Ordering::Release);
     }
 
     pub fn last_remote_offer(&self) -> Option<FileOffer> {
@@ -224,7 +262,7 @@ impl Clip {
                 }
             }
         }
-        let fetcher = Arc::new(QuicFileFetcher::new(conn, rt));
+        let fetcher = Arc::new(QuicFileFetcher::new(conn, rt).with_access(self.access.clone()));
         if let Some(ole) = guard.as_ref() {
             match ole.set_remote_files(offer, fetcher) {
                 Ok(new_seq) => {
@@ -264,6 +302,7 @@ impl Clip {
             let mut was_paused = clip.is_paused();
             loop {
                 tokio::time::sleep(Duration::from_millis(100)).await;
+                if conn.close_reason().is_some() { return; }
                 if clip.is_paused() {
                     was_paused = true;
                     if let Some(cur_seq) = sys::seq() {
@@ -484,6 +523,20 @@ pub async fn write_clip_msg(s: &mut quinn::SendStream, kind: u8, payload: &[u8])
 #[cfg(test)]
 mod clip_pause_tests {
     use super::*;
+
+    #[test]
+    fn inactive_viewer_and_view_only_block_clipboard_independently() {
+        let active = Arc::new(AtomicBool::new(false));
+        let clip = Clip::new().with_viewer_active(active.clone());
+        assert!(clip.is_paused());
+        active.store(true, Ordering::Release);
+        assert!(!clip.is_paused());
+        clip.set_paused(true);
+        assert!(clip.is_paused());
+        active.store(false, Ordering::Release);
+        clip.set_paused(false);
+        assert!(clip.is_paused());
+    }
 
     #[tokio::test]
     async fn paused_clip_drops_incoming_messages_until_resumed() {
