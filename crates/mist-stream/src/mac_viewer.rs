@@ -587,7 +587,7 @@ async fn run_network(
                                 match shim_viewer_v2_any(relay_addr, &id_bytes).await {
                                     Err(e) => Err(("relay_error".into(), format!("中繼連線失敗: {e}"))),
                                     Ok((la, status)) => {
-                                        match client_endpoint().and_then(|ep| { let c = ep.connect(la, "mist")?; Ok((ep, c)) }) {
+                                        match shim_client_endpoint().and_then(|ep| { let c = ep.connect(la, "mist")?; Ok((ep, c)) }) {
                                             Err(e) => Err(("connect_failed".into(), format!("建立 QUIC 端點失敗: {e}"))),
                                             Ok((ep, connecting)) => {
                                                 session_endpoint = Some(ep);
@@ -645,7 +645,7 @@ async fn run_network(
                             }
                         } else {
                             match shim_with_status(relay_addr, b'V', None).await {
-                                Ok((la, status)) => match client_endpoint().and_then(|ep| { let c = ep.connect(la, "mist")?; Ok((ep, c)) }) {
+                                Ok((la, status)) => match shim_client_endpoint().and_then(|ep| { let c = ep.connect(la, "mist")?; Ok((ep, c)) }) {
                                     Ok((ep, connecting)) => {
                                         session_endpoint = Some(ep);
                                         match connecting.await {

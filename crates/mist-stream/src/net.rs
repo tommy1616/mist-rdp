@@ -309,6 +309,98 @@ pub fn server_endpoint(addr: SocketAddr) -> Result<Endpoint> {
     Ok(Endpoint::server(server_config()?, addr)?)
 }
 
+/// Loopback hop between a relay shim and quinn. Every datagram carries one
+/// leading marker byte so it does not look like QUIC: some WFP filters (seen
+/// with AdGuard) silently drop raw QUIC on 127.0.0.1, which made every relay
+/// handshake time out on affected hosts.
+#[derive(Debug)]
+struct ShimLoopSocket(tokio::net::UdpSocket);
+
+#[derive(Debug)]
+struct ShimLoopPoller(Arc<ShimLoopSocket>);
+
+impl quinn::UdpPoller for ShimLoopPoller {
+    fn poll_writable(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.0 .0.poll_send_ready(cx)
+    }
+}
+
+impl quinn::AsyncUdpSocket for ShimLoopSocket {
+    fn create_io_poller(self: Arc<Self>) -> std::pin::Pin<Box<dyn quinn::UdpPoller>> {
+        Box::pin(ShimLoopPoller(self))
+    }
+
+    fn try_send(&self, t: &quinn::udp::Transmit) -> std::io::Result<()> {
+        let mut v = Vec::with_capacity(t.contents.len() + 1);
+        v.push(SHIM_LOOP_MARK);
+        v.extend_from_slice(t.contents);
+        self.0.try_send_to(&v, t.destination).map(|_| ())
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut std::task::Context,
+        bufs: &mut [std::io::IoSliceMut<'_>],
+        meta: &mut [quinn::udp::RecvMeta],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        use std::task::Poll;
+        loop {
+            let mut rb = tokio::io::ReadBuf::new(&mut bufs[0]);
+            let addr = match self.0.poll_recv_from(cx, &mut rb) {
+                Poll::Ready(Ok(addr)) => addr,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            };
+            let n = rb.filled().len();
+            if n < 2 {
+                continue;
+            }
+            let len = n - 1;
+            bufs[0].copy_within(1..n, 0);
+            meta[0] = quinn::udp::RecvMeta {
+                addr,
+                len,
+                stride: len,
+                ..Default::default()
+            };
+            return Poll::Ready(Ok(1));
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.0.local_addr()
+    }
+}
+
+const SHIM_LOOP_MARK: u8 = b'M';
+
+fn shim_loop_endpoint(server: Option<ServerConfig>) -> Result<Endpoint> {
+    let s = std::net::UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    s.set_nonblocking(true)?;
+    let s = tokio::net::UdpSocket::from_std(s)?;
+    Ok(Endpoint::new_with_abstract_socket(
+        quinn::EndpointConfig::default(),
+        server,
+        Arc::new(ShimLoopSocket(s)),
+        Arc::new(quinn::TokioRuntime),
+    )?)
+}
+
+/// Host-side quinn endpoint that only talks to a relay shim over loopback.
+pub fn shim_server_endpoint() -> Result<Endpoint> {
+    shim_loop_endpoint(Some(server_config()?))
+}
+
+/// Viewer-side quinn endpoint that only talks to a relay shim over loopback.
+pub fn shim_client_endpoint() -> Result<Endpoint> {
+    let mut ep = shim_loop_endpoint(None)?;
+    ep.set_default_client_config(client_config()?);
+    Ok(ep)
+}
+
 #[cfg(windows)]
 pub(crate) fn lan_server_endpoint(port: u16) -> Result<Endpoint> {
     let mut config = server_config()?;
@@ -386,6 +478,12 @@ pub fn client_endpoint_for(peer: SocketAddr) -> Result<Endpoint> {
 }
 
 fn client_endpoint_at(bind: SocketAddr) -> Result<Endpoint> {
+    let mut ep = Endpoint::client(bind)?;
+    ep.set_default_client_config(client_config()?);
+    Ok(ep)
+}
+
+fn client_config() -> Result<ClientConfig> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut cfg = rustls::ClientConfig::builder()
         .dangerous()
@@ -394,9 +492,7 @@ fn client_endpoint_at(bind: SocketAddr) -> Result<Endpoint> {
     cfg.alpn_protocols = vec![b"mist/1".to_vec()];
     let mut cc = ClientConfig::new(Arc::new(QuicClientConfig::try_from(cfg)?));
     cc.transport_config(transport());
-    let mut ep = Endpoint::client(bind)?;
-    ep.set_default_client_config(cc);
-    Ok(ep)
+    Ok(cc)
 }
 
 /// Give the endpoint a bounded window to actually transmit the `CONNECTION_CLOSE`
@@ -809,7 +905,7 @@ pub async fn shim_with_status(
                     }
                 }
                 if let (Some(d), true) = (fwd, n > 1) {
-                    let _ = loc.send_to(&b[1..n], d).await;
+                    let _ = loc.send_to(&b[..n], d).await;
                 }
             }
         });
@@ -818,7 +914,8 @@ pub async fn shim_with_status(
         let (ext, loc, st) = (ext.clone(), loc.clone(), st.clone());
         tokio::spawn(async move {
             let mut b = vec![0u8; 2049];
-            while let Ok((n, from)) = loc.recv_from(&mut b[1..]).await {
+            // b[0] receives the loopback marker and is overwritten with the type byte.
+            while let Ok((n, from)) = loc.recv_from(&mut b).await {
                 let dst = {
                     let mut s = st.lock().unwrap();
                     if quinn_addr.is_none() {
@@ -836,7 +933,7 @@ pub async fn shim_with_status(
                         }
                     }
                 };
-                let _ = ext.send_to(&b[..n + 1], dst).await;
+                let _ = ext.send_to(&b[..n], dst).await;
             }
         });
     }
@@ -993,7 +1090,8 @@ async fn get_or_create_host_slot(
             }
             let recv = tokio::time::timeout(
                 Duration::from_millis(500),
-                loc_tx.recv_from(&mut buf[12..]),
+                // buf[11] receives the loopback marker; n includes it.
+                loc_tx.recv_from(&mut buf[11..]),
             )
             .await;
             let Ok(Ok((n, _from))) = recv else {
@@ -1020,14 +1118,14 @@ async fn get_or_create_host_slot(
             if let Some(dst) = direct {
                 // Host -> Viewer direct: ['D', quic_payload...]
                 buf[11] = b'D';
-                let _ = ext_tx.send_to(&buf[11..12 + n], dst).await;
+                let _ = ext_tx.send_to(&buf[11..11 + n], dst).await;
             } else {
                 // Host -> Relay -> Viewer: ['x', 'H', id8(8), tag(2 le), quic_payload...]
                 buf[0] = b'x';
                 buf[1] = b'H';
                 buf[2..10].copy_from_slice(&device_id);
                 buf[10..12].copy_from_slice(&tag.to_le_bytes());
-                let _ = ext_tx.send_to(&buf[..12 + n], relay).await;
+                let _ = ext_tx.send_to(&buf[..11 + n], relay).await;
             }
         }
     });
@@ -1172,7 +1270,7 @@ pub async fn shim_host_v2(
                                 )
                                 .await
                                 {
-                                    let _ = loc.send_to(&b[4..n], quinn_addr).await;
+                                    let _ = loc.send_to(&b[3..n], quinn_addr).await;
                                 }
                             }
                             _ => {}
@@ -1236,7 +1334,7 @@ pub async fn shim_host_v2(
                                     }
                                 }
                                 status_inner.lock().unwrap().direct = Some((from, now));
-                                let _ = loc.send_to(&b[3..n], quinn_addr).await;
+                                let _ = loc.send_to(&b[2..n], quinn_addr).await;
                             }
                         }
                         _ => {}
@@ -1473,7 +1571,7 @@ pub async fn shim_viewer_v2_any(
                     }
                 }
                 if let (Some(d), true) = (fwd, n > 1) {
-                    let _ = loc.send_to(&b[1..n], d).await;
+                    let _ = loc.send_to(&b[..n], d).await;
                 }
             }
         });
@@ -1486,7 +1584,8 @@ pub async fn shim_viewer_v2_any(
         tokio::spawn(async move {
             // Reserve hdr_len bytes header: ['x'|'X', 'V', id(6|8), tag(2)]
             let mut b = vec![0u8; 2064];
-            while let Ok((n, from)) = loc.recv_from(&mut b[hdr_len..]).await {
+            // b[hdr_len - 1] receives the loopback marker; n includes it.
+            while let Ok((n, from)) = loc.recv_from(&mut b[hdr_len - 1..]).await {
                 let direct = {
                     let mut s = st.lock().unwrap();
                     s.quinn = Some(from);
@@ -1498,7 +1597,7 @@ pub async fn shim_viewer_v2_any(
                     b[d_off] = b'D';
                     b[d_off + 1] = tb[0];
                     b[d_off + 2] = tb[1];
-                    let _ = ext.send_to(&b[d_off..hdr_len + n], a).await;
+                    let _ = ext.send_to(&b[d_off..hdr_len - 1 + n], a).await;
                 } else {
                     // Viewer -> Relay -> Host: ['x'|'X', 'V', id(6|8), tag_lo, tag_hi, payload...]
                     b[0] = data_prefix;
@@ -1506,7 +1605,7 @@ pub async fn shim_viewer_v2_any(
                     b[2..2 + id_len].copy_from_slice(&dev_id);
                     b[2 + id_len] = tb[0];
                     b[2 + id_len + 1] = tb[1];
-                    let _ = ext.send_to(&b[..hdr_len + n], relay).await;
+                    let _ = ext.send_to(&b[..hdr_len - 1 + n], relay).await;
                 }
             }
         });

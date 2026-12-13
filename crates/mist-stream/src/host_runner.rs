@@ -3098,7 +3098,7 @@ async fn run_v2_host_loop(service_managed: bool) -> Result<()> {
         None
     };
 
-    let ep = server_endpoint("127.0.0.1:0".parse()?)?;
+    let ep = shim_server_endpoint()?;
     let qa = ep.local_addr()?;
     let mut lan_port = initial_cfg.lan_enabled.then_some(initial_cfg.lan_port);
     let mut lan_endpoint = lan_port.and_then(start_lan_listener);
@@ -3597,7 +3597,7 @@ async fn run_legacy_host_async(a: Vec<String>) -> Result<()> {
     };
 
     if !relay.is_empty() {
-        let ep = server_endpoint("127.0.0.1:0".parse()?)?;
+        let ep = shim_server_endpoint()?;
         let qa = ep.local_addr()?;
         shim(resolve_relay(&relay).await?, b'H', Some(qa)).await?;
         hlog!("MistStream Host legacy v1 ready via relay {relay}");
