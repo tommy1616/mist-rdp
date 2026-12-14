@@ -96,7 +96,7 @@ function updateGateMode() {
   $('gateError').classList.add('hidden');
   $('gateFeedback').textContent = '';
   state.gateRemember = Boolean(getVault(mode)?.status.remember_keychain);
-  $('toggleGateRemember').classList.toggle('on',state.gateRemember);
+  setSwitchState($('toggleGateRemember'), state.gateRemember);
 }
 
 function gateConnectionInput() {
@@ -271,10 +271,10 @@ function renderLockedDeviceSource(vault) {
   const id = escapeHtml(vault.id);
   const active = state.inlineUnlockVault === vault.id;
   const label = escapeHtml(tr(vault.status.exists ? 'unlock' : 'createVault'));
-  return `<div class="device-locked">${deviceIcon('lock')}<span>${escapeHtml(vault.name)}</span><button type="button" data-unlock-vault="${id}" aria-expanded="${active}">${label}${deviceIcon('chev')}</button></div>${
+  const status = vault.status.exists ? ' · ' + escapeHtml(tr('lockedState')) : '';
+  return `<div class="device-locked">${deviceIcon('lock')}<span>${escapeHtml(vault.name)}${status}</span><button type="button" data-unlock-vault="${id}" aria-expanded="${active}">${label}${deviceIcon('chev')}</button></div>${
     active ? `<form class="device-unlock" data-inline-unlock="${id}">
       <input name="password" type="password" autocomplete="current-password" required placeholder="${escapeHtml(tr('vaultPassword'))}" aria-label="${escapeHtml(tr('vaultPassword'))}">
-      ${state.platform === 'windows' && vault.status.windows_hello_available === true ? `<label><input type="checkbox" name="remember"${vault.status.remember_keychain ? ' checked' : ''}> ${escapeHtml(tr('useWindowsHelloRemember'))}</label>` : ''}
       <button class="btn btn-sm" type="submit">${escapeHtml(tr('unlock'))}</button>
       <span class="device-unlock-error" role="alert"></span>
     </form>` : ''}`;
@@ -375,9 +375,9 @@ function renderVaultSettings() {
   picker.replaceChildren(...unlockedVaults().map(v => new Option(v.name,v.id)));
   picker.value = owner.id;
   $('settingsVaultPath').textContent = owner.status.vault_path;
-  $('toggleRememberKeychain').classList.toggle('on', Boolean(owner.data.remember_keychain));
-  $('toggleMacCmd').classList.toggle('on', owner.data.settings.mac_cmd_to_ctrl);
-  $('toggleSelfSigned').classList.toggle('on', owner.data.settings.accept_self_signed_tls);
+  setSwitchState($('toggleRememberKeychain'), Boolean(owner.data.remember_keychain));
+  setSwitchState($('toggleMacCmd'), owner.data.settings.mac_cmd_to_ctrl);
+  setSwitchState($('toggleSelfSigned'), owner.data.settings.accept_self_signed_tls);
   $('btnImportVault').hidden = owner.id !== LOCAL_VAULT;
   $('vaultPasswordRemoteHint').classList.toggle('hidden', owner.id === LOCAL_VAULT);
   $('webdavList').innerHTML = [...state.vaults.values()].filter(v => v.config).map(v => {
@@ -507,7 +507,7 @@ async function submitInlineVaultUnlock(event) {
   const inputs = new FormData(form);
   const credentials = {
     masterPassword: inputs.get('password'),
-    rememberKeychain: inputs.has('remember') || (!form.elements.remember && Boolean(vault.status.remember_keychain)),
+    rememberKeychain: Boolean(vault.status.remember_keychain),
   };
   const message = form.querySelector('[role="alert"]');
   message.textContent = '';
@@ -633,7 +633,7 @@ function wireVaultUi() {
   },10000);
   $('toggleGateRemember').onclick = () => {
     state.gateRemember = !state.gateRemember;
-    $('toggleGateRemember').classList.toggle('on',state.gateRemember);
+    setSwitchState($('toggleGateRemember'), state.gateRemember);
   };
   $('gateMode').onchange = updateGateMode;
   $('gateForm').onsubmit = submitVaultGate;

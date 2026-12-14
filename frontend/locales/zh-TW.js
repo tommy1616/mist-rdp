@@ -280,7 +280,6 @@ window.I18N['zh-TW'] = {
   "rdpAddress": "RDP 位址",
   "mistDeviceId": "MistStream ID",
   "noMatchingDevices": "找不到符合的裝置",
-  "useWindowsHelloRemember": "用 Windows Hello 記住",
   "invalidConnectAddress": "請輸入完整的裝置 ID、IP 或主機名稱",
   "mistStreamLabel": "串流",
   "rdpLabel": "遠端桌面",

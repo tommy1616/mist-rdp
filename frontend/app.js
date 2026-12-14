@@ -1,5 +1,10 @@
 const invoke = window.__TAURI__?.core?.invoke;
 
+function setSwitchState(button, checked) {
+  button.classList.toggle('on', Boolean(checked));
+  button.setAttribute('aria-checked', String(Boolean(checked)));
+}
+
 const RESOLUTION_PRESETS = [
   { value: 'auto', get label() { return tr('auto'); }, w: 0, h: 0 },
   { value: '1280x720', label: '1280 × 720', w: 1280, h: 720 },
@@ -1495,15 +1500,15 @@ function wireUiEvents() {
   };
   $('toggleHostClip').onclick = () => {
     state.hostClip = !state.hostClip;
-    $('toggleHostClip').classList.toggle('on', state.hostClip);
+    setSwitchState($('toggleHostClip'), state.hostClip);
   };
   $('toggleHostHook').onclick = () => {
     state.hostHook = !state.hostHook;
-    $('toggleHostHook').classList.toggle('on', state.hostHook);
+    setSwitchState($('toggleHostHook'), state.hostHook);
   };
   $('toggleHostAudio').onclick = () => {
     state.hostAudio = !state.hostAudio;
-    $('toggleHostAudio').classList.toggle('on', state.hostAudio);
+    setSwitchState($('toggleHostAudio'), state.hostAudio);
   };
   $('btnHostSave').onclick = saveHostModal;
 
@@ -1515,7 +1520,7 @@ function wireUiEvents() {
   };
   $('togglePromptUpdate').onclick = () => {
     state.promptUpdatePwd = !state.promptUpdatePwd;
-    $('togglePromptUpdate').classList.toggle('on', state.promptUpdatePwd);
+    setSwitchState($('togglePromptUpdate'), state.promptUpdatePwd);
   };
   $('btnPromptConfirm').onclick = submitPromptModal;
   $('promptPwd').addEventListener('keydown', (e) => { if (e.key === 'Enter') submitPromptModal(); });
@@ -1736,7 +1741,7 @@ function doQuickConnect() {
 }
 
 function syncHostPwdToggle(host = null) {
-  $('toggleHostSavePwd').classList.toggle('on', state.hostSavePwd);
+  setSwitchState($('toggleHostSavePwd'), state.hostSavePwd);
   for (const [id, protocol] of [['hostPwd', 'rdp'], ['hostMistPassword', 'mist_stream']]) {
     const field = $(id);
     field.disabled = !state.hostSavePwd;
@@ -1827,9 +1832,9 @@ function openHostModal(host, draft = null) {
   state.hostHook = host ? host.keyboard_hook_enabled : true;
   state.hostAudio = host ? (host.audio_enabled ?? true) : true;
   syncHostPwdToggle(host || {});
-  $('toggleHostClip').classList.toggle('on', state.hostClip);
-  $('toggleHostHook').classList.toggle('on', state.hostHook);
-  $('toggleHostAudio').classList.toggle('on', state.hostAudio);
+  setSwitchState($('toggleHostClip'), state.hostClip);
+  setSwitchState($('toggleHostHook'), state.hostHook);
+  setSwitchState($('toggleHostAudio'), state.hostAudio);
 
   $('hostModal').classList.add('open');
   setModalOpenFlag(true);
@@ -1922,7 +1927,7 @@ function openPromptModal(cfg) {
   $('promptUser').value = cfg.defaultUser || '';
   $('promptPwd').value = '';
   state.promptUpdatePwd = true;
-  $('togglePromptUpdate').classList.toggle('on', true);
+  setSwitchState($('togglePromptUpdate'), true);
   $('promptUpdateWrap').classList.toggle('hidden', !cfg.canUpdateSaved);
   $('promptModal').classList.add('open');
   setModalOpenFlag(true);

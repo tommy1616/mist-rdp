@@ -280,7 +280,6 @@ window.I18N['en'] = {
   "rdpAddress": "RDP address",
   "mistDeviceId": "MistStream ID",
   "noMatchingDevices": "No matching devices",
-  "useWindowsHelloRemember": "Remember with Windows Hello",
   "invalidConnectAddress": "Enter a complete device ID, IP address, or hostname",
   "mistStreamLabel": "MistStream",
   "rdpLabel": "Remote Desktop",

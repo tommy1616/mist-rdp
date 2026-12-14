@@ -97,7 +97,7 @@
                 <label data-i18n="vaultFileName" for="gateDavFile">保管庫檔名</label>
                 <input id="gateDavFile" class="mono" placeholder="mist-rdp.vault.json">
               </div>
-              <label class="gate-dav-check"><input data-i18n="allowSelfSignedTls" id="gateDavInsecure" type="checkbox"> 允許自簽 TLS 憑證</label>
+              <label class="gate-dav-check"><input id="gateDavInsecure" type="checkbox"> <span data-i18n="allowSelfSignedTls">允許自簽 TLS 憑證</span></label>
             </details>
           </fieldset>
           <div class="field">
@@ -110,7 +110,7 @@
           </div>
           <div class="switch-row compact">
             <strong data-i18n="rememberVaultPassword">記住保管庫密碼</strong>
-            <button type="button" class="toggle" id="toggleGateRemember"></button>
+            <button type="button" class="toggle" id="toggleGateRemember" role="switch" aria-checked="false" data-i18n-aria-label="rememberVaultPassword"></button>
           </div>
           <div class="gate-error hidden" id="gateError" role="alert"></div>
           <p id="gateFeedback" class="gate-feedback" role="status"></p>
@@ -292,7 +292,7 @@
                 <div class="field"><label data-i18n="vault" for="settingsVault">保管庫</label><select id="settingsVault"></select></div>
                 <div class="switch-row">
                   <strong data-i18n="rememberVaultPasswordIn">系統鑰匙圈記住保管庫密碼</strong>
-                  <button type="button" class="toggle" id="toggleRememberKeychain"></button>
+                  <button type="button" class="toggle" id="toggleRememberKeychain" role="switch" aria-checked="false" data-i18n-aria-label="rememberVaultPasswordIn"></button>
                 </div>
                 <details id="vaultPasswordSettings">
                   <summary data-i18n="changeVaultPassword">修改保管庫密碼</summary>
@@ -308,12 +308,12 @@
 
                 <div class="switch-row">
                   <strong data-i18n="macosMapCommandTo">macOS Command 對應 Ctrl</strong>
-                  <button type="button" class="toggle on" id="toggleMacCmd"></button>
+                  <button type="button" class="toggle on" id="toggleMacCmd" role="switch" aria-checked="true" data-i18n-aria-label="macosMapCommandTo"></button>
                 </div>
 
                 <div class="switch-row">
                   <strong data-i18n="allowSelfSignedTls">允許自簽 TLS 憑證</strong>
-                  <button type="button" class="toggle on" id="toggleSelfSigned"></button>
+                  <button type="button" class="toggle on" id="toggleSelfSigned" role="switch" aria-checked="true" data-i18n-aria-label="allowSelfSignedTls"></button>
                 </div>
 
                 <div class="switch-row">
@@ -481,7 +481,7 @@
     </div>
     <div id="hostMistExtras" class="panel-stack">
       <div class="field-row">
-        <div class="field" style="flex:1"><label for="hostMistId" data-i18n="mistAddress">MistStream ID 或直連位址</label><input id="hostMistId" class="mono" maxlength="255" placeholder="000 000"></div>
+        <div class="field" style="flex:1"><label for="hostMistId" data-i18n="mistAddress">MistStream ID 或直連位址</label><input id="hostMistId" class="mono" maxlength="255" placeholder="0000 0000"></div>
         <div class="field" style="flex:1"><label for="hostMistPassword" data-i18n="mistHomePwdSaved">家門密碼</label><input id="hostMistPassword" type="password" autocomplete="off"></div>
       </div>
       <div class="field">
@@ -494,19 +494,19 @@
     <div class="switch-grid-2col">
       <div class="switch-row compact">
         <strong data-i18n="rememberPassword">記住密碼</strong>
-        <button type="button" class="toggle on" id="toggleHostSavePwd"></button>
+        <button type="button" class="toggle on" id="toggleHostSavePwd" role="switch" aria-checked="true" data-i18n-aria-label="rememberPassword"></button>
       </div>
       <div class="switch-row compact">
         <strong data-i18n="shareClipboard">剪貼簿共用</strong>
-        <button type="button" class="toggle on" id="toggleHostClip"></button>
+        <button type="button" class="toggle on" id="toggleHostClip" role="switch" aria-checked="true" data-i18n-aria-label="shareClipboard"></button>
       </div>
       <div class="switch-row compact" id="hostHookSwitchWrap">
         <strong data-i18n="captureSystemShortcuts">快捷鍵鎖定</strong>
-        <button type="button" class="toggle on" id="toggleHostHook"></button>
+        <button type="button" class="toggle on" id="toggleHostHook" role="switch" aria-checked="true" data-i18n-aria-label="captureSystemShortcuts"></button>
       </div>
       <div class="switch-row compact" id="hostAudioSwitchWrap">
         <strong data-i18n="audioRedirection">聲音回傳</strong>
-        <button type="button" class="toggle on" id="toggleHostAudio"></button>
+        <button type="button" class="toggle on" id="toggleHostAudio" role="switch" aria-checked="true" data-i18n-aria-label="audioRedirection"></button>
       </div>
     </div>
     <div class="modal-actions">
@@ -531,7 +531,7 @@
     </div>
     <div class="switch-row compact hidden" id="promptUpdateWrap">
       <strong data-i18n="alsoUpdateSavedPassword">同時更新已存密碼</strong>
-      <button type="button" class="toggle on" id="togglePromptUpdate"></button>
+      <button type="button" class="toggle on" id="togglePromptUpdate" role="switch" aria-checked="true" data-i18n-aria-label="alsoUpdateSavedPassword"></button>
     </div>
     <div class="modal-actions">
       <button data-i18n="cancel" class="btn" id="btnPromptCancel">取消</button>
@@ -593,8 +593,8 @@
       <p id="editDavTarget" class="vault-caption vault-mono"></p>
       <div class="field"><label data-i18n="webdavUsername" for="editDavUser">WebDAV 帳號</label><input id="editDavUser"></div>
       <div class="field"><label data-i18n="webdavPassword" for="editDavPwd">WebDAV 密碼</label><input id="editDavPwd" type="password"></div>
-      <label class="gate-dav-check"><input data-i18n="clearSavedWebdavPassword" id="editDavForget" type="checkbox"> 清除已存 WebDAV 密碼</label>
-      <label class="gate-dav-check"><input data-i18n="allowSelfSignedTls" id="editDavInsecure" type="checkbox"> 允許自簽 TLS 憑證</label>
+      <label class="gate-dav-check"><input id="editDavForget" type="checkbox"> <span data-i18n="clearSavedWebdavPassword">清除已存 WebDAV 密碼</span></label>
+      <label class="gate-dav-check"><input id="editDavInsecure" type="checkbox"> <span data-i18n="allowSelfSignedTls">允許自簽 TLS 憑證</span></label>
       <p id="editDavFeedback" class="gate-feedback" role="status"></p>
       <div class="gate-actions"><div class="vault-actions"><button data-i18n="cancel" type="button" class="btn" id="btnEditDavCancel">取消</button><button data-i18n="testConnection" type="button" class="btn" id="btnEditDavTest">測試連線</button></div><button data-i18n="save" type="submit" class="btn btn-primary" id="btnEditDavSave">儲存</button></div>
     </form>
