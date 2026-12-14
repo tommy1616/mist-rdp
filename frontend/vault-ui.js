@@ -36,7 +36,7 @@ async function initializeVaults(localStatus, profiles) {
     const data = await invoke('vault_try_auto_unlock', vaultArgs(vault.id)).catch(() => null);
     if (data) applyVaultData(data,vault.id);
   }));
-  if (!unlockedVaults().length) prepareVaultGate();
+  if (!unlockedVaults().length && !state.activeVault) state.activeVault = LOCAL_VAULT;
   renderVaultWorkspace();
 }
 
@@ -44,13 +44,12 @@ function renderVaultGate() {
   const activeTab = state.tabs.find((t) => t.id === state.activeTabId);
   const home = !activeTab || activeTab.type === 'home';
   const isMist = activeTab?.type === 'mist_stream';
-  const unlocked = unlockedVaults().length > 0;
   renderAppLock();
-  const showGate = state.workspaceLoaded && !appGate.locked && home && (!unlocked || state.gateVisible);
+  const showGate = state.workspaceLoaded && !appGate.locked && home && state.gateVisible;
   $('viewVaultGate').classList.toggle('hidden', !showGate);
-  $('viewHome').classList.toggle('hidden', appGate.locked || !home || !unlocked || showGate);
-  $('viewRdp').classList.toggle('hidden', appGate.locked || home || isMist || !unlocked);
-  $('viewMist')?.classList.toggle('hidden', appGate.locked || !isMist || !unlocked);
+  $('viewHome').classList.toggle('hidden', appGate.locked || !home || showGate);
+  $('viewRdp').classList.toggle('hidden', appGate.locked || home || isMist);
+  $('viewMist')?.classList.toggle('hidden', appGate.locked || !isMist);
   if (typeof syncMistEmbedLayout === 'function') syncMistEmbedLayout();
 }
 
@@ -90,7 +89,6 @@ function updateGateMode() {
   $('gatePwd').autocomplete = create ? 'new-password' : 'current-password';
   $('btnGateTest').classList.toggle('hidden', !remote);
   $('btnGateImport').classList.toggle('hidden', mode !== LOCAL_VAULT);
-  $('btnGateBack').classList.toggle('hidden', !unlockedVaults().length);
   $('gateError').classList.add('hidden');
   $('gateFeedback').textContent = '';
   state.gateRemember = Boolean(getVault(mode)?.status.remember_keychain);
@@ -219,7 +217,7 @@ function renderHosts() {
 
 function renderVaultWorkspace() {
   renderVaultGate();
-  if (appGate.locked || !unlockedVaults().length) return;
+  if (appGate.locked) return;
   updateNavPanels();
   renderHosts();
   renderSidebarGroups();
@@ -295,7 +293,6 @@ async function lockVault(id) {
     vault.status = await invoke('vault_lock',vaultArgs(id));
     delete vault.data;
     state.activeGroup = null;
-    if (!unlockedVaults().length) prepareVaultGate(id);
     selectTab('home');
     renderVaultWorkspace();
   } catch (e) { notify(String(e),true); }

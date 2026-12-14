@@ -133,7 +133,6 @@ function openMistRelayPrompt(req) {
 
 function hasOpenModalOrDialog() {
   if (state.modalOpen || appGate.locked || state.gateVisible) return true;
-  if (typeof unlockedVaults === 'function' && unlockedVaults().length === 0) return true;
   if (document.querySelector('dialog[open]')) return true;
   if (document.querySelector('.modal-backdrop.open')) return true;
   return false;
