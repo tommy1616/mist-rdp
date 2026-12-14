@@ -1486,6 +1486,9 @@ fn run_viewer_with_cmds(
             accepting_keys = allow;
         }
         if !online {
+            // Input is dropped until the first frame; resend the size once connected.
+            sent_initial_resize = false;
+            last_sent_resize = None;
             btn_state.fill(false);
             last_mouse = None;
             let _ = win.update_with_buffer(&display_buf, cur_dims.0, cur_dims.1);
@@ -1632,13 +1635,13 @@ fn run_viewer_with_cmds(
                     sent_initial_resize = true;
                     if size.0 >= 320 && size.1 >= 240 {
                         let (w, h) = compute_vdd_dims(size);
-                        if last_sent_resize != Some((w, h)) {
+                        if last_sent_resize != Some((w, h))
+                            && shared
+                                .out_tx
+                                .send(OutEvent::Reliable(pack_resize_ev(shared.host_now_us(), w, h)))
+                                .is_ok()
+                        {
                             last_sent_resize = Some((w, h));
-                            let _ = shared.out_tx.send(OutEvent::Reliable(pack_resize_ev(
-                                shared.host_now_us(),
-                                w,
-                                h,
-                            )));
                         }
                     }
                 }
