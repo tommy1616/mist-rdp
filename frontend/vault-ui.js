@@ -45,6 +45,10 @@ function renderVaultGate() {
   const home = !activeTab || activeTab.type === 'home';
   const isMist = activeTab?.type === 'mist_stream';
   renderAppLock();
+  if (appGate.locked) {
+    state.inlineUnlockVault = null;
+    $('hostGrid').querySelector('form[data-inline-unlock]')?.remove();
+  }
   const showGate = state.workspaceLoaded && !appGate.locked && home && state.gateVisible;
   $('viewVaultGate').classList.toggle('hidden', !showGate);
   $('viewHome').classList.toggle('hidden', appGate.locked || !home || showGate);
@@ -122,10 +126,8 @@ async function submitVaultGate(event) {
       id = result.profile.id;
       saveProfileView(result.profile);
       data = result.vault_data;
-    } else if (mode === LOCAL_VAULT) {
-      data = await invoke(create ? 'vault_create' : 'vault_unlock', credentials);
     } else {
-      data = await invoke('remote_vault_unlock', { ...credentials, vaultId:id });
+      data = create ? await invoke('vault_create', credentials) : await unlockExistingVault(mode, credentials);
     }
     state.gateVisible = false;
     state.activeVault = id;
@@ -140,79 +142,221 @@ async function submitVaultGate(event) {
   } finally { controls.forEach(el => { el.disabled = false; }); }
 }
 
-const vaultIcon = (remote) => remote
-  ? '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h1m-1 9h1m7-9h3m-3 9h3"/></svg>'
-  : '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></svg>';
-const folderIcon = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
+function deviceIcon(name) {
+  const paths = {
+    bolt: '<path d="M13 2 4 14h7l-1 8 9-12h-7z"/>',
+    pc: '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8m-4-4v4"/>',
+    cloud: '<path d="M17.5 19H7a5 5 0 1 1 1.2-9.86A6 6 0 0 1 19.5 11 4 4 0 0 1 17.5 19z"/>',
+    lock: '<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
+    folder: '<path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+    chev: '<path d="m9 6 6 6-6 6"/>',
+    down: '<path d="m7 10 5 5 5-5"/>',
+    arrow: '<path d="M5 12h14m-6-6 6 6-6 6"/>',
+  };
+  return `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">${paths[name]}</svg>`;
+}
+
+function deviceProtocolIcon(protocol) {
+  return deviceIcon(protocol === 'mist_stream' ? 'bolt' : 'pc');
+}
 
 function selectVault(id, group = null) {
   state.activeNav = 'hosts';
   state.activeVault = id;
   state.activeGroup = group;
+  state.inlineUnlockVault = null;
+  if (group) state.expandedVaults.add(id);
   renderVaultWorkspace();
 }
 
 function renderSidebarGroups() {
   const active = (id, group = null) => state.activeNav === 'hosts' && state.activeVault === id && state.activeGroup === group;
-  $('navHostCount').textContent = unlockedVaults().reduce((n,v) => n + v.data.hosts.length, 0);
-  const branch = (vault) => {
+  $('navHostCount').textContent = unlockedVaults().reduce((count, vault) => count + vault.data.hosts.length, 0);
+  $('groupNavList').innerHTML = [...state.vaults.values()].map((vault) => {
     const id = escapeHtml(vault.id);
-    const name = escapeHtml(vault.config ? vault.name : tr('localVault'));
-    const expanded = Boolean(vault.data) && !state.collapsedVaults.has(vault.id);
-    const groups = [...sortGroups(vault), { id:UNGROUPED, name:tr('ungrouped') }];
-    const children = groups.map(group => {
-      const total = vault.data?.hosts.filter(h => (h.group_id || UNGROUPED) === group.id).length || 0;
-      return `<button class="nav-item${active(vault.id,group.id) ? ' active' : ''}" data-vault="${id}" data-group="${escapeHtml(group.id)}"><span class="nav-left">${folderIcon}<span>${escapeHtml(group.name)}</span></span><span class="nav-count">${total}</span></button>`;
-    }).join('');
-    return `<div class="vault-tree-branch"><button class="nav-item${active(vault.id) ? ' active' : ''}" data-vault="${id}"><span class="nav-left">${vaultIcon(vault.config)}<span title="${name}">${name}</span></span><span class="nav-count">${vault.data ? vault.data.hosts.length : tr('lockedShort')}</span></button>${vault.data ? `<button type="button" class="vault-tree-toggle" data-collapse-vault="${id}" aria-expanded="${expanded}" aria-label="${expanded ? tr('collapse') : tr('expand')} ${name}"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m7 10 5 5 5-5"/></svg></button>` : ''}</div>${expanded ? `<div class="vault-tree-children">${children}</div>` : ''}`;
-  };
-  const local = getVault(LOCAL_VAULT);
-  const remotes = [...state.vaults.values()].filter(v => v.config);
-  $('groupNavList').innerHTML = `${local ? `<h2 class="vault-tree-heading">${tr('local')}</h2>${branch(local)}` : ''}<h2 class="vault-tree-heading">${tr('remote')}</h2>${remotes.map(branch).join('')}`;
+    const name = escapeHtml(vault.name);
+    const icon = deviceIcon(!vault.data && vault.status.exists ? 'lock' : vault.config ? 'cloud' : 'pc');
+    const expanded = state.expandedVaults.has(vault.id);
+    const groups = [...sortGroups(vault), { id: UNGROUPED, name: tr('ungrouped') }];
+    const current = active(vault.id) ? ' active" aria-current="page' : '';
+    const children = expanded && vault.data ? groups.map((group) => {
+      const total = vault.data.hosts.filter((host) => (host.group_id || UNGROUPED) === group.id).length;
+      const selected = active(vault.id, group.id) ? ' active" aria-current="page' : '';
+      return `<button class="nav-item${selected}" type="button" data-vault="${id}" data-group="${escapeHtml(group.id)}"><span class="nav-left">${deviceIcon('folder')}<span>${escapeHtml(group.name)}</span></span><span class="nav-count">${total}</span></button>`;
+    }).join('') : '';
+    return `<div class="vault-tree-branch">
+      <button class="nav-item${current}" type="button" data-vault="${id}"><span class="nav-left">${icon}<span title="${name}">${name}</span></span>${vault.data ? `<span class="nav-count">${vault.data.hosts.length}</span>` : ''}</button>
+      ${vault.data ? `<button type="button" class="vault-tree-toggle" data-collapse-vault="${id}" aria-expanded="${expanded}" aria-label="${escapeHtml(tr(expanded ? 'collapse' : 'expand'))} ${name}">${deviceIcon('down')}</button>` : ''}
+    </div>${children ? `<div class="vault-tree-children">${children}</div>` : ''}`;
+  }).join('');
 }
 
-function renderHostCard(host, vaultId) {
-  const isMist = host.protocol === 'mist_stream';
-  const address = isMist
-    ? (typeof formatMistDeviceId === 'function' ? formatMistDeviceId(host.address) : host.address)
-    : (host.port && host.port !== 3389 ? `${host.address}:${host.port}` : host.address);
-  const metaLeft = isMist
-    ? (host.has_password ? tr('mistHomePwdSaved') : tr('mistConsentMode'))
-    : (host.username ? (host.domain ? `${host.domain}\\${host.username}` : host.username) : '—');
-  const tagsHtml = isMist
-    ? `<span class="tag accent">MistStream</span>${host.has_mist_unlock_secret ? `<span class="tag">${tr('mistAutoUnlockTag')}</span>` : ''}`
-    : `${host.shared_folder ? `<span class="tag accent">${tr('shared')}</span>` : ''}<span class="tag">${escapeHtml(resolutionLabel(host.width,host.height))}</span>`;
-  return `<article class="host-card" data-host-card="${escapeHtml(host.id)}" data-owner="${escapeHtml(vaultId)}">
-    <div class="host-top"><div><div class="host-name">${vaultIcon(false)} ${escapeHtml(host.name)}</div><div class="host-addr">${escapeHtml(address)}</div></div><div class="host-tags">${tagsHtml}</div></div>
-    <div class="host-meta"><span class="host-user">${escapeHtml(metaLeft)}</span><div class="host-actions"><button class="btn btn-sm" data-host-action="edit">${tr('edit')}</button><button class="btn btn-sm btn-danger" data-host-action="delete">${tr('delete')}</button><button class="btn btn-sm btn-primary" data-host-action="connect">${tr('connect')}</button></div></div></article>`;
+function visibleSavedDevices() {
+  const selected = getVault(state.activeVault);
+  return (selected ? [selected] : unlockedVaults()).flatMap((vault) => (vault.data?.hosts || [])
+    .filter((host) => !state.activeGroup || (host.group_id || UNGROUPED) === state.activeGroup)
+    .map((host) => ({ ...host, vault_id: vault.id })));
+}
+
+function deviceAddressMatches(host, protocol, address, port = null) {
+  const stored = hostAddresses(host)[protocol];
+  if (protocol === 'mist_stream') {
+    return stored.replace(/[\s-]/g, '').toLowerCase() === address.replace(/[\s-]/g, '').toLowerCase();
+  }
+  return stored.replace(/^\[|\]$/g, '').toLowerCase() === address.toLowerCase() && (!port || (host.port || 3389) === port);
+}
+
+function matchQuickSavedHost(query, parsed) {
+  const selected = visibleSavedDevices();
+  if (!/^(?:rdp|ms|mist):\/\//i.test(query)) {
+    const names = selected.filter((host) => host.name.toLocaleLowerCase() === query.toLocaleLowerCase());
+    if (names.length === 1) return { host: names[0], protocol: names[0].protocol || 'rdp' };
+  }
+  if (!parsed) return null;
+  const addresses = selected.filter((host) => deviceAddressMatches(host, parsed.protocol, parsed.address, parsed.port));
+  return addresses.length === 1 ? { host: addresses[0], protocol: parsed.protocol } : null;
+}
+
+function deviceSearchMatches(host, group, query) {
+  if (!query) return true;
+  const raw = query.replace(/^(?:rdp|ms|mist):\/\//i, '').toLocaleLowerCase();
+  const values = hostAddresses(host);
+  const text = [host.name, group, values.rdp, formatDeviceAddress(values.rdp, 'rdp', host.port)].join(' ').toLocaleLowerCase();
+  return text.includes(raw) || values.mist_stream.toLowerCase().includes(raw.replace(/[\s-]/g, ''));
+}
+
+function isDeviceOnline(host) {
+  return [...state.sessions.values()].some((session) => session.state === 'connected'
+    && session.params.host_id === host.id && (session.params.vault_id || LOCAL_VAULT) === host.vault_id)
+    || (typeof mistState !== 'undefined' && [...mistState.sessions.values()].some((session) => session.state === 'connected'
+      && session.meta.host_id === host.id && (session.meta.vault_id || LOCAL_VAULT) === host.vault_id));
+}
+
+function lastDeviceSession(host, recent) {
+  return recent.find((item) =>
+    (item.hostId === host.id && (item.vaultId || LOCAL_VAULT) === host.vault_id)
+    || (!item.hostId && deviceAddressMatches(host, item.protocol, item.target, item.port)));
+}
+
+function renderDeviceRow(host, options = {}) {
+  const { group = '', lastUsedAt, recentIndex } = options;
+  const recent = recentIndex !== undefined;
+  const protocol = host.protocol || 'rdp';
+  const secondaryProtocol = otherDeviceProtocol(protocol);
+  const addresses = hostAddresses(host);
+  const primary = escapeHtml(formatDeviceAddress(addresses[protocol], protocol, host.port));
+  const secondary = escapeHtml(formatDeviceAddress(addresses[secondaryProtocol], secondaryProtocol, host.port));
+  const action = (name, key) => `<button type="button" data-host-action="${name}">${escapeHtml(tr(key))}</button>`;
+  const actions = recent
+    ? `${!host.id && unlockedVaults().length ? action('save', 'saveToVault') : ''}${action('remove', 'removeRecent')}`
+    : `${secondary ? action('swap', 'swapProtocols') : ''}${action('edit', 'edit')}${action('delete', 'delete')}`;
+  const owner = escapeHtml(host.vault_id);
+  const id = escapeHtml(host.id);
+  return `<article class="device-row"${recent ? ` data-recent-idx="${recentIndex}"` : ''} data-host-card="${id}" data-owner="${owner}">
+    <div class="device-who"><span class="device-dot${host.id && isDeviceOnline(host) ? ' online' : ''}" aria-hidden="true"></span><span class="device-name" title="${escapeHtml(host.name)}">${escapeHtml(host.name)}</span>${group ? `<span class="device-tag" title="${escapeHtml(group)}">#${escapeHtml(group)}</span>` : ''}</div>
+    <div class="device-address mono">
+      <span class="device-primary" title="${primary}">${deviceProtocolIcon(protocol)}<span>${primary}</span></span>
+      ${secondary ? `<button class="device-secondary" type="button" data-host-action="secondary" title="${escapeHtml(tr(secondaryProtocol === 'rdp' ? 'rdpLabel' : 'mistStreamLabel'))} · ${secondary}">${deviceProtocolIcon(secondaryProtocol)}<span>${secondary}</span>${deviceIcon('arrow')}</button>` : ''}
+    </div>
+    <div class="device-end"><span class="device-time">${lastUsedAt ? escapeHtml(formatRelativeTime(lastUsedAt)) : '—'}</span>
+      <div class="device-ops">
+        <button class="device-connect" type="button" data-host-action="connect">${escapeHtml(tr('connect'))}</button>
+        ${actions ? `<details class="device-menu"><summary class="device-more" aria-label="${escapeHtml(tr('deviceActions'))}">⋯</summary><div class="device-menu-actions">${actions}</div></details>` : ''}
+      </div>
+    </div>
+  </article>`;
+}
+
+function renderLockedDeviceSource(vault) {
+  const id = escapeHtml(vault.id);
+  const active = state.inlineUnlockVault === vault.id;
+  const label = escapeHtml(tr(vault.status.exists ? 'unlock' : 'createVault'));
+  return `<div class="device-locked">${deviceIcon('lock')}<span>${escapeHtml(vault.name)}</span><button type="button" data-unlock-vault="${id}" aria-expanded="${active}">${label}${deviceIcon('chev')}</button></div>${
+    active ? `<form class="device-unlock" data-inline-unlock="${id}">
+      <input name="password" type="password" autocomplete="current-password" required placeholder="${escapeHtml(tr('vaultPassword'))}" aria-label="${escapeHtml(tr('vaultPassword'))}">
+      ${state.platform === 'windows' && vault.status.windows_hello_available === true ? `<label><input type="checkbox" name="remember"${vault.status.remember_keychain ? ' checked' : ''}> ${escapeHtml(tr('useWindowsHelloRemember'))}</label>` : ''}
+      <button class="btn btn-sm" type="submit">${escapeHtml(tr('unlock'))}</button>
+      <span class="device-unlock-error" role="alert"></span>
+    </form>` : ''}`;
+}
+
+function savedRecentHost(item) {
+  if (item.hostId) {
+    const vaultId = item.vaultId || LOCAL_VAULT;
+    const host = hostById(vaultId, item.hostId);
+    if (host) return { ...host, vault_id: vaultId };
+  }
+  return null;
+}
+
+function recentDevice(item, saved) {
+  return saved || { name: item.label, protocol: item.protocol, address: item.target, port: item.port, vault_id: item.vaultId || LOCAL_VAULT };
 }
 
 function renderHosts() {
-  const vault = getVault(state.activeVault);
-  const open = Boolean(vault?.data);
-  if (open && state.activeGroup && state.activeGroup !== UNGROUPED && !vault.data.groups.some(g => g.id === state.activeGroup)) state.activeGroup = null;
-  const group = vault?.data?.groups.find(g => g.id === state.activeGroup);
-  const groupName = group?.name || (state.activeGroup === UNGROUPED ? tr('ungrouped') : null);
-  const list = vault ? [vault] : unlockedVaults();
-  const hostsFor = (v) => (v.data?.hosts || []).filter(h => !state.activeGroup || (h.group_id || UNGROUPED) === state.activeGroup);
-  const count = list.reduce((n,v) => n + hostsFor(v).length,0);
-  $('hostsTitle').textContent = groupName || vault?.name || tr('allHosts');
-  $('hostsCaption').textContent = vault && !open ? tr('vaultLocked') : `${groupName ? `${vault.name} / ${groupName} · ` : ''}${tr('hostCount', { count })}${vault ? '' : tr('unlockedVaultCount', { n: list.length })}`;
-  for (const [id,show] of Object.entries({ btnNewGroup:open, btnRenameGroup:!!group, btnDeleteGroup:!!group,
-    btnNewHost:!vault || open, btnUnlockVault:!!vault && !open, btnLockVault:open, btnSidebarSync:open && !!vault.config })) {
-    $(id).classList.toggle('hidden', !show);
+  if (appGate.locked || state.activeNav === 'settings') return;
+  const selected = getVault(state.activeVault);
+  const open = Boolean(selected?.data);
+  if (open && state.activeGroup && state.activeGroup !== UNGROUPED && !selected.data.groups.some((group) => group.id === state.activeGroup)) {
+    state.activeGroup = null;
   }
-  $('btnSidebarSync').disabled = Boolean(vault?.syncRunning);
-  $('hostEmpty').classList.toggle('hidden', !vault || open);
-  $('hostEmpty').textContent = tr('unlockToView');
-  $('hostGrid').innerHTML = list.filter(v => v.data).map(v => {
-    const hosts = hostsFor(v);
-    const groups = [...sortGroups(v), {id:UNGROUPED,name:tr('ungrouped')}].filter(g => !state.activeGroup || g.id === state.activeGroup);
-    return `<section class="vault-lane"><header><h3>${vaultIcon(v.config)} ${escapeHtml(v.name)}</h3><span class="nav-count">${hosts.length}</span></header>${groups.map(g => {
-      const cards = hosts.filter(h => (h.group_id || UNGROUPED) === g.id).map(h => renderHostCard(h,v.id)).join('');
-      return cards ? `<h4>${escapeHtml(g.name)}</h4>${cards}` : '';
-    }).join('') || `<p class="vault-empty">${tr('noHostsYet')}</p>`}</section>`;
-  }).join('');
+  const group = selected?.data?.groups.find((candidate) => candidate.id === state.activeGroup);
+  const groupName = group?.name || (state.activeGroup === UNGROUPED ? tr('ungrouped') : '');
+  const recentOnly = state.activeNav === 'recent';
+  const recent = loadRecentSessions();
+  const query = $('quickAddr').value.trim();
+  const saved = visibleSavedDevices();
+  const sources = selected ? [selected] : [...state.vaults.values()];
+  const grid = $('hostGrid');
+  const existingForm = grid.querySelector('form[data-inline-unlock]');
+  const focused = existingForm?.contains(document.activeElement) ? document.activeElement : null;
+  $('hostsTitle').textContent = recentOnly ? tr('recentSessions') : groupName || selected?.name || tr('allDevices');
+  $('hostsCaption').textContent = selected?.data ? tr('hostCount', { count: saved.length }) : '';
+  const buttons = {
+    btnNewGroup: open, btnRenameGroup: Boolean(group), btnDeleteGroup: Boolean(group),
+    btnNewHost: unlockedVaults().length > 0, btnUnlockVault: Boolean(selected && !open && !selected.config),
+    btnLockVault: open, btnSidebarSync: open && Boolean(selected.config),
+    btnClearRecent: recentOnly && recent.length > 0,
+  };
+  for (const [id, show] of Object.entries(buttons)) $(id)?.classList.toggle('hidden', !show);
+  $('btnSidebarSync').disabled = Boolean(selected?.syncRunning);
+
+  let html;
+  if (recentOnly) {
+    const displayed = new Set();
+    html = recent.map((item, index) => {
+      const vaultId = item.vaultId || LOCAL_VAULT;
+      if (item.hostId && !getVault(vaultId)?.data) return '';
+      const host = savedRecentHost(item);
+      const key = host ? `${vaultId}:${host.id}` : item.key;
+      const row = recentDevice(item, host);
+      if (!deviceSearchMatches(row, '', query) || displayed.has(key)) return '';
+      displayed.add(key);
+      return renderDeviceRow(row, { lastUsedAt: item.lastUsedAt, recentIndex: index });
+    }).join('');
+  } else {
+    html = sources.map((vault) => {
+      if (!vault.data) return (vault.status.exists || selected) && (!query || selected) ? renderLockedDeviceSource(vault) : '';
+      const groups = new Map(vault.data.groups.map((entry) => [entry.id, entry.name]));
+      const rows = saved.filter((host) => host.vault_id === vault.id).map((host) => {
+        const label = groups.get(host.group_id) || '';
+        if (!deviceSearchMatches(host, label, query)) return '';
+        return renderDeviceRow(host, { group: label, lastUsedAt: lastDeviceSession(host, recent)?.lastUsedAt });
+      }).join('');
+      if (!rows) return '';
+      return `${!selected ? `<div class="device-group"><strong>${escapeHtml(vault.name)}</strong></div>` : ''}${rows}`;
+    }).join('');
+  }
+  grid.innerHTML = html;
+  if (existingForm?.dataset.inlineUnlock === state.inlineUnlockVault) {
+    const replacement = grid.querySelector('form[data-inline-unlock]');
+    if (replacement) {
+      replacement.replaceWith(existingForm);
+      focused?.focus();
+    }
+  }
+  $('hostEmpty').classList.toggle('hidden', Boolean(html));
+  $('hostEmpty').textContent = tr(query ? 'noMatchingDevices' : recentOnly ? 'noRecentSessions' : 'noHostsYet');
 }
 
 function renderVaultWorkspace() {
@@ -222,7 +366,6 @@ function renderVaultWorkspace() {
   renderHosts();
   renderSidebarGroups();
   renderVaultSettings();
-  if (typeof renderRecentSessions === 'function') renderRecentSessions();
 }
 
 function renderVaultSettings() {
@@ -237,12 +380,6 @@ function renderVaultSettings() {
   $('toggleSelfSigned').classList.toggle('on', owner.data.settings.accept_self_signed_tls);
   $('btnImportVault').hidden = owner.id !== LOCAL_VAULT;
   $('vaultPasswordRemoteHint').classList.toggle('hidden', owner.id === LOCAL_VAULT);
-  const relayInput = $('settingsMistRelay');
-  if (relayInput && document.activeElement !== relayInput) {
-    relayInput.value = owner.data.settings.default_mist_relay || '';
-  }
-  $('btnSettingsRelayApplyHost')?.classList.toggle('hidden', state.platform !== 'windows');
-  if (typeof syncMistRelayHints === 'function') syncMistRelayHints();
   $('webdavList').innerHTML = [...state.vaults.values()].filter(v => v.config).map(v => {
     const cfg = v.config;
     const address = `${cfg.webdav_url.replace(/\/+$/,'')}/${cfg.webdav_file_name}`;
@@ -358,6 +495,138 @@ async function runSyncNow(id,{silent=false}={}) {
   }
 }
 
+async function submitInlineVaultUnlock(event) {
+  const form = event.target.closest('form[data-inline-unlock]');
+  if (!form) return;
+  event.preventDefault();
+  const button = form.querySelector('button[type="submit"]');
+  if (button.disabled) return;
+  const id = form.dataset.inlineUnlock;
+  const vault = getVault(id);
+  if (!vault || vault.data) return;
+  const inputs = new FormData(form);
+  const credentials = {
+    masterPassword: inputs.get('password'),
+    rememberKeychain: inputs.has('remember') || (!form.elements.remember && Boolean(vault.status.remember_keychain)),
+  };
+  const message = form.querySelector('[role="alert"]');
+  message.textContent = '';
+  button.disabled = true;
+  try {
+    const data = await unlockExistingVault(id, credentials);
+    if (state.inlineUnlockVault === id) state.inlineUnlockVault = null;
+    if (form.isConnected) form.reset();
+    applyVaultData(data, id);
+  } catch (error) {
+    message.textContent = error instanceof Error ? error.message : String(error);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function pickRecentRow(row) {
+  const index = row.dataset.recentIdx;
+  return index === undefined ? null : loadRecentSessions()[Number(index)] || null;
+}
+
+function pickDeviceRow(row) {
+  const vaultId = row.dataset.owner;
+  const host = row.dataset.hostCard ? hostById(vaultId, row.dataset.hostCard) : null;
+  return host ? { ...host, vault_id: vaultId } : null;
+}
+
+async function handleDeviceClick(event) {
+  const unlock = event.target.closest('[data-unlock-vault]');
+  if (unlock) {
+    const id = unlock.dataset.unlockVault;
+    const vault = getVault(id);
+    if (!vault?.status.exists) {
+      openVaultGate(id);
+      return;
+    }
+    state.inlineUnlockVault = state.inlineUnlockVault === id ? null : id;
+    renderHosts();
+    if (state.inlineUnlockVault) $('hostGrid').querySelector('form input[name=password]')?.focus();
+    else $('hostGrid').querySelector(`[data-unlock-vault="${CSS.escape(id)}"]`)?.focus();
+    return;
+  }
+  const button = event.target.closest('[data-host-action]');
+  const row = button?.closest('.device-row');
+  if (!row) return;
+  const item = pickRecentRow(row);
+  const host = pickDeviceRow(row);
+  if (!host && !item) return;
+  const action = button.dataset.hostAction;
+  if (action === 'connect' || action === 'secondary') {
+    const target = host || recentDevice(item, null);
+    const primary = target.protocol || 'rdp';
+    pulseHomeElement(row);
+    initiateHostConnect(target, action === 'connect' ? primary : otherDeviceProtocol(primary));
+    return;
+  }
+
+  if (action === 'edit' && host) {
+    button.closest('details')?.removeAttribute('open');
+    openHostModal(host);
+  } else if (action === 'save' && item) {
+    button.closest('details')?.removeAttribute('open');
+    openHostModal(null, recentDevice(item, null));
+  } else if (action === 'remove' && item) {
+    if (host) {
+      saveRecentSessions(loadRecentSessions().filter((entry) =>
+        entry.hostId !== host.id || (entry.vaultId || LOCAL_VAULT) !== host.vault_id));
+      renderHosts();
+    } else {
+      removeRecentSession(Number(row.dataset.recentIdx));
+    }
+  } else if (host && (action === 'swap' || action === 'delete')) {
+    button.disabled = true;
+    try {
+      const args = vaultArgs(host.vault_id);
+      let data;
+      if (action === 'swap') {
+        const protocol = otherDeviceProtocol(host.protocol || 'rdp');
+        const input = {
+          id: host.id, name: host.name,
+          address: host.alternate_address, alternate_address: host.address,
+          port: host.port, protocol, group_id: host.group_id,
+          username: host.username, domain: host.domain, save_password: host.save_password,
+          width: host.width, height: host.height, clipboard_enabled: host.clipboard_enabled,
+          keyboard_hook_enabled: host.keyboard_hook_enabled, audio_enabled: host.audio_enabled,
+          shared_folder: host.shared_folder,
+        };
+        data = await invoke('vault_save_host', { ...args, input });
+      } else {
+        data = await invoke('vault_delete_host', { ...args, id: host.id });
+      }
+      applyVaultData(data, host.vault_id);
+      notify(tr(action === 'delete' ? 'hostDeleted' : 'saved'));
+    } catch (error) {
+      notify(String(error), true);
+    } finally {
+      button.disabled = false;
+    }
+  }
+}
+
+function connectDeviceOnDoubleClick(event) {
+  if (event.target.closest('button, summary')) return;
+  const row = event.target.closest('.device-row');
+  if (!row) return;
+  const item = pickRecentRow(row);
+  const host = pickDeviceRow(row) || (item && recentDevice(item, null));
+  if (host) {
+    pulseHomeElement(row);
+    initiateHostConnect(host);
+  }
+}
+
+async function unlockExistingVault(id, credentials) {
+  return id === LOCAL_VAULT
+    ? invoke('vault_unlock', credentials)
+    : invoke('remote_vault_unlock', { ...credentials, vaultId: id });
+}
+
 function wireVaultUi() {
   if (invoke) setInterval(() => {
     if (!appGate.locked) unlockedVaults().filter(v => v.config).forEach(v => runSyncNow(v.id,{silent:true}));
@@ -375,6 +644,8 @@ function wireVaultUi() {
     $('gateMode').disabled = false;
   };
   $('btnAddWebdav').onclick = () => openVaultGate('webdav');
+  $('btnAddSource').onclick = () => openVaultGate('webdav');
+  $('btnClearRecent').onclick = clearRecentSessions;
   $('btnUnlockVault').onclick = () => openVaultGate(state.activeVault);
   $('btnLockVault').onclick = () => lockVault(state.activeVault);
   $('btnSidebarSync').onclick = () => runSyncNow(state.activeVault);
@@ -383,36 +654,20 @@ function wireVaultUi() {
     if (button?.dataset.vault) selectVault(button.dataset.vault,button.dataset.group || null);
     const id = button?.dataset.collapseVault;
     if (id) {
-      if (state.collapsedVaults.has(id)) state.collapsedVaults.delete(id);
-      else state.collapsedVaults.add(id);
+      if (state.expandedVaults.has(id)) state.expandedVaults.delete(id);
+      else state.expandedVaults.add(id);
       renderSidebarGroups();
       $('groupNavList').querySelector(`[data-collapse-vault="${CSS.escape(id)}"]`)?.focus();
     }
   };
-  $('hostGrid').onclick = async (event) => {
-    const button = event.target.closest('[data-host-action]');
-    const card = button?.closest('[data-host-card]');
-    if (!card) return;
-    const id = card.dataset.owner;
-    const host = hostById(id,card.dataset.hostCard);
-    if (!host) return;
-    const selected = { ...host, vault_id:id };
-    if (button.dataset.hostAction === 'connect') initiateHostConnect(selected);
-    else if (button.dataset.hostAction === 'edit') openHostModal(selected);
-    else {
-      try {
-        applyVaultData(await invoke('vault_delete_host',{...vaultArgs(id),id:host.id}),id);
-        notify(tr('hostDeleted'));
-      } catch (e) { notify(String(e),true); }
-    }
-  };
-  $('hostGrid').ondblclick = (event) => {
-    if (event.target.closest('button')) return;
-    const card = event.target.closest('[data-host-card]');
-    if (!card) return;
-    const host = hostById(card.dataset.owner,card.dataset.hostCard);
-    if (host) initiateHostConnect({ ...host,vault_id:card.dataset.owner });
-  };
+  $('hostGrid').onclick = handleDeviceClick;
+  $('hostGrid').onsubmit = submitInlineVaultUnlock;
+  $('hostGrid').ondblclick = connectDeviceOnDoubleClick;
+  document.addEventListener('click', (event) => {
+    $('hostGrid').querySelectorAll('details[open]').forEach((menu) => {
+      if (!menu.contains(event.target)) menu.open = false;
+    });
+  });
   $('hostVault').onchange = () => updateHostGroupOptions($('hostVault').value,'');
   $('settingsVault').onchange = () => { state.settingsVault = $('settingsVault').value; renderVaultSettings(); };
   $('toggleRememberKeychain').onclick = async () => {
@@ -425,61 +680,6 @@ function wireVaultUi() {
   };
   $('toggleMacCmd').onclick = () => updateVaultSetting('mac_cmd_to_ctrl');
   $('toggleSelfSigned').onclick = () => updateVaultSetting('accept_self_signed_tls');
-  $('btnSettingsRelayTest')?.addEventListener('click', () => {
-    if (typeof testMistRelay === 'function') {
-      testMistRelay($('settingsMistRelay'), $('btnSettingsRelayTest'), $('settingsRelayFeedback'));
-    }
-  });
-  const saveSettingsRelay = async () => {
-    const owner = settingsOwner();
-    if (!owner || typeof saveDefaultMistRelay !== 'function') return;
-    const btn = $('btnSettingsRelaySave');
-    if (btn?.disabled) return;
-    if (btn) btn.disabled = true;
-    try {
-      await saveDefaultMistRelay($('settingsMistRelay').value, owner.id);
-      setRelayFeedback?.($('settingsRelayFeedback'), tr('saved'), 'ok');
-      notify(tr('saved'));
-    } catch (e) {
-      setRelayFeedback?.($('settingsRelayFeedback'), String(e), 'err');
-      notify(String(e), true);
-    } finally {
-      if (btn) btn.disabled = false;
-    }
-  };
-  $('btnSettingsRelaySave')?.addEventListener('click', saveSettingsRelay);
-  $('settingsMistRelay')?.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      saveSettingsRelay();
-    }
-  });
-  $('btnSettingsRelayApplyHost')?.addEventListener('click', async () => {
-    const owner = settingsOwner();
-    const relay = $('settingsMistRelay')?.value.trim() || '';
-    if (!relay) {
-      setRelayFeedback?.($('settingsRelayFeedback'), tr('mistRelayEnterFirst'), 'err');
-      $('settingsMistRelay')?.focus();
-      return;
-    }
-    const btn = $('btnSettingsRelayApplyHost');
-    if (btn?.disabled) return;
-    if (btn) btn.disabled = true;
-    try {
-      if (owner && typeof saveDefaultMistRelay === 'function') {
-        await saveDefaultMistRelay(relay, owner.id);
-      }
-      mistState.hostStatus = await invoke('mist_host_save_config', { input: { relay } });
-      if (typeof renderMistHostCard === 'function') renderMistHostCard();
-      setRelayFeedback?.($('settingsRelayFeedback'), tr('mistRelayAppliedToHost'), 'ok');
-      notify(tr('mistRelayAppliedToHost'));
-    } catch (e) {
-      setRelayFeedback?.($('settingsRelayFeedback'), String(e), 'err');
-      notify(String(e), true);
-    } finally {
-      if (btn) btn.disabled = false;
-    }
-  });
   $('webdavList').onclick = async (event) => {
     const button = event.target.closest('[data-profile-action]');
     const vault = getVault(button?.closest('[data-profile]')?.dataset.profile);

@@ -43,7 +43,7 @@
 
 ## 截圖
 
-| 首頁（多保管庫看板與多分頁） | 設定（含預設 MistStream 中繼與連線測試） |
+| 首頁（多來源與分頁） | 設定 |
 |---|---|
 | <img src="docs/screenshots/hosts-zh-TW.png" alt="首頁"> | <img src="docs/screenshots/settings-zh-TW.png" alt="設定"> |
 | **App 鎖定** | **English UI** |
@@ -55,13 +55,9 @@
 
 MistStream 的裝置 ID 連線需要自架中繼。從 GitHub Releases 取得 MistRelay 的 Linux 套件，解壓後執行 `sudo bash ./install-linux-systemd.sh`，並在 VPS 防火牆放行 UDP 7701。[MistRelay 的部署文件](relay/README.md)說明如何驗證服務及查看管理頁。
 
-在「**設定 → MistStream 預設中繼伺服器**」填寫一次中繼地址即可，欄位接受公網 IPv4 或網域（預設 UDP 7701，使用其他埠時可填 `relay.example.com:8801`），並可隨加密保管庫同步到多台裝置：
+從側欄底部開啟中繼清單，可新增或移除 IPv4 位址、網域，預設使用 UDP 7701。若要指定連接埠，可填入例如 `relay-a.example.com:8801`。每台電腦有一份本機清單，連出與被連共用。Windows 變更由系統管理員授權，因為清單也供被控服務使用。
 
-- **多台電腦共用同一個中繼**：新增或編輯主機時把自訂中繼留空，即自動套用預設中繼；快速連線與最近連線也會優先採用預設中繼。若個別主機需要連往其他中繼，仍可在「編輯主機」單獨覆寫。
-- **內建連線測試與一鍵同步**：設定頁、被控端「家門密碼與進階」、主機編輯與提示視窗皆提供「**測試連線**」按鈕，直接發送 UDP 探測確認中繼可達與延遲；Windows 端另可在設定頁一鍵「同步至本機被控端」。
-- **未設定時自動引導**：若尚未設定預設中繼即嘗試以裝置 ID 連線，介面會自動彈出提示視窗，讓你填入並可選擇儲存為預設中繼後直接連線。
-
-<img src="docs/screenshots/mist-relay-zh-TW.png" alt="MistStream 中繼設定與連線測試（示範資料）">
+MistRDP 開啟以及展開中繼清單時會測量延遲。裝置 ID 連線依延遲排序，失敗後嘗試下一個節點。預設清單為空，可以輸入 `ms://` 加上區網 IP 或 IP 與連接埠，直接連線至 MistStream 主機。
 
 ## 下載
 
@@ -134,7 +130,7 @@ MistRDP 有兩種快捷鍵模式，可在遠端連線中按標題列右側的按
   - 可建立或連線多個 WebDAV 保管庫，並可個別測試連線。
   - App 解鎖期間，已解鎖的 WebDAV 保管庫每 10 秒同步一次，每個保管庫同一時間只跑一個同步。
   - 首次建立使用 `If-None-Match: *`，更新使用強 `ETag` 搭配 `If-Match`，版本衝突時會重新取得並合併後重試。
-  - 主機、群組與預設 MistStream 中繼設定都在裝置上合併；刪除的項目以墓碑保留，離線很久的裝置回來也不會讓已刪除的資料復活。
+  - 主機與群組都在裝置上合併。刪除的項目以墓碑保留，離線很久的裝置回來也不會讓已刪除的資料復活。
 - **本機保管庫位置**：Windows 為 `%ProgramData%\MistRDP\mist-rdp.vault.json`。若目標為空，會自動複製舊的加密保管庫，**舊檔保留、不會覆蓋**；舊版 WebDAV 連線會變成獨立的遠端保管庫。
 - **App 主密碼**只以雜湊存在本機的 `app-security.json`，**不會同步**到 WebDAV。
 - **多語言（i18n）**：內建繁體中文與 English，在「設定 → 語言」即時切換；新增語言只需複製 `frontend/locales/en.js` 翻譯後註冊即可，詳見[貢獻指南](CONTRIBUTING.md)。
@@ -164,14 +160,15 @@ mist-rdp/
 │   ├── i18n.js                # tr() 與語言切換
 │   ├── locales/               # zh-TW.js、en.js 語言包
 │   ├── app.js                 # 主程式與 RDP 遠端工作階段
-│   ├── mist-ui.js             # MistStream 介面、預設中繼、連線測試與最近連線
+│   ├── mist-ui.js             # MistStream 介面、中繼清單與連線
 │   ├── vault-ui.js            # 多保管庫介面與同步排程
 │   └── app-security.js        # App 鎖定介面
 ├── src-tauri/                 # Tauri v2 + IronRDP Rust 後端
 │   └── src/
 │       ├── main.rs            # Tauri 命令與視窗生命週期
 │       ├── rdp.rs             # 多工作階段 IronRDP 引擎（畫面、音訊、剪貼簿、RDPDR）
-│       ├── mist_bridge.rs     # MistStream Host／Viewer 橋接與中繼探測命令
+│       ├── mist_bridge.rs     # MistStream Host／Viewer 橋接
+│       ├── relays.rs          # 共用中繼清單、移轉與延遲探測
 │       ├── vault.rs           # Argon2id + AES-256-GCM 保管庫、LWW 合併、滾動備份
 │       ├── profiles.rs        # WebDAV 保管庫登錄與各自快取
 │       ├── sync.rs            # 零知識 WebDAV 同步引擎

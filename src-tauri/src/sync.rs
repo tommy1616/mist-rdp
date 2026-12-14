@@ -745,6 +745,8 @@ mod tests {
             audio_enabled: true,
             shared_folder: String::new(),
             protocol: crate::vault::HostProtocol::Rdp,
+            alternate_address: String::new(),
+            alternate_password: None,
             mist_relay: String::new(),
             mist_unlock_secret: None,
             updated_at: 0,

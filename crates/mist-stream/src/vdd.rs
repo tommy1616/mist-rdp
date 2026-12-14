@@ -629,10 +629,16 @@ impl VddSession {
         self.skip_topology_restore.store(skip, Ordering::Release);
     }
 
-    /// Create or resize the MistVDD virtual display to `(width, height, refresh_hz)`, switch to
-    /// MistVDD-only display topology at `(0, 0)` so all windows/taskbar reflow cleanly onto the
-    /// client resolution, and return the active GDI display device (`\\.\DISPLAYx`).
-    pub fn apply_mode(&self, width: u32, height: u32, refresh_hz: u32) -> Result<VddDisplayTarget> {
+    /// Create or resize the MistVDD virtual display and return its active GDI device.
+    /// An explicit privacy request requires the virtual path to be the only active display.
+    /// Legacy settings retain the original best-effort switch to a virtual-only topology.
+    pub fn apply_mode(
+        &self,
+        width: u32,
+        height: u32,
+        refresh_hz: u32,
+        monitor_off: Option<bool>,
+    ) -> Result<VddDisplayTarget> {
         if !crate::win_desktop::can_safely_use_vdd() {
             bail!("aborting MistVDD apply_mode: active RDP session or non-console session detected");
         }
@@ -685,7 +691,10 @@ impl VddSession {
 
         // Step 2: If physical monitor(s) are also active, switch to Virtual Display Only at (0,0)
         // so the user's open windows, taskbar, and desktop icons immediately move to the stream!
-        if active_count > 1 && crate::win_desktop::can_safely_use_vdd() {
+        if monitor_off != Some(false)
+            && active_count > 1
+            && crate::win_desktop::can_safely_use_vdd()
+        {
             if switch_to_vdd_only(luid_low, luid_high, target_id, w, h, hz) {
                 std::thread::sleep(Duration::from_millis(200));
                 if let Some((new_name, _, _)) = resolve_active_vdd(luid_low, luid_high, target_id) {
@@ -699,6 +708,13 @@ impl VddSession {
         }
         // Brief settle so DWM finishes mode commit before DXGI DuplicateOutput attaches.
         std::thread::sleep(Duration::from_millis(180));
+
+        if monitor_off == Some(true) {
+            device_name = resolve_active_vdd(luid_low, luid_high, target_id)
+                .filter(|(_, cloned, count)| !cloned && *count == 1)
+                .map(|(name, _, _)| name)
+                .context("MistVDD could not isolate the physical displays")?;
+        }
 
         Ok(VddDisplayTarget {
             device_name,

@@ -728,6 +728,17 @@ pub struct ShimStatus {
     inner: Arc<Mutex<ShimStatusInner>>,
     relay_only: bool,
     relay: SocketAddr,
+    viewer_tasks: Option<Arc<ViewerShimTasks>>,
+}
+
+struct ViewerShimTasks(Vec<tokio::task::AbortHandle>);
+
+impl Drop for ViewerShimTasks {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -746,6 +757,7 @@ impl ShimStatus {
             inner: Arc::new(Mutex::new(ShimStatusInner::default())),
             relay_only,
             relay,
+            viewer_tasks: None,
         }
     }
 
@@ -1490,7 +1502,8 @@ pub async fn shim_viewer_v2_any(
         direct: None,
         cands: Vec::new(),
     }));
-    let status = ShimStatus::new(no_punch, relay);
+    let mut status = ShimStatus::new(no_punch, relay);
+    let mut tasks = Vec::new();
     let live = |d: &Option<(SocketAddr, Instant)>| {
         d.filter(|(_, t)| t.elapsed() < Duration::from_secs(2))
             .map(|x| x.0)
@@ -1513,7 +1526,7 @@ pub async fn shim_viewer_v2_any(
             st.clone(),
             status.inner.clone(),
         );
-        tokio::spawn(async move {
+        tasks.push(tokio::spawn(async move {
             let mut b = vec![0u8; 2064];
             while let Ok((n, from)) = ext.recv_from(&mut b).await {
                 if n == 0 {
@@ -1588,14 +1601,14 @@ pub async fn shim_viewer_v2_any(
                     let _ = loc.send_to(&b[..n], d).await;
                 }
             }
-        });
+        }).abort_handle());
     }
 
     // Local Quinn -> external (direct or relay)
     {
         let (ext, loc, st) = (ext.clone(), loc.clone(), st.clone());
         let dev_id = device_id_vec.clone();
-        tokio::spawn(async move {
+        tasks.push(tokio::spawn(async move {
             // Reserve hdr_len bytes header: ['x'|'X', 'V', id(6|8), tag(2)]
             let mut b = vec![0u8; 2064];
             // b[hdr_len - 1] receives the loopback marker; n includes it.
@@ -1622,13 +1635,13 @@ pub async fn shim_viewer_v2_any(
                     let _ = ext.send_to(&b[..hdr_len - 1 + n], relay).await;
                 }
             }
-        });
+        }).abort_handle());
     }
 
     // Heartbeat + hole punch loop
     {
         let (ext, st, status_inner) = (ext.clone(), st.clone(), status.inner.clone());
-        tokio::spawn(async move {
+        tasks.push(tokio::spawn(async move {
             let mut tick = 0u64;
             let mut was_live = false;
             loop {
@@ -1661,9 +1674,10 @@ pub async fn shim_viewer_v2_any(
                 tick += 1;
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-        });
+        }).abort_handle());
     }
 
+    status.viewer_tasks = Some(Arc::new(ViewerShimTasks(tasks)));
     Ok((loc_addr, status))
 }
 

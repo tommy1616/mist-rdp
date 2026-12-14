@@ -17,7 +17,8 @@ const state = {
   wsToken: '',
   ws: null,
   vaults: new Map(),
-  collapsedVaults: new Set(),
+  expandedVaults: new Set(),
+  inlineUnlockVault: null,
   activeVault: null,
   settingsVault: 'local',
   gateVisible: false,
@@ -25,7 +26,7 @@ const state = {
   sharePresets: [],
   activeNav: 'hosts',
   activeGroup: null,
-  tabs: [{ id: 'home', type: 'home', title: tr('hosts') }],
+  tabs: [{ id: 'home', type: 'home', title: tr('home') }],
   activeTabId: 'home',
   sessions: new Map(),
   pendingPrompt: null,
@@ -93,7 +94,7 @@ function populateResolutionSelects() {
   const baseOpts = RESOLUTION_PRESETS.map(
     (p) => `<option value="${p.value}">${p.label}</option>`
   ).join('');
-  $('quickRes').innerHTML = baseOpts;
+  if ($('quickRes')) $('quickRes').innerHTML = baseOpts;
   $('hudResSelect').innerHTML = baseOpts;
   $('hostResPreset').innerHTML = baseOpts + `<option value="custom">${tr('custom')}</option>`;
 }
@@ -720,7 +721,18 @@ function schedulePresent(sess) {
 function handleSessionStatus(payload) {
   const sess = state.sessions.get(payload.session_id);
   if (!sess) return;
+  const wasConnected = sess.state === 'connected';
   sess.state = payload.state;
+  if (payload.state === 'connected' && !sess.recentRecorded) {
+    sess.recentRecorded = true;
+    const opts = sess.params;
+    recordRecentSession({
+      protocol: 'rdp', target: opts.host, port: opts.port || 3389,
+      label: opts.title || opts.host, hostId: opts.host_id || null, vaultId: opts.vault_id || null
+    });
+  } else if (wasConnected !== (payload.state === 'connected')) {
+    renderHosts();
+  }
   sess.code = payload.code || null;
   sess.message = payload.message || '';
   if (payload.width) sess.fbW = payload.width;
@@ -935,22 +947,23 @@ function renderActiveRdpChrome(sess) {
   }
 }
 
-function initiateHostConnect(host) {
-  if (host.protocol === 'mist_stream' && typeof launchMistConnect === 'function') {
+function initiateHostConnect(host, protocol = host.protocol || 'rdp') {
+  const target = hostAddresses(host)[protocol];
+  if (!target) return;
+  if (protocol === 'mist_stream') {
     launchMistConnect({
       host_id: host.id && host.id !== 'quick' ? host.id : null,
       vault_id: host.vault_id || null,
-      target: host.address,
-      password: host.password || null,
-      relay: host.mist_relay || null,
-      label: host.name || host.address,
+      target,
+      label: host.name || target,
       clipboard_enabled: host.clipboard_enabled ?? true
     });
     return;
   }
+  host = { ...host, address: target };
   const [w, h] = resolveRequestedSize(host.width || 0, host.height || 0);
   const needUser = !host.username;
-  const needPwd = !host.has_password;
+  const needPwd = !hostHasPassword(host, 'rdp');
 
   if (needUser || needPwd) {
     openPromptModal({
@@ -1047,16 +1060,6 @@ async function launchRdpSession(opts) {
   };
   state.sessions.set(sid, sess);
   state.tabs.push({ id: sid, type: 'rdp', title: opts.title });
-  if (typeof recordRecentSession === 'function') {
-    recordRecentSession({
-      protocol: 'rdp',
-      target: opts.host,
-      port: opts.port || 3389,
-      label: opts.title || opts.host,
-      hostId: opts.host_id || null,
-      vaultId: opts.vault_id || null
-    });
-  }
   selectTab(sid);
 
   await connectSessionTransport(sess, opts.width, opts.height);
@@ -1122,6 +1125,7 @@ function closeRdpTab(sid) {
     if (sess.presentRaf) cancelAnimationFrame(sess.presentRaf);
     sess.canvas.remove();
     state.sessions.delete(sid);
+    renderHosts();
   }
   const idx = state.tabs.findIndex((t) => t.id === sid);
   if (idx > 0) state.tabs.splice(idx, 1);
@@ -1400,6 +1404,7 @@ function wireUiEvents() {
       state.activeNav = el.dataset.nav;
       state.activeVault = null;
       state.activeGroup = null;
+      state.inlineUnlockVault = null;
       renderVaultWorkspace();
     };
   });
@@ -1439,9 +1444,29 @@ function wireUiEvents() {
 
   // Quick Connect
   $('btnQuickConnect').onclick = doQuickConnect;
-  $('quickAddr').addEventListener('keydown', (e) => { if (e.key === 'Enter') doQuickConnect(); });
-  $('quickPort').addEventListener('keydown', (e) => { if (e.key === 'Enter') doQuickConnect(); });
-  $('quickMistRelay')?.addEventListener('keydown', (e) => { if (e.key === 'Enter') doQuickConnect(); });
+  $('quickAddr').addEventListener('input', () => {
+    updateQuickKind();
+    renderHosts();
+  });
+  $('quickAddr').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.isComposing) {
+      e.preventDefault();
+      doQuickConnect();
+    }
+  });
+  document.querySelectorAll('[data-settings-tab]').forEach((button) => {
+    button.onclick = () => {
+      const selected = button.dataset.settingsTab;
+      document.querySelectorAll('[data-settings-tab]').forEach((tab) => {
+        const active = tab.dataset.settingsTab === selected;
+        tab.classList.toggle('active', active);
+        tab.setAttribute('aria-pressed', String(active));
+      });
+      document.querySelectorAll('[data-settings-panel]').forEach((panel) => {
+        panel.classList.toggle('hidden', panel.dataset.settingsPanel !== selected);
+      });
+    };
+  });
   $('btnAddTab').onclick = () => {
     state.activeNav = 'hosts';
     state.activeVault = null;
@@ -1571,7 +1596,7 @@ function wireUiEvents() {
       onSubmit: async ({ username, password, updateSaved }) => {
         if (updateSaved && savedHost) {
           try {
-            const data = await invoke('vault_update_host_credentials', {
+            const data = await invoke('vault_update_host_credentials', { protocol: 'rdp',
               ...vaultArgs(params.vault_id || LOCAL_VAULT),
               hostId: savedHost.id,
               username: username || null,
@@ -1592,53 +1617,135 @@ function wireUiEvents() {
 }
 
 function updateNavPanels() {
-  document.querySelectorAll('[data-nav]').forEach((n) => {
-    n.classList.toggle('active', n.dataset.nav === state.activeNav && !state.activeVault);
+  document.querySelectorAll('[data-nav]').forEach((button) => {
+    const active = button.dataset.nav === state.activeNav && !state.activeVault;
+    button.classList.toggle('active', active);
+    if (active) button.setAttribute('aria-current', 'page');
+    else button.removeAttribute('aria-current');
   });
-  $('panelHosts').classList.toggle('hidden', state.activeNav !== 'hosts');
-  $('panelSettings').classList.toggle('hidden', state.activeNav !== 'settings');
+  const settings = state.activeNav === 'settings';
+  $('panelHosts').classList.toggle('hidden', settings);
+  $('panelSettings').classList.toggle('hidden', !settings);
+  $('quickCommandBar')?.classList.toggle('hidden', settings);
+}
+
+function otherDeviceProtocol(protocol) {
+  return protocol === 'mist_stream' ? 'rdp' : 'mist_stream';
+}
+
+function hostAddresses(host) {
+  const primary = host.protocol || 'rdp';
+  return {
+    [primary]: host.address || '',
+    [otherDeviceProtocol(primary)]: host.alternate_address || '',
+  };
+}
+
+function hostHasPassword(host, protocol) {
+  return Boolean((host.protocol || 'rdp') === protocol ? host.has_password : host.has_alternate_password);
+}
+
+function formatDeviceAddress(address, protocol, port) {
+  if (!address) return '';
+  if (protocol === 'mist_stream') {
+    return /^(?:\d[\s-]*){6}(?:(?:\d[\s-]*){2})?$/.test(address)
+      ? formatMistDeviceId(address)
+      : address;
+  }
+  return port && port !== 3389 ? (address.includes(':') ? '[' + address + ']:' + port : address + ':' + port) : address;
+}
+
+function parseQuickAddress(raw) {
+  let input = raw.trim();
+  const prefix = input.match(/^(rdp|ms|mist):\/\//i);
+  const forcedMist = prefix && prefix[1].toLowerCase() !== 'rdp';
+  if (prefix) input = input.slice(prefix[0].length).trim();
+
+  const digits = input.replace(/[\s-]/g, '');
+  if ((!prefix || forcedMist) && /^(?:\d{6}|\d{8})$/.test(digits)) {
+    return { protocol: 'mist_stream', address: digits };
+  }
+
+  const bracketed = input.match(/^\[([^\]]+)\](?::(\d+))?$/);
+  const hostPort = input.match(/^([^:]+):(\d+)$/);
+  const host = bracketed?.[1] || hostPort?.[1] || input;
+  const portText = bracketed?.[2] || hostPort?.[2];
+  const port = portText ? Number(portText) : null;
+  if (portText && (!Number.isInteger(port) || port < 1 || port > 65535)) return null;
+  const ipv4 = /^\d+(?:\.\d+){3}$/.test(host) && host.split('.').every((part) => Number(part) <= 255);
+  let ipv6 = false;
+  if (host.includes(':')) {
+    try { new URL('http://[' + host + ']/'); ipv6 = true; } catch (_) {}
+  }
+  if (forcedMist) {
+    if (!ipv4 && !ipv6) return null;
+    return {
+      protocol: 'mist_stream',
+      address: port ? (ipv6 ? '[' + host + ']:' + port : host + ':' + port) : host,
+    };
+  }
+  const hostname = /^(?=.{1,253}$)[a-z\d_](?:[a-z\d_-]*[a-z\d_])?(?:\.[a-z\d_](?:[a-z\d_-]*[a-z\d_])?)*\.?$/i.test(host);
+  if (!ipv6 && (!hostname || (bracketed && !ipv6) || (/^[\d.]+$/.test(host) && host.includes('.') && !ipv4))) return null;
+  return { protocol: 'rdp', address: host, port };
+}
+
+function pulseHomeElement(element) {
+  if (!element) return;
+  element.classList.remove('pulse');
+  void element.offsetWidth;
+  element.classList.add('pulse');
+}
+
+function updateQuickKind() {
+  const label = $('quickKind');
+  if (!label) return;
+  const parsed = parseQuickAddress($('quickAddr').value);
+  const protocol = parsed?.protocol || '';
+  if (protocol && label.dataset.protocol !== protocol) pulseHomeElement($('quickField'));
+  label.dataset.protocol = protocol;
+  label.replaceChildren();
+  if (protocol) {
+    const icon = deviceProtocolIcon(protocol);
+    const fragment = document.createRange().createContextualFragment(icon);
+    label.append(fragment, tr(protocol === 'mist_stream' ? 'mistStreamLabel' : 'rdpLabel'));
+  }
+  label.classList.toggle('show', Boolean(protocol));
+}
+
+function selectedRdpPort(id) {
+  const port = Number($(id)?.value);
+  return Number.isInteger(port) && port > 0 && port <= 65535 ? port : 3389;
 }
 
 function doQuickConnect() {
-  const address = $('quickAddr').value.trim();
-  if (!address) { notify(tr('enterHostAddress'), true); return; }
-  autoDetectQuickProto(address);
-  if (mistState.quickProto === 'mist_stream') {
-    launchMistConnect({
-      target: address,
-      relay: $('quickMistRelay').value.trim(),
-      password: null,
-      label: formatMistDeviceId(address)
-    });
+  const input = $('quickAddr').value.trim();
+  const parsed = parseQuickAddress(input);
+  const saved = matchQuickSavedHost(input, parsed);
+  if (!parsed && !saved) { notify(tr('invalidConnectAddress'), true); return; }
+  pulseHomeElement($('quickField'));
+  if (saved) {
+    initiateHostConnect(saved.host, saved.protocol);
     return;
   }
-  const portVal = parseInt($('quickPort').value.trim(), 10);
-  const port = portVal > 0 && portVal <= 65535 ? portVal : 3389;
-  const preset = RESOLUTION_PRESETS.find((p) => p.value === $('quickRes').value);
-
+  const { protocol, address, port } = parsed;
+  const preset = RESOLUTION_PRESETS.find((item) => item.value === $('quickRes')?.value);
   initiateHostConnect({
-    id: 'quick',
-    name: address,
-    address,
-    port,
-    username: '',
-    domain: '',
-    has_password: false,
-    width: preset ? preset.w : 0,
-    height: preset ? preset.h : 0,
-    clipboard_enabled: true,
-    keyboard_hook_enabled: true,
-    audio_enabled: true,
-    shared_folder: ''
+    id: 'quick', protocol, name: formatDeviceAddress(address, protocol), address,
+    port: port || selectedRdpPort('quickPort'), width: preset?.w || 0, height: preset?.h || 0,
   });
 }
 
-function syncHostPwdToggle(hadPwd = false) {
+function syncHostPwdToggle(host = null) {
   $('toggleHostSavePwd').classList.toggle('on', state.hostSavePwd);
-  $('hostPwd').disabled = !state.hostSavePwd;
-  $('hostPwd').placeholder = !state.hostSavePwd
-    ? tr('askOnConnect')
-    : (hadPwd ? tr('keepPassword') : '');
+  for (const [id, protocol] of [['hostPwd', 'rdp'], ['hostMistPassword', 'mist_stream']]) {
+    const field = $(id);
+    field.disabled = !state.hostSavePwd;
+    const saved = host ? hostHasPassword(host, protocol) : field.dataset.saved === 'true';
+    field.dataset.saved = String(saved);
+    field.placeholder = !state.hostSavePwd
+      ? tr('askOnConnect')
+      : (saved ? tr('keepPassword') : '');
+  }
 }
 
 function openGroupDialog(action) {
@@ -1663,19 +1770,22 @@ function openGroupDialog(action) {
   (deleting ? $('btnGroupCancel') : $('groupName')).focus();
 }
 
-function openHostModal(host) {
+function openHostModal(host, draft = null) {
   $('hostModalTitle').textContent = host ? tr('editHost') : tr('newHost');
   $('hostId').value = host ? host.id : '';
-  const proto = host?.protocol === 'mist_stream' ? 'mist_stream' : 'rdp';
-  if ($('hostProtocol')) $('hostProtocol').value = proto;
-  $('hostName').value = host ? host.name : '';
-  $('hostAddr').value = host
-    ? (proto === 'mist_stream' && typeof formatMistDeviceId === 'function' ? formatMistDeviceId(host.address) : host.address)
-    : '';
-  if ($('hostMistRelay')) $('hostMistRelay').value = host?.mist_relay || '';
-  if ($('hostMistUnlock')) $('hostMistUnlock').value = '';
-  if ($('hostClearMistUnlock')) $('hostClearMistUnlock').checked = false;
-  $('hostPort').value = host && host.port && host.port !== 3389 ? host.port : '';
+  const proto = (host || draft)?.protocol || 'rdp';
+  const addresses = hostAddresses(host || draft || {});
+  $('hostProtocol').value = proto;
+  $('hostName').value = (host || draft)?.name || '';
+  $('hostAddr').value = addresses.rdp;
+  $('hostMistId').value = formatDeviceAddress(addresses.mist_stream, 'mist_stream');
+  $('hostMistPassword').value = '';
+  $('hostMistUnlock').value = '';
+  $('hostMistUnlock').placeholder = tr(host?.has_mist_unlock_secret ? 'passwordSavedKeep' : 'mistUnlockPlaceholder');
+  $('hostClearMistUnlock').checked = false;
+  $('hostClearMistUnlockWrap').classList.toggle('hidden', !host?.has_mist_unlock_secret);
+  const port = (host || draft)?.port;
+  $('hostPort').value = port && port !== 3389 ? port : '';
   const vaults = unlockedVaults();
   const picker = $('hostVault');
   const current = host?.vault_id || (getVault(state.activeVault)?.data ? state.activeVault : vaults[0]?.id);
@@ -1716,26 +1826,33 @@ function openHostModal(host) {
   state.hostClip = host ? host.clipboard_enabled : true;
   state.hostHook = host ? host.keyboard_hook_enabled : true;
   state.hostAudio = host ? (host.audio_enabled ?? true) : true;
-  syncHostPwdToggle(Boolean(host?.has_password));
+  syncHostPwdToggle(host || {});
   $('toggleHostClip').classList.toggle('on', state.hostClip);
   $('toggleHostHook').classList.toggle('on', state.hostHook);
   $('toggleHostAudio').classList.toggle('on', state.hostAudio);
 
-  if (typeof setRelayFeedback === 'function') setRelayFeedback($('hostRelayFeedback'), '');
-  if (typeof syncHostModalProtocol === 'function') syncHostModalProtocol(proto, host);
-  if (typeof syncMistRelayHints === 'function') syncMistRelayHints();
   $('hostModal').classList.add('open');
   setModalOpenFlag(true);
-  $('hostAddr').focus();
+  $(proto === 'mist_stream' ? 'hostMistId' : 'hostAddr').focus();
 }
 
 async function saveHostModal() {
-  const address = $('hostAddr').value.trim();
-  if (!address) { notify(tr('enterAddress'), true); return; }
+  const rdpInput = $('hostAddr').value.trim();
+  const mistInput = $('hostMistId').value.trim();
+  if (!rdpInput && !mistInput) { notify(tr('enterAddress'), true); return; }
 
-  const portRaw = $('hostPort').value.trim();
-  const portParsed = portRaw ? parseInt(portRaw, 10) : 3389;
-  const port = portParsed > 0 && portParsed <= 65535 ? portParsed : 3389;
+  const rdp = rdpInput ? parseQuickAddress('rdp://' + rdpInput.replace(/^rdp:\/\//i, '')) : null;
+  const mist = mistInput ? parseQuickAddress('ms://' + mistInput.replace(/^(?:ms|mist):\/\//i, '')) : null;
+  if ((rdpInput && !rdp) || (mistInput && !mist)) { notify(tr('invalidConnectAddress'), true); return; }
+
+  const protocol = $('hostProtocol').value === 'mist_stream'
+    ? (mist ? 'mist_stream' : 'rdp')
+    : (rdp ? 'rdp' : 'mist_stream');
+  const address = protocol === 'rdp' ? rdp?.address : mist?.address;
+  const alternate_address = (protocol === 'rdp' ? mist?.address : rdp?.address) || '';
+  const rdpPassword = state.hostSavePwd && rdp ? $('hostPwd').value : null;
+  const mistPassword = state.hostSavePwd && mist ? $('hostMistPassword').value : null;
+  const port = rdp?.port || selectedRdpPort('hostPort');
 
   const presetVal = $('hostResPreset').value;
   let width = 0;
@@ -1756,38 +1873,38 @@ async function saveHostModal() {
   try {
     const vaultId = $('hostVault').value;
     if (!getVault(vaultId)?.data) throw new Error(tr('unlockTargetFirst'));
+    const existingHostIds = new Set(getVault(vaultId).data.hosts.map((host) => host.id));
     const data = await invoke('vault_save_host', {
       ...vaultArgs(vaultId),
       input: {
         id: $('hostId').value || null,
         name: $('hostName').value.trim(),
         address,
+        alternate_address,
         port,
         group_id: $('hostGroup').value || null,
         username: $('hostUser').value.trim(),
         domain: '',
         save_password: state.hostSavePwd,
-        password: state.hostSavePwd ? $('hostPwd').value : null,
+        password: protocol === 'rdp' ? rdpPassword : mistPassword,
+        alternate_password: protocol === 'rdp' ? mistPassword : rdpPassword,
         width,
         height,
         clipboard_enabled: state.hostClip,
         keyboard_hook_enabled: state.hostHook,
         audio_enabled: state.hostAudio,
         shared_folder: sharedFolder,
-        protocol: $('hostProtocol')?.value || 'rdp',
-        mist_relay: $('hostMistRelay')?.value.trim() || '',
+        protocol,
         mist_unlock_secret: $('hostMistUnlock')?.value || null,
         clear_mist_unlock_secret: Boolean($('hostClearMistUnlock')?.checked)
       }
     });
     applyVaultData(data,vaultId);
-    if (($('hostProtocol')?.value || 'rdp') === 'mist_stream' && typeof linkRecentSessionToHost === 'function') {
-      const savedHost = [...(data?.hosts || [])]
-        .filter((h) => h.protocol === 'mist_stream' && normalizeMistDigits(h.address) === normalizeMistDigits(address))
-        .sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0))[0];
-      if (savedHost) {
-        linkRecentSessionToHost(address, savedHost.id, vaultId, savedHost.mist_relay || '');
-      }
+    if (mist && typeof linkRecentSessionToHost === 'function') {
+      const savedHost = data?.hosts.find((candidate) => $('hostId').value
+        ? candidate.id === $('hostId').value
+        : hostAddresses(candidate).mist_stream === mist.address && !existingHostIds.has(candidate.id));
+      if (savedHost) linkRecentSessionToHost(mist.address, savedHost.id, vaultId);
     }
     $('hostModal').classList.remove('open');
     setModalOpenFlag(false);
@@ -1864,8 +1981,8 @@ function escapeHtml(s) {
 
 
 window.addEventListener('i18n-changed', () => {
-  const keep = ['quickRes', 'hudResSelect', 'hostResPreset', 'hostSharePreset'].map((id) => [id, $(id).value]);
-  state.tabs[0].title = tr('hosts');
+  const keep = ['quickRes', 'hudResSelect', 'hostResPreset', 'hostSharePreset'].flatMap((id) => $(id) ? [[id, $(id).value]] : []);
+  state.tabs[0].title = tr('home');
   const localVault = state.vaults.get(LOCAL_VAULT);
   if (localVault) localVault.name = tr('local');
   populateResolutionSelects();
@@ -1874,9 +1991,8 @@ window.addEventListener('i18n-changed', () => {
   renderTabs();
   updateAppSecurity({});
   renderVaultWorkspace();
-  if (typeof setQuickProto === 'function') setQuickProto(mistState.quickProto);
+  updateQuickKind();
   if (typeof renderMistHostCard === 'function') renderMistHostCard();
-  if (typeof renderRecentSessions === 'function') renderRecentSessions();
   const sess = state.sessions.get(state.activeTabId);
   if (sess) renderActiveRdpChrome(sess);
 });

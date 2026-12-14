@@ -129,89 +129,90 @@
     <!-- Main Layout -->
     <section class="home-layout hidden" id="viewHome">
       <aside class="sidebar">
-        <div class="nav-list">
-          <div class="nav-item active" data-nav="hosts">
-            <span class="nav-left">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="4" width="20" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>
-              <span data-i18n="allHosts">全部主機</span>
-            </span>
+        <nav class="source-nav" data-i18n-aria-label="source">
+          <button type="button" class="nav-item active" data-nav="hosts">
+            <span class="nav-left"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg><span data-i18n="allDevices">全部裝置</span></span>
             <span class="nav-count" id="navHostCount">0</span>
+          </button>
+          <button type="button" class="nav-item" data-nav="recent">
+            <span class="nav-left"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span data-i18n="recentSessions">最近連線</span></span>
+          </button>
+          <div class="source-caption" data-i18n="source">來源</div>
+          <div id="groupNavWrap"><div id="groupNavList"></div></div>
+          <button type="button" id="btnAddSource" class="nav-item nav-add">
+            <span class="nav-left"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span data-i18n="addSyncSource">新增同步來源</span></span>
+          </button>
+        </nav>
+        <section class="mist-host-card hidden" id="mistHostCard">
+          <div class="mist-host-heading">
+            <span data-i18n="thisComputer">這台電腦</span>
+            <button class="toggle" id="btnMistShare" type="button" role="switch" aria-checked="false" data-i18n-aria-label="shareThisComputer"></button>
           </div>
-          <div class="nav-item" data-nav="settings">
-            <span class="nav-left">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-              <span data-i18n="settings">設定</span>
-            </span>
+          <button type="button" class="mist-id-button" id="btnMistCopyId" data-i18n-title="mistCopyId" data-i18n-aria-label="mistCopyId">
+            <code class="mist-id-code" id="mistHostDeviceId">—</code><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>
+          </button>
+          <button type="button" class="mist-summary" id="btnMistHostSummary" aria-controls="mistHostPopover" aria-expanded="false">
+            <span id="mistHostSummary">—</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+          </button>
+          <div class="home-popover host-popover hidden" id="mistHostPopover">
+            <div class="popover-heading" data-i18n="incomingConnections">別人連進來時</div>
+            <label class="popover-control">
+              <span data-i18n="mistHostPolicyLabel">連入方式</span>
+              <select id="mistHostPolicy" class="quick-select">
+                <option data-i18n="mistPolicyBoth" value="consent_or_password">彈窗同意或家門密碼</option>
+                <option data-i18n="mistPolicyPasswordOnly" value="password_only">僅限家門密碼</option>
+                <option data-i18n="mistPolicyConsentOnly" value="consent_only">僅彈窗同意</option>
+              </select>
+            </label>
+            <div class="popover-heading" data-i18n="privacySettings">隱私</div>
+            <label class="popover-control"><span data-i18n="mistBlockLocalInput">鎖定本機鍵鼠</span><input class="privacy-switch" type="checkbox" id="chkMistHostBlockLocal"></label>
+            <label class="popover-control"><span data-i18n="mistLockOnDisconnect">斷線時鎖定 Windows</span><input class="privacy-switch" type="checkbox" id="chkMistHostLockOnDisc"></label>
+            <label class="popover-control"><span data-i18n="mistHostScreenOff">連線時關閉實體螢幕</span><input class="privacy-switch" type="checkbox" id="chkMistHostScreenOff"></label>
+            <div class="popover-status">
+              <span class="mist-badge muted" id="mistHostStatusBadge">—</span>
+              <span class="tag" id="mistHostPwdTag"></span>
+              <div class="hidden" id="mistHostLanAddresses"></div>
+              <div class="mist-active-viewer hidden" id="mistActiveViewerBanner"></div>
+            </div>
+            <div class="popover-actions">
+              <button data-i18n="mistEnableHost" type="button" class="btn btn-sm hidden" id="btnMistSvcInstall">啟用被控服務</button>
+              <button data-i18n="mistStartService" type="button" class="btn btn-sm hidden" id="btnMistSvcStart">啟動服務</button>
+              <button data-i18n="mistStopService" type="button" class="btn btn-sm hidden" id="btnMistSvcStop">停止服務</button>
+              <button data-i18n="mistHostSettings" type="button" class="btn btn-sm" id="btnMistHostSettings">家門密碼與進階</button>
+            </div>
           </div>
-        </div>
-
-        <div id="groupNavWrap">
-          <div id="groupNavList"></div>
-        </div>
-
-        <div class="sidebar-bottom">
-          <button data-i18n="lock" class="btn btn-sm" id="btnAppLock">鎖定</button>
+        </section>
+        <div class="sidebar-footer">
+          <button type="button" id="btnMistRelays" class="relay-summary" aria-controls="mistRelayPopover" aria-expanded="false">
+            <span class="dotsm o" id="mistRelayDot"></span><span id="mistRelayStatus" data-i18n="mistRelayDirect">區網直連</span>
+          </button>
+          <button type="button" id="btnOpenSettings" class="sidebar-gear icon-button" data-nav="settings" data-i18n-title="settings" data-i18n-aria-label="settings"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 0 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3l-.2.1a1.7 1.7 0 0 0-1 1.5v.1a2 2 0 0 1-4 0v-.1a1.7 1.7 0 0 0-1.2-1.6 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 0 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8l-.1-.2a1.7 1.7 0 0 0-1.5-1H3a2 2 0 0 1 0-4h.1a1.7 1.7 0 0 0 1.6-1.2 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 0 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3l.2-.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 0 1 4 0v.1a1.7 1.7 0 0 0 1.2 1.6 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 0 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8l.1.2a1.7 1.7 0 0 0 1.5 1h.1a2 2 0 0 1 0 4h-.1a1.7 1.7 0 0 0-1.5.9z"/></svg></button>
+          <div class="home-popover relay-popover hidden" id="mistRelayPopover">
+            <div class="popover-heading" data-i18n="relayPopoverTitle">中繼 · 連出去和被連共用</div>
+            <div id="mistRelayList"></div>
+            <form id="mistRelayForm" class="relay-form">
+              <input class="mono" id="mistRelayAddress" data-i18n-aria-label="relayAddress" placeholder="relay-a.example.com" required>
+              <button class="btn btn-sm" type="submit" data-i18n="addRelay">新增中繼</button>
+            </form>
+            <p id="mistRelayFeedback" class="relay-feedback" role="status"></p>
+          </div>
         </div>
       </aside>
 
       <div class="main-pane">
-        <!-- Quick Connect Bar -->
-        <div class="quick-bar">
-          <div class="proto-toggle" id="quickProtoToggle" role="tablist">
-            <button type="button" class="proto-pill active" data-proto="rdp">RDP</button>
-            <button type="button" class="proto-pill" data-proto="mist_stream">MistStream</button>
+        <div class="quick-bar" id="quickCommandBar">
+          <div class="quick-field" id="quickField">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
+            <input data-i18n-placeholder="searchOrConnect" data-i18n-aria-label="searchOrConnect" id="quickAddr" class="quick-host" type="text" placeholder="輸入裝置 ID、IP，或搜尋裝置" spellcheck="false">
+            <span class="quick-kind" id="quickKind"></span>
+            <button data-i18n="connect" type="button" class="quick-connect" id="btnQuickConnect">連線</button>
           </div>
-          <input data-i18n-placeholder="hostIpDomain" id="quickAddr" class="quick-host" type="text" placeholder="主機 IP / 網域">
-          <input data-i18n-placeholder="mistRelayPlaceholder" id="quickMistRelay" class="quick-host hidden" type="text" placeholder="IP 或網域，預設埠 7701">
-          <span class="quick-sep" id="quickSep">:</span>
-          <input id="quickPort" class="quick-port" type="number" min="1" max="65535" placeholder="3389">
-          <select id="quickRes" class="quick-select"></select>
-          <button data-i18n="connect" class="btn btn-primary" id="btnQuickConnect">連線</button>
+          <button type="button" id="btnNewHost" class="quick-add icon-button" data-i18n-title="newHost" data-i18n-aria-label="newHost"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
         </div>
 
-        <!-- Hosts Panel -->
         <div id="panelHosts" class="panel-stack">
-          <!-- Local Windows MistStream Host Card -->
-          <section class="mist-host-card hidden" id="mistHostCard">
-            <div class="mist-host-head">
-              <div class="mist-host-title-wrap">
-                <strong data-i18n="mistThisPcHost">此電腦（被控端）</strong>
-                <span class="mist-badge muted" id="mistHostStatusBadge">—</span>
-                <span class="tag" id="mistHostPwdTag">家門密碼：未設定</span>
-              </div>
-              <div class="mist-host-svc-actions">
-                <button data-i18n="mistEnableHost" type="button" class="btn btn-sm btn-primary hidden" id="btnMistSvcInstall">啟用被控服務</button>
-                <button data-i18n="mistStartService" type="button" class="btn btn-sm btn-primary hidden" id="btnMistSvcStart">啟動服務</button>
-                <button data-i18n="mistStopService" type="button" class="btn btn-sm hidden" id="btnMistSvcStop">停止服務</button>
-                <button data-i18n="mistHostSettings" type="button" class="btn btn-sm" id="btnMistHostSettings">家門密碼與進階</button>
-              </div>
-            </div>
-            <div class="mist-host-body">
-              <div class="mist-id-group">
-                <code class="mist-id-code" id="mistHostDeviceId">—</code>
-                <button data-i18n="mistCopyId" type="button" class="btn btn-sm" id="btnMistCopyId">複製 ID</button>
-              </div>
-              <div class="mist-policy-wrap">
-                <select id="mistHostPolicy" class="quick-select">
-                  <option data-i18n="mistPolicyBoth" value="consent_or_password">彈窗同意或家門密碼</option>
-                  <option data-i18n="mistPolicyPasswordOnly" value="password_only">僅限家門密碼</option>
-                  <option data-i18n="mistPolicyConsentOnly" value="consent_only">僅彈窗同意（忽略密碼）</option>
-                </select>
-              </div>
-            </div>
-            <div class="hidden" id="mistHostLanAddresses"></div>
-            <div class="mist-active-viewer hidden" id="mistActiveViewerBanner"></div>
-          </section>
-          <!-- Recent Sessions Strip -->
-          <section class="recent-section hidden" id="recentSessionsSection">
-            <div class="recent-head">
-              <span class="recent-title" data-i18n="recentSessions">最近連線</span>
-              <button type="button" class="link-btn recent-clear-btn" id="btnClearRecent" data-i18n="clearRecent">清除紀錄</button>
-            </div>
-            <div class="recent-strip" id="recentSessionsList"></div>
-          </section>
           <div class="section-head">
-            <div><div data-i18n="allHosts" class="section-title" id="hostsTitle">全部主機</div><p class="vault-caption" id="hostsCaption"></p></div>
+            <div class="device-view-title"><div data-i18n="allDevices" class="section-title" id="hostsTitle">全部裝置</div><p class="vault-caption" id="hostsCaption"></p></div>
             <div class="host-section-actions">
               <button data-i18n="unlockVault" class="btn hidden" id="btnUnlockVault">解鎖保管庫</button>
               <button data-i18n="lockVault" class="btn hidden" id="btnLockVault">鎖定保管庫</button>
@@ -219,10 +220,11 @@
               <button data-i18n="newGroup" class="btn hidden" id="btnNewGroup">新增群組</button>
               <button data-i18n="rename" class="btn hidden" id="btnRenameGroup">改名</button>
               <button data-i18n="deleteGroup" class="btn hidden" id="btnDeleteGroup">刪除群組</button>
-              <button data-i18n="newHost" class="btn btn-primary" id="btnNewHost">新增主機</button>
+              <button data-i18n="clearRecent" class="btn hidden" id="btnClearRecent">清除紀錄</button>
             </div>
           </div>
-          <div class="vault-board" id="hostGrid"></div>
+          <div class="device-table-head" id="deviceTableHeader"><span data-i18n="devices">裝置</span><span data-i18n="connectionAddress">連線位址</span><span data-i18n="lastConnection">上次連線</span></div>
+          <div class="device-list" id="hostGrid"></div>
           <div data-i18n="noHostsYet" class="empty-state hidden" id="hostEmpty">尚無主機</div>
         </div>
 
@@ -232,8 +234,12 @@
             <div data-i18n="settings" class="section-title">設定</div>
           </div>
 
-          <div class="settings-grid">
-            <div class="panel-stack">
+          <nav class="settings-tabs" data-i18n-aria-label="settings">
+            <button type="button" class="active" data-settings-tab="general" aria-pressed="true" aria-controls="settingsGeneral" data-i18n="settingsGeneral">一般</button>
+            <button type="button" data-settings-tab="network" aria-pressed="false" aria-controls="settingsNetwork" data-i18n="settingsNetwork">網路</button>
+            <button type="button" data-settings-tab="sources" aria-pressed="false" aria-controls="settingsSources" data-i18n="settingsSources">主機清單</button>
+          </nav>
+          <section id="settingsGeneral" data-settings-panel="general" class="panel-stack">
               <div class="settings-card">
                 <div class="field"><label data-i18n="language" for="settingsLang">語言</label><select id="settingsLang"><option value="zh-TW">繁體中文</option><option value="en">English</option></select></div>
               </div>
@@ -263,9 +269,25 @@
                   <p data-i18n="0DisablesItAuto" class="vault-caption">0 分鐘代表停用。有遠端桌面分頁開啟時，會暫停自動鎖定</p>
                   <button data-i18n="saveAutoLock" class="btn" id="btnAppIdleSave">儲存自動鎖定</button>
                 </form>
+                <button data-i18n="lock" type="button" class="btn" id="btnAppLock">鎖定</button>
                 <p class="gate-feedback" id="appSettingsFeedback" role="status"></p>
               </div>
 
+          </section>
+          <section id="settingsNetwork" data-settings-panel="network" class="panel-stack hidden">
+            <div class="settings-card">
+              <strong data-i18n="rdpLabel">遠端桌面</strong>
+              <div class="field-row">
+                <div class="field"><label for="quickPort" data-i18n="rdpPort">連線埠</label><input id="quickPort" class="mono" type="number" min="1" max="65535" placeholder="3389"></div>
+                <div class="field"><label for="quickRes" data-i18n="resolution">解析度</label><select id="quickRes"></select></div>
+              </div>
+            </div>
+            <div class="settings-card">
+              <strong data-i18n="relayPopoverTitle">中繼 · 連出去和被連共用</strong>
+              <div><button type="button" class="btn" id="btnRelaySettings" aria-controls="mistRelayPopover" aria-expanded="false" data-i18n="manageRelays">管理中繼</button></div>
+            </div>
+          </section>
+          <section id="settingsSources" data-settings-panel="sources" class="panel-stack hidden">
               <div class="settings-card">
                 <div class="field"><label data-i18n="vault" for="settingsVault">保管庫</label><select id="settingsVault"></select></div>
                 <div class="switch-row">
@@ -307,29 +329,11 @@
                 </div>
               </div>
 
-              <div class="settings-card" id="mistRelaySettingsCard">
-                <strong data-i18n="mistDefaultRelayTitle">MistStream 預設中繼伺服器</strong>
-                <div class="field">
-                  <label data-i18n="mistDefaultRelayLabel" for="settingsMistRelay">預設中繼位址</label>
-                  <div class="input-with-action">
-                    <input data-i18n-placeholder="mistRelayPlaceholder" id="settingsMistRelay" class="mono" placeholder="IP 或網域，預設埠 7701">
-                    <button data-i18n="testConnection" type="button" class="btn btn-sm" id="btnSettingsRelayTest">測試連線</button>
-                  </div>
-                </div>
-                <p data-i18n="mistDefaultRelayCaption" class="vault-caption">留空自訂中繼的主機、快速連線與最近連線都會自動使用此中繼，多台電腦可共用同一個中繼並隨保管庫同步</p>
-                <p id="settingsRelayFeedback" class="relay-feedback" role="status"></p>
-                <div class="field-row" style="gap:8px;flex-wrap:wrap;">
-                  <button data-i18n="save" type="button" class="btn btn-primary" id="btnSettingsRelaySave">儲存</button>
-                  <button data-i18n="mistRelayApplyToHost" type="button" class="btn hidden" id="btnSettingsRelayApplyHost">同步至本機被控端</button>
-                </div>
-              </div>
-            </div>
-
             <div class="settings-card" id="syncCard">
               <div class="sync-head"><strong data-i18n="webdavVaults">WebDAV 保管庫</strong><button data-i18n="addWebdavVault" class="btn btn-primary" id="btnAddWebdav">新增 WebDAV 保管庫</button></div>
               <div id="webdavList"></div>
             </div>
-          </div>
+          </section>
         </div>
       </div>
     </section>
@@ -414,7 +418,7 @@
         <select id="hostVault"></select>
       </div>
       <div class="field" style="flex:1;">
-        <label data-i18n="protocol" for="hostProtocol">連線協定</label>
+        <label data-i18n="primaryProtocol" for="hostProtocol">主要協定</label>
         <select id="hostProtocol">
           <option value="rdp">RDP</option>
           <option value="mist_stream">MistStream (120fps 4:4:4)</option>
@@ -433,7 +437,7 @@
     </div>
     <div class="field-row">
       <div class="field" style="flex:2.2;">
-        <label data-i18n="address" for="hostAddr" id="hostAddrLabel">位址</label>
+        <label data-i18n="rdpAddress" for="hostAddr" id="hostAddrLabel">位址</label>
         <input data-i18n-placeholder="ipOrDomain" id="hostAddr" class="mono" placeholder="IP 或網域">
       </div>
       <div class="field" style="flex:0.9;" id="hostPortWrap">
@@ -475,21 +479,16 @@
         <input id="hostPwd" type="password">
       </div>
     </div>
-    <div id="hostMistExtras" class="hidden" style="display:flex; flex-direction:column; gap:10px;">
+    <div id="hostMistExtras" class="panel-stack">
+      <div class="field-row">
+        <div class="field" style="flex:1"><label for="hostMistId" data-i18n="mistAddress">MistStream ID 或直連位址</label><input id="hostMistId" class="mono" maxlength="255" placeholder="000 000"></div>
+        <div class="field" style="flex:1"><label for="hostMistPassword" data-i18n="mistHomePwdSaved">家門密碼</label><input id="hostMistPassword" type="password" autocomplete="off"></div>
+      </div>
       <div class="field">
         <label data-i18n="mistUnlockLabel" for="hostMistUnlock">Windows 自動解鎖密碼 / PIN（選填）</label>
         <input data-i18n-placeholder="mistUnlockPlaceholder" id="hostMistUnlock" type="password" placeholder="連入鎖定畫面時自動輸入解鎖">
         <p data-i18n="mistUnlockCaption" class="vault-caption">僅加密儲存在本機保管庫，絕不寫入被控端硬碟</p>
         <label class="gate-dav-check hidden" id="hostClearMistUnlockWrap"><input id="hostClearMistUnlock" type="checkbox"> <span data-i18n="mistClearUnlock">清除已存自動解鎖密碼</span></label>
-      </div>
-      <div class="field">
-        <label data-i18n="mistRelayLabel" for="hostMistRelay">自訂中繼伺服器（選填）</label>
-        <div class="input-with-action">
-          <input data-i18n-placeholder="mistRelayPlaceholder" id="hostMistRelay" class="mono" placeholder="IP 或網域，預設埠 7701">
-          <button data-i18n="testConnection" type="button" class="btn btn-sm" id="btnHostRelayTest" data-fallback-default="1">測試連線</button>
-        </div>
-        <p data-i18n="mistHostRelayCaption" class="vault-caption">留空即自動沿用預設中繼；填寫則僅供此主機獨立覆寫（多台電腦可共用同一個中繼）</p>
-        <p id="hostRelayFeedback" class="relay-feedback" role="status"></p>
       </div>
     </div>
     <div class="switch-grid-2col">
@@ -612,16 +611,9 @@
         <input id="mistDlgPwd" type="password" autocomplete="new-password">
       </div>
       <label class="gate-dav-check hidden" id="mistDlgClearPwdWrap"><input id="mistDlgClearPwd" type="checkbox"> <span data-i18n="mistClearHomePwd">清除家門密碼</span></label>
-      <div class="field">
-        <label data-i18n="mistRelayLabel" for="mistDlgRelay">自訂中繼伺服器（選填）</label>
-        <div class="input-with-action">
-          <input data-i18n-placeholder="mistRelayPlaceholder" id="mistDlgRelay" class="mono" placeholder="IP 或網域，預設埠 7701">
-          <button data-i18n="testConnection" type="button" class="btn btn-sm" id="btnMistDlgRelayTest">測試連線</button>
-        </div>
-        <p id="mistDlgRelayFeedback" class="relay-feedback" role="status"></p>
-      </div>
       <label class="gate-dav-check"><input id="mistDlgLockOnDisc" type="checkbox"> <span data-i18n="mistLockOnDisconnect">斷線時自動鎖定 Windows</span></label>
       <label class="gate-dav-check"><input id="mistDlgBlockLocal" type="checkbox"> <span data-i18n="mistBlockLocalInput">遠端操控時鎖定本機鍵鼠</span></label>
+      <label class="gate-dav-check"><input id="mistDlgScreenOff" type="checkbox"> <span data-i18n="mistHostScreenOff">連線時關閉實體螢幕</span></label>
       <label class="gate-dav-check"><input id="mistDlg444" type="checkbox"> <span data-i18n="mistEnable444">啟用 True 4:4:4 高清文字</span></label>
       <label class="gate-dav-check"><input id="mistDlgVdd" type="checkbox"> <span data-i18n="mistEnableVdd">自動建立 MistVDD 虛擬螢幕</span></label>
       <div class="field" style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border);">
@@ -671,28 +663,6 @@
       <div class="gate-actions">
         <button data-i18n="cancel" type="button" class="btn" id="btnMistAuthCancel">取消</button>
         <button data-i18n="mistAuthSubmit" type="submit" class="btn btn-primary hidden" id="btnMistAuthSubmit">驗證並連線</button>
-      </div>
-    </form>
-  </dialog>
-  <dialog class="group-dialog webdav-dialog mist-auth-dialog" id="mistRelayPromptDialog" aria-labelledby="mistRelayPromptTitle">
-    <form class="gate-form" id="mistRelayPromptForm">
-      <h2 data-i18n="mistRelayPromptTitle" id="mistRelayPromptTitle">設定 MistStream 中繼伺服器</h2>
-      <p data-i18n="mistRelayPromptDesc" class="vault-caption" id="mistRelayPromptDesc">透過裝置 ID 連線需要自架 MistRelay 位址，設定一次後即可自動套用到後續連線</p>
-      <div class="field">
-        <label data-i18n="mistRelayLabel" for="mistPromptRelay">自架中繼伺服器（裝置 ID 連線用）</label>
-        <div class="input-with-action">
-          <input data-i18n-placeholder="mistRelayPlaceholder" id="mistPromptRelay" class="mono" placeholder="IP 或網域，預設埠 7701" required>
-          <button data-i18n="testConnection" type="button" class="btn btn-sm" id="btnMistPromptRelayTest">測試連線</button>
-        </div>
-        <p id="mistPromptRelayFeedback" class="relay-feedback" role="status"></p>
-      </div>
-      <label class="gate-dav-check" id="mistPromptSaveDefaultWrap">
-        <input id="mistPromptSaveDefault" type="checkbox" checked>
-        <span data-i18n="mistRelaySaveAsDefault">設為預設中繼（快速連線、最近連線與未指定中繼的主機共用）</span>
-      </label>
-      <div class="gate-actions">
-        <button data-i18n="cancel" type="button" class="btn" id="btnMistPromptCancel">取消</button>
-        <button data-i18n="connect" type="submit" class="btn btn-primary" id="btnMistPromptSubmit">連線</button>
       </div>
     </form>
   </dialog>

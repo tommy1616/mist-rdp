@@ -43,7 +43,7 @@ Please share your Windows build, GPU and driver version, and whether MistVDD and
 
 ## Screenshots
 
-| Home (multi-vault board & tabs) | Settings (with default MistStream relay & connection test) |
+| Home (multi-vault board & tabs) | Settings |
 |---|---|
 | <img src="docs/screenshots/hosts-en.png" alt="Home"> | <img src="docs/screenshots/settings-en.png" alt="Settings"> |
 | **App lock** | **Traditional Chinese UI** |
@@ -55,13 +55,9 @@ Please share your Windows build, GPU and driver version, and whether MistVDD and
 
 MistStream device-ID connections use a self-hosted relay. Download the appropriate Linux MistRelay archive from GitHub Releases, extract it, run `sudo bash ./install-linux-systemd.sh`, and allow inbound UDP port 7701 on the VPS firewall. Follow the [MistRelay deployment guide](relay/README.md) to verify the service and access the dashboard.
 
-Configure your relay once under **Settings → Default MistStream relay**. The field accepts a public IPv4 address or hostname (default UDP port 7701; specify another port like `relay.example.com:8801`), and syncs across devices inside your encrypted vault:
+Open the relay list at the bottom of the sidebar to add or remove IPv4 addresses and hostnames. The default is UDP port 7701. To specify a port, use an address like relay-a.example.com:8801. Outgoing and incoming connections share one local relay list. On Windows, changes use administrator authorization because the host service also reads this list.
 
-- **Shared across multiple hosts**: leave the custom relay blank when adding or editing a host to inherit the default relay automatically. Quick Connect and Recent Sessions also use the default relay, while individual hosts can still override it when needed.
-- **Built-in connection test & host sync**: Settings, Host advanced settings, Edit Host and the relay prompt all include a **Test connection** button that sends a UDP probe to verify reachability and RTT. On Windows, Settings also lets you apply the default relay directly to this PC's host service in one click.
-- **Guided prompt when unset**: if you start a device-ID connection before configuring a relay, MistRDP opens a prompt so you can enter, test and optionally save it as your default relay before connecting.
-
-<img src="docs/screenshots/mist-relay-zh-TW.png" alt="MistStream relay settings and connection test with sample data (Traditional Chinese UI)">
+MistRDP measures latency at startup and when you open the relay list. Device-ID connections try relays by latency and fall back to the next available entry. New installations start with an empty list. For a direct LAN connection, enter ms:// followed by the MistStream host's LAN IP, optionally with a port.
 
 ## Download
 
@@ -134,7 +130,7 @@ When you switch tabs or the window loses focus, MistRDP releases `Ctrl / Alt / S
   - Create or connect any number of WebDAV vaults and test each connection separately.
   - While the app is unlocked, every unlocked WebDAV vault syncs every 10 seconds, one sync per vault at a time.
   - First creation uses `If-None-Match: *`; updates use a strong `ETag` with `If-Match`. On a version conflict MistRDP fetches, merges again and retries.
-  - Hosts, groups and the default MistStream relay merge on the device. Deleted items are kept as tombstones, so a device that was offline for a long time cannot revive deleted data.
+  - Hosts and groups merge on the device. Deleted items are kept as tombstones, so a device that was offline for a long time cannot revive deleted data.
 - **Local vault location**: on Windows, `%ProgramData%\MistRDP\mist-rdp.vault.json`. If the destination is empty, the old encrypted vault is copied there; **the old file is kept and never overwritten**. An older WebDAV connection becomes a separate remote vault.
 - **App master password** is stored only as a hash in the local `app-security.json` and is **never synced** to WebDAV.
 - **i18n**: Traditional Chinese and English built in; switch live under *Settings → Language*. To add a language, copy `frontend/locales/en.js`, translate it and register it. See [CONTRIBUTING.md](CONTRIBUTING.md).
@@ -164,14 +160,15 @@ mist-rdp/
 │   ├── i18n.js                # tr() and language switching
 │   ├── locales/               # zh-TW.js, en.js language packs
 │   ├── app.js                 # main app and RDP sessions
-│   ├── mist-ui.js             # MistStream UI, default relay, connection probe & recent sessions
+│   ├── mist-ui.js             # MistStream UI, relay list and connections
 │   ├── vault-ui.js            # multi-vault UI and sync scheduling
 │   └── app-security.js        # app lock UI
 ├── src-tauri/                 # Tauri v2 + IronRDP Rust backend
 │   └── src/
 │       ├── main.rs            # Tauri commands & window lifecycle
 │       ├── rdp.rs             # Multi-session IronRDP engine (display, audio, clipboard, RDPDR)
-│       ├── mist_bridge.rs     # MistStream Host / Viewer bridge & relay probe commands
+│       ├── mist_bridge.rs     # MistStream Host / Viewer bridge
+│       ├── relays.rs          # Shared relay list, migration and latency probes
 │       ├── vault.rs           # Argon2id + AES-256-GCM vault, LWW merge & rolling backups
 │       ├── profiles.rs        # WebDAV vault registry and isolated caches
 │       ├── sync.rs            # Zero-knowledge WebDAV sync engine

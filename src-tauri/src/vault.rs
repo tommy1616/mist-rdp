@@ -118,7 +118,12 @@ pub struct SavedHost {
     /// Connection protocol (`rdp` or `mist_stream`). Defaults to `rdp` for legacy vaults.
     #[serde(default)]
     pub protocol: HostProtocol,
-    /// Optional MistStream relay address for device-ID connections.
+    /// Address and credential for the other protocol, when configured.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub alternate_address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alternate_password: Option<String>,
+    /// Legacy per-device relay, retained for downgrade compatibility and one-time migration.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub mist_relay: String,
     /// Optional Windows password/PIN for safe automatic unlock on Winlogon (MistStream only).
@@ -134,6 +139,46 @@ pub struct SavedHost {
 }
 
 impl SavedHost {
+    pub fn address_for(&self, protocol: HostProtocol) -> Option<&str> {
+        let address = if protocol == self.protocol {
+            self.address.as_str()
+        } else {
+            self.alternate_address.as_str()
+        };
+        (!address.is_empty()).then_some(address)
+    }
+
+    pub fn password_for(&self, protocol: HostProtocol) -> Option<&str> {
+        if !self.save_password || self.address_for(protocol).is_none() {
+            return None;
+        }
+        if protocol == self.protocol {
+            self.password.as_deref()
+        } else {
+            self.alternate_password.as_deref()
+        }
+    }
+
+    fn zeroize_secrets(&mut self) {
+        for secret in [
+            &mut self.password,
+            &mut self.alternate_password,
+            &mut self.mist_unlock_secret,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            secret.zeroize();
+        }
+    }
+
+    fn clear_secrets(&mut self) {
+        self.zeroize_secrets();
+        self.password = None;
+        self.alternate_password = None;
+        self.mist_unlock_secret = None;
+    }
+
     pub fn effective_timestamp(&self) -> u64 {
         self.updated_at.max(self.deleted_at.unwrap_or(0))
     }
@@ -162,6 +207,10 @@ pub struct SavedHostView {
     pub audio_enabled: bool,
     pub shared_folder: String,
     pub protocol: HostProtocol,
+    #[serde(default)]
+    pub alternate_address: String,
+    #[serde(default)]
+    pub has_alternate_password: bool,
     pub mist_relay: String,
     pub has_mist_unlock_secret: bool,
 }
@@ -185,6 +234,9 @@ impl From<&SavedHost> for SavedHostView {
             audio_enabled: h.audio_enabled,
             shared_folder: h.shared_folder.clone(),
             protocol: h.protocol,
+            alternate_address: h.alternate_address.clone(),
+            has_alternate_password: h.save_password
+                && h.alternate_password.as_ref().is_some_and(|p| !p.is_empty()),
             mist_relay: h.mist_relay.clone(),
             has_mist_unlock_secret: h
                 .mist_unlock_secret
@@ -209,8 +261,7 @@ pub struct AppSettings {
     pub accept_self_signed_tls: bool,
     #[serde(default = "default_true")]
     pub lossless_quality: bool,
-    /// Optional shared default MistStream relay address used when a host/quick/recent session
-    /// does not specify its own per-host relay override. Defaults to empty for public builds.
+    /// Legacy vault relay, retained for downgrade compatibility and one-time migration.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub default_mist_relay: String,
 }
@@ -567,9 +618,8 @@ pub fn merge_vault_payloads(
 
         let mut normalized = chosen;
         if normalized.is_deleted() {
-            normalized.password = None;
+            normalized.clear_secrets();
             normalized.save_password = false;
-            normalized.mist_unlock_secret = None;
         }
         merged_hosts.push(normalized);
     }
@@ -587,36 +637,16 @@ pub fn merge_vault_payloads(
 
     // Zeroize temporary host passwords & unlock secrets cloned for merging.
     for h in &mut local_norm.hosts {
-        if let Some(ref mut pw) = h.password {
-            pw.zeroize();
-        }
-        if let Some(ref mut us) = h.mist_unlock_secret {
-            us.zeroize();
-        }
+        h.zeroize_secrets();
     }
     for h in &mut remote_norm.hosts {
-        if let Some(ref mut pw) = h.password {
-            pw.zeroize();
-        }
-        if let Some(ref mut us) = h.mist_unlock_secret {
-            us.zeroize();
-        }
+        h.zeroize_secrets();
     }
     for mut h in local_map.into_values() {
-        if let Some(ref mut pw) = h.password {
-            pw.zeroize();
-        }
-        if let Some(ref mut us) = h.mist_unlock_secret {
-            us.zeroize();
-        }
+        h.zeroize_secrets();
     }
     for mut h in remote_map.into_values() {
-        if let Some(ref mut pw) = h.password {
-            pw.zeroize();
-        }
-        if let Some(ref mut us) = h.mist_unlock_secret {
-            us.zeroize();
-        }
+        h.zeroize_secrets();
     }
 
     let merged = VaultPayload {
@@ -765,12 +795,7 @@ impl VaultManager {
         self.salt = None;
         if let Some(mut p) = self.payload.take() {
             for h in &mut p.hosts {
-                if let Some(ref mut pw) = h.password {
-                    pw.zeroize();
-                }
-                if let Some(ref mut us) = h.mist_unlock_secret {
-                    us.zeroize();
-                }
+                h.zeroize_secrets();
             }
             for a in &mut p.accounts {
                 if let Some(ref mut pw) = a.password {
@@ -813,6 +838,10 @@ impl VaultManager {
     ) -> Result<VaultPublicData> {
         if !host.save_password {
             host.password = None;
+            host.alternate_password = None;
+        }
+        if host.alternate_address.is_empty() {
+            host.alternate_password = None;
         }
         host.account_id = None;
         if host.port == 0 {
@@ -834,15 +863,27 @@ impl VaultManager {
             return Err(anyhow!("此群組已不存在，請重新選擇"));
         }
         let now = now_epoch_ms();
-        if let Some(existing) = p.hosts.iter_mut().find(|h| h.id == host.id) {
+        let previous = if let Some(index) = p.hosts.iter().position(|h| h.id == host.id) {
+            let existing = &mut p.hosts[index];
             if existing.is_deleted() {
                 return Err(anyhow!("此主機已刪除"));
             }
-            let keep_old = host.save_password
-                && host.password.as_deref().unwrap_or("").is_empty()
-                && existing.password.is_some();
-            if keep_old {
-                host.password = existing.password.clone();
+            if host.save_password {
+                let other_protocol = match host.protocol {
+                    HostProtocol::Rdp => HostProtocol::MistStream,
+                    HostProtocol::MistStream => HostProtocol::Rdp,
+                };
+                if host.password.as_deref().unwrap_or("").is_empty() {
+                    host.password = existing.password_for(host.protocol).map(str::to_owned);
+                }
+                if !host.alternate_address.is_empty()
+                    && host.alternate_password.as_deref().unwrap_or("").is_empty()
+                {
+                    host.alternate_password = existing.password_for(other_protocol).map(str::to_owned);
+                }
+            }
+            if host.mist_relay.is_empty() {
+                host.mist_relay.clone_from(&existing.mist_relay);
             }
             if !clear_mist_unlock_secret
                 && host.mist_unlock_secret.is_none()
@@ -851,12 +892,24 @@ impl VaultManager {
                 host.mist_unlock_secret = existing.mist_unlock_secret.clone();
             }
             host.updated_at = now.max(existing.effective_timestamp().saturating_add(1));
-            *existing = host;
+            Some((index, std::mem::replace(existing, host)))
         } else {
             host.updated_at = now;
             p.hosts.push(host);
+            None
+        };
+        if let Err(error) = self.persist() {
+            let hosts = &mut self.payload.as_mut().expect("vault is unlocked").hosts;
+            if let Some((index, previous)) = previous {
+                std::mem::replace(&mut hosts[index], previous).zeroize_secrets();
+            } else if let Some(mut added) = hosts.pop() {
+                added.zeroize_secrets();
+            }
+            return Err(error);
         }
-        self.persist()?;
+        if let Some((_, mut previous)) = previous {
+            previous.zeroize_secrets();
+        }
         self.public_data()
     }
 
@@ -902,6 +955,7 @@ impl VaultManager {
         host_id: &str,
         username: Option<String>,
         password: String,
+        protocol: Option<HostProtocol>,
     ) -> Result<VaultPublicData> {
         let p = self.payload.as_mut().ok_or_else(|| anyhow!("保管庫尚未解鎖"))?;
         let host = p
@@ -909,11 +963,16 @@ impl VaultManager {
             .iter_mut()
             .find(|h| h.id == host_id && !h.is_deleted())
             .ok_or_else(|| anyhow!("找不到指定主機"))?;
-        if let Some(u) = username.filter(|s| !s.trim().is_empty()) {
+        let protocol = protocol.unwrap_or(host.protocol);
+        if let Some(u) = username.filter(|s| !s.trim().is_empty() && protocol == HostProtocol::Rdp) {
             host.username = u.trim().to_string();
         }
         if host.save_password {
-            host.password = Some(password);
+            if host.protocol == protocol {
+                host.password = Some(password);
+            } else if !host.alternate_address.is_empty() {
+                host.alternate_password = Some(password);
+            }
         }
         host.updated_at = now_epoch_ms().max(host.effective_timestamp().saturating_add(1));
         self.persist()?;
@@ -924,14 +983,7 @@ impl VaultManager {
         let p = self.payload.as_mut().ok_or_else(|| anyhow!("保管庫尚未解鎖"))?;
         let now = now_epoch_ms();
         if let Some(existing) = p.hosts.iter_mut().find(|h| h.id == id) {
-            if let Some(ref mut pw) = existing.password {
-                pw.zeroize();
-            }
-            if let Some(ref mut us) = existing.mist_unlock_secret {
-                us.zeroize();
-            }
-            existing.password = None;
-            existing.mist_unlock_secret = None;
+            existing.clear_secrets();
             existing.save_password = false;
             let ts = now.max(existing.effective_timestamp().saturating_add(1));
             existing.deleted_at = Some(ts);
@@ -948,14 +1000,6 @@ impl VaultManager {
         p.settings_updated_at = now_epoch_ms().max(p.settings_updated_at.saturating_add(1));
         self.persist()?;
         self.public_data()
-    }
-
-    pub fn default_mist_relay(&self) -> Option<String> {
-        self.payload
-            .as_ref()
-            .map(|p| p.settings.default_mist_relay.trim())
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
     }
 
     pub fn get_host_secret(&self, id: &str) -> Result<SavedHost> {
@@ -1301,6 +1345,8 @@ mod tests {
             audio_enabled: true,
             shared_folder: String::new(),
             protocol: HostProtocol::Rdp,
+            alternate_address: String::new(),
+            alternate_password: None,
             mist_relay: String::new(),
             mist_unlock_secret: None,
             updated_at,
@@ -1337,6 +1383,8 @@ mod tests {
             audio_enabled: true,
             shared_folder: "C:\\Users\\Public\\Share".into(),
             protocol: HostProtocol::Rdp,
+            alternate_address: String::new(),
+            alternate_password: None,
             mist_relay: String::new(),
             mist_unlock_secret: None,
             updated_at: 0,
@@ -1395,6 +1443,8 @@ mod tests {
                 audio_enabled: false,
                 shared_folder: String::new(),
                 protocol: HostProtocol::Rdp,
+                alternate_address: String::new(),
+                alternate_password: None,
                 mist_relay: String::new(),
                 mist_unlock_secret: None,
                 updated_at: 0,
@@ -1621,6 +1671,55 @@ mod tests {
     }
 
     #[test]
+    fn dual_protocol_host_keeps_independent_credentials_when_primary_changes() {
+        let path = temp_vault_path("dual_protocol");
+        let mut vault = VaultManager::with_exact_path(path.clone());
+        vault.create("test-master").unwrap();
+        let mut host = sample_host("paired-id", "Paired desktop", 0);
+        host.password = Some("rdp-password".into());
+        vault.save_host(host).unwrap();
+
+        let mut host = vault.get_host_secret("paired-id").unwrap();
+        let rdp_address = std::mem::replace(&mut host.address, "123456".into());
+        host.protocol = HostProtocol::MistStream;
+        host.alternate_address = rdp_address.clone();
+        host.password = Some("stream-password".into());
+        host.alternate_password = None;
+        let data = vault.save_host(host).unwrap();
+        assert!(data.hosts[0].has_password && data.hosts[0].has_alternate_password);
+
+        vault
+            .update_host_credentials(
+                "paired-id",
+                None,
+                "new-rdp-password".into(),
+                Some(HostProtocol::Rdp),
+            )
+            .unwrap();
+        vault.lock();
+        vault.unlock("test-master").unwrap();
+        let mut host = vault.get_host_secret("paired-id").unwrap();
+        assert_eq!(host.address_for(HostProtocol::MistStream), Some("123456"));
+        assert_eq!(host.address_for(HostProtocol::Rdp), Some(rdp_address.as_str()));
+        assert_eq!(host.password_for(HostProtocol::MistStream), Some("stream-password"));
+        assert_eq!(host.password_for(HostProtocol::Rdp), Some("new-rdp-password"));
+
+        host.protocol = HostProtocol::Rdp;
+        std::mem::swap(&mut host.address, &mut host.alternate_address);
+        host.password = None;
+        host.alternate_password = None;
+        vault.save_host(host).unwrap();
+        let host = vault.get_host_secret("paired-id").unwrap();
+        assert_eq!(host.password_for(HostProtocol::Rdp), Some("new-rdp-password"));
+        assert_eq!(host.password_for(HostProtocol::MistStream), Some("stream-password"));
+
+        vault.delete_host("paired-id").unwrap();
+        let payload = vault.payload.as_ref().unwrap();
+        assert!(payload.hosts[0].password.is_none() && payload.hosts[0].alternate_password.is_none());
+        cleanup_temp_vault(&path);
+    }
+
+    #[test]
     fn vault_miststream_host_unlock_secret_and_tombstone_strip() {
         let path = temp_vault_path("miststream_host");
         let mut vm = VaultManager::with_exact_path(path.clone());
@@ -1647,6 +1746,8 @@ mod tests {
                     audio_enabled: true,
                     shared_folder: String::new(),
                     protocol: HostProtocol::MistStream,
+                    alternate_address: String::new(),
+                    alternate_password: None,
                     mist_relay: "203.0.113.10:7701".into(),
                     mist_unlock_secret: Some("WinPin1234".into()),
                     updated_at: 0,

@@ -338,6 +338,9 @@ pub struct HostConfig {
     /// Default false (AnyDesk-style: allow local mouse/keyboard collaboration unless privacy enabled).
     #[serde(default)]
     pub block_local_input: bool,
+    /// Older files omit this field and retain MistVDD's original display behavior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor_off: Option<bool>,
     #[serde(default = "default_true")]
     pub enable_444: bool,
     #[serde(default = "default_true")]
@@ -370,6 +373,8 @@ pub struct PublicHostConfig {
     pub lock_on_disconnect: bool,
     #[serde(default)]
     pub block_local_input: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor_off: Option<bool>,
     #[serde(default = "default_true")]
     pub enable_444: bool,
     #[serde(default = "default_true")]
@@ -390,6 +395,7 @@ impl From<&HostConfig> for PublicHostConfig {
             bitrate_kbps: c.bitrate_kbps,
             lock_on_disconnect: c.lock_on_disconnect,
             block_local_input: c.block_local_input,
+            monitor_off: c.monitor_off,
             enable_444: c.enable_444,
             enable_vdd: c.enable_vdd,
         }
@@ -411,6 +417,7 @@ impl HostConfig {
             bitrate_kbps: default_bitrate(),
             lock_on_disconnect: false,
             block_local_input: false,
+            monitor_off: Some(false),
             enable_444: true,
             enable_vdd: true,
         }
@@ -495,6 +502,8 @@ pub struct HostRuntimeStatus {
     pub is_system_service: bool,
     #[serde(default)]
     pub host_version: Option<String>,
+    #[serde(default)]
+    pub uses_global_relays: bool,
 }
 
 /// Hash a Home Password with Argon2id (random 128-bit salt, PHC string format).
@@ -837,6 +846,10 @@ pub struct ViewerLaunchOpts {
     #[zeroize(skip)]
     #[serde(default)]
     pub relay: Option<String>,
+    /// Relay candidates in preferred order for connections initiated by the app.
+    #[zeroize(skip)]
+    #[serde(default)]
+    pub relays: Vec<String>,
     /// Optional direct IP:port target (bypasses relay).
     #[zeroize(skip)]
     #[serde(default)]
@@ -893,6 +906,7 @@ impl Default for ViewerLaunchOpts {
         Self {
             device_id: None,
             relay: Some(DEFAULT_RELAY.to_string()),
+            relays: Vec::new(),
             direct: None,
             password: None,
             unlock_secret: None,
@@ -1388,7 +1402,7 @@ fn replace_file_atomic(tmp: &Path, dst: &Path) -> std::io::Result<()> {
     }
 }
 
-fn atomic_write_json<T: Serialize>(path: &Path, val: &T) -> Result<()> {
+pub(crate) fn atomic_write_json<T: Serialize>(path: &Path, val: &T) -> Result<()> {
     atomic_write_json_mode(path, val, false)
 }
 

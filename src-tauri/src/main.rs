@@ -8,6 +8,7 @@ mod mac_clipboard;
 mod mist_bridge;
 mod profiles;
 mod rdp;
+mod relays;
 mod sync;
 mod update;
 mod vault;
@@ -34,6 +35,7 @@ pub(crate) struct AppState {
     security: Mutex<app_security::AppSecurity>,
     pub(crate) vault: Mutex<VaultManager>,
     pub(crate) profiles: WebDavProfiles,
+    pub(crate) relays: relays::Relays,
     rdp: RdpManager,
     kb_hook: Arc<KeyboardHookState>,
     ws_port: u16,
@@ -118,6 +120,10 @@ struct SaveHostInput {
     shared_folder: String,
     #[serde(default)]
     protocol: HostProtocol,
+    #[serde(default)]
+    alternate_address: String,
+    #[serde(default)]
+    alternate_password: Option<String>,
     #[serde(default)]
     mist_relay: String,
     #[serde(default)]
@@ -213,11 +219,15 @@ fn vault_status(state: State<'_, AppState>) -> Result<VaultStatus, String> {
 }
 
 #[tauri::command]
-fn vault_try_auto_unlock(state: State<'_, AppState>, vault_id: Option<String>) -> Result<Option<VaultPublicData>, String> {
+fn vault_try_auto_unlock(app: tauri::AppHandle, state: State<'_, AppState>, vault_id: Option<String>) -> Result<Option<VaultPublicData>, String> {
     let profile = vault_id.as_deref().map(|id| state.profiles.get(id)).transpose()?;
     let vault = profile.as_ref().map_or(&state.vault, |profile| &profile.vault);
     let mut v = vault.lock().map_err(|e| e.to_string())?;
-    Ok(v.try_auto_unlock_from_keychain())
+    let data = v.try_auto_unlock_from_keychain();
+    if let Some(data) = &data {
+        relays::migrate_vault(&app, vault_id.as_deref(), data);
+    }
+    Ok(data)
 }
 
 #[tauri::command]
@@ -236,6 +246,7 @@ fn vault_create(
 
 #[tauri::command]
 fn vault_unlock(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     vault_id: Option<String>,
     master_password: String,
@@ -248,7 +259,9 @@ fn vault_unlock(
     if let Some(remember) = remember_keychain {
         let _ = v.set_remember_keychain(remember);
     }
-    v.public_data().map_err(|e| format!("{e:#}"))
+    let data = v.public_data().map_err(|e| format!("{e:#}"))?;
+    relays::migrate_vault(&app, vault_id.as_deref(), &data);
+    Ok(data)
 }
 
 #[tauri::command]
@@ -295,12 +308,23 @@ fn vault_save_host(
 ) -> Result<VaultPublicData, String> {
     let profile = vault_id.as_deref().map(|id| state.profiles.get(id)).transpose()?;
     let vault = profile.as_ref().map_or(&state.vault, |profile| &profile.vault);
-    let raw_addr = input.address.trim().to_string();
-    let address = if input.protocol == HostProtocol::MistStream && !raw_addr.contains(':') {
-        mist_stream::host_config::normalize_device_id(&raw_addr).unwrap_or(raw_addr)
-    } else {
-        raw_addr
+    let normalize = |raw: &str, protocol| {
+        let address = raw.trim();
+        if protocol == HostProtocol::MistStream
+            && address.chars().all(|c| c.is_ascii_digit() || c == '-' || c.is_whitespace())
+        {
+            mist_stream::host_config::normalize_connect_device_id(address)
+                .unwrap_or_else(|| address.to_owned())
+        } else {
+            address.to_owned()
+        }
     };
+    let address = normalize(&input.address, input.protocol);
+    let other_protocol = match input.protocol {
+        HostProtocol::Rdp => HostProtocol::MistStream,
+        HostProtocol::MistStream => HostProtocol::Rdp,
+    };
+    let alternate_address = normalize(&input.alternate_address, other_protocol);
     let name = if input.name.trim().is_empty() {
         if input.protocol == HostProtocol::MistStream {
             mist_stream::host_config::format_device_id(&address)
@@ -340,6 +364,8 @@ fn vault_save_host(
         audio_enabled: input.audio_enabled,
         shared_folder: input.shared_folder.trim().to_string(),
         protocol: input.protocol,
+        alternate_address,
+        alternate_password: input.alternate_password,
         mist_relay: input.mist_relay.trim().to_string(),
         mist_unlock_secret: input.mist_unlock_secret,
         updated_at: 0,
@@ -359,13 +385,14 @@ fn vault_update_host_credentials(
     host_id: String,
     username: Option<String>,
     password: String,
+    protocol: Option<HostProtocol>,
 ) -> Result<VaultPublicData, String> {
     let profile = vault_id.as_deref().map(|id| state.profiles.get(id)).transpose()?;
     let vault = profile.as_ref().map_or(&state.vault, |profile| &profile.vault);
     vault
         .lock()
         .map_err(|e| e.to_string())?
-        .update_host_credentials(&host_id, username, password)
+        .update_host_credentials(&host_id, username, password, protocol)
         .map_err(|e| format!("{e:#}"))
 }
 
@@ -490,6 +517,7 @@ async fn sync_test_connection(
 
 #[tauri::command]
 async fn vault_webdav_login(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     name: String,
     mut input: SaveSyncConfigInput,
@@ -543,11 +571,13 @@ async fn vault_webdav_login(
     } else { e })?;
     state.profiles.add(profile)?;
     pending.commit();
+    relays::migrate_vault(&app, Some(&result.profile.id), &result.vault_data);
     Ok(result)
 }
 
 #[tauri::command]
 async fn remote_vault_unlock(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     vault_id: String,
     master_password: String,
@@ -593,7 +623,9 @@ async fn remote_vault_unlock(
         vault.lock();
         return Err(format!("{error:#}"));
     }
-    vault.public_data().map_err(|e| format!("{e:#}"))
+    let data = vault.public_data().map_err(|e| format!("{e:#}"))?;
+    relays::migrate_vault(&app, Some(&vault_id), &data);
+    Ok(data)
 }
 
 #[tauri::command]
@@ -694,7 +726,7 @@ fn rdp_connect(state: State<'_, AppState>, req: RdpConnectRequest) -> Result<(),
             let pwd = if let Some(p) = req.password.filter(|s| !s.is_empty()) {
                 p
             } else if saved.save_password {
-                saved.password.unwrap_or_default()
+                saved.password_for(HostProtocol::Rdp).unwrap_or_default().to_owned()
             } else {
                 return Err("NEED_PASSWORD".to_string());
             };
@@ -1211,11 +1243,13 @@ fn main() {
                 security: Mutex::new(security),
                 vault: Mutex::new(vault),
                 profiles,
+                relays: relays::Relays::default(),
                 rdp,
                 kb_hook,
                 ws_port,
                 ws_token,
             });
+            relays::initialize(app.handle().clone());
             Ok(())
         })
         .invoke_handler({
@@ -1275,7 +1309,10 @@ fn main() {
             win_close,
             win_start_drag,
             mist_bridge::mist_host_status,
-            mist_bridge::mist_test_relay,
+            relays::mist_relay_list,
+            relays::mist_relay_refresh,
+            relays::mist_relay_add,
+            relays::mist_relay_remove,
             mist_bridge::mist_host_save_config,
             mist_bridge::mist_host_regenerate_id,
             mist_bridge::mist_host_service_action,

@@ -6,7 +6,7 @@
 //!   native Win32 consent popup on active user desktop + View-Only enforcement) and Approach 1
 //!   safe automatic Windows Lock Screen unlock with dark MistVDD privacy screen.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use openh264::OpenH264API;
 use openh264::encoder::{BitRate, Encoder as SwEncoder, EncoderConfig, FrameRate};
 use openh264::formats::{BgraSliceU8, YUVBuffer};
@@ -563,6 +563,7 @@ struct HostCfg {
     no_vdd: bool,
     lock_on_disconnect: bool,
     block_local_input: bool,
+    monitor_off: Option<bool>,
     local_takeover: bool,
     kick_existing: bool,
 }
@@ -598,6 +599,7 @@ fn run_capture_encode_loop(
     };
 
     if !cfg.force_synthetic {
+        let requires_isolation = cfg.monitor_off == Some(true);
         let mut active_desktop_name =
             win_desktop::current_thread_desktop_name().unwrap_or_else(|| "Default".into());
         if let Ok(Some(switched)) = win_desktop::sync_thread_to_input_desktop() {
@@ -638,6 +640,9 @@ fn run_capture_encode_loop(
         } else {
             None
         };
+        if requires_isolation && vdd_session.is_none() {
+            bail!("Display privacy requires MistVDD on the active console");
+        }
         if let Some(ref mut vdd) = vdd_session {
             vdd.bind_skip_topology_restore(vdd_skip_restore.clone());
         }
@@ -680,7 +685,7 @@ fn run_capture_encode_loop(
                         .unwrap()
                         .unwrap_or((cfg.w, cfg.h));
                     let t_apply = Instant::now();
-                    match vdd.apply_mode(req_w, req_h, cfg.fps) {
+                    match vdd.apply_mode(req_w, req_h, cfg.fps, cfg.monitor_off) {
                         Ok(target) => {
                             hlog!(
                                 "MistVDD active: {} ({}x{}@{}Hz, gen={}, apply={}ms)",
@@ -696,6 +701,9 @@ fn run_capture_encode_loop(
                             vdd_dxgi_miss = 0;
                         }
                         Err(e) => {
+                            if requires_isolation {
+                                return Err(e.context("MistVDD display privacy could not be maintained"));
+                            }
                             herr!(
                                 "MistVDD apply_mode({req_w}x{req_h}) failed after {}ms ({e:#}), falling back to primary monitor",
                                 t_apply.elapsed().as_millis()
@@ -713,6 +721,14 @@ fn run_capture_encode_loop(
             applied_quality_gen = cur_qual_gen;
 
             let monitors = list_monitors();
+            if requires_isolation {
+                let virtual_only = vdd_device_name.as_deref().is_some_and(|device| {
+                    monitors.len() == 1 && monitors[0].device_name.eq_ignore_ascii_case(device)
+                });
+                if !virtual_only {
+                    bail!("Physical display topology changed while display privacy was enabled");
+                }
+            }
             let mon_count = (monitors.len() as u32).max(1);
             let sel_mon = disp.selected_monitor_idx.load(Ordering::Acquire);
             let explicit_dev: Option<String> = if sel_mon >= 0 && !monitors.is_empty() {
@@ -724,14 +740,14 @@ fn run_capture_encode_loop(
 
             let want_dev_owned: Option<String> = if let Some(ed) = explicit_dev {
                 Some(ed)
-            } else if vdd_dxgi_miss < 6 {
+            } else if requires_isolation || (cfg.monitor_off.is_none() && vdd_dxgi_miss < 6) {
                 vdd_device_name.clone()
             } else {
                 None
             };
             let want_dev = want_dev_owned.as_deref();
             let cap_res = Capture::new_for_device(want_dev, None).or_else(|e| {
-                if want_dev.is_some() {
+                if want_dev.is_some() && !requires_isolation {
                     vdd_dxgi_miss += 1;
                     if vdd_dxgi_miss >= 6 || sel_mon >= 0 {
                         herr!(
@@ -3100,8 +3116,65 @@ fn lan_addresses(endpoint: &quinn::Endpoint) -> Vec<SocketAddr> {
     addresses
 }
 
+/// Stop an unselected relay registration when its attempt fails or is superseded.
+struct PendingRegistration(Option<HostShimHandle>);
+
+impl Drop for PendingRegistration {
+    fn drop(&mut self) {
+        if let Some(shim) = self.0.take() {
+            shim.stop();
+        }
+    }
+}
+
+async fn register_host_relay(
+    cfg: HostConfig,
+    candidates: Vec<String>,
+    probe: bool,
+    quinn_addr: SocketAddr,
+) -> (Vec<String>, Option<(String, HostShimHandle)>, bool) {
+    let candidates: Vec<String> = if probe {
+        crate::relay_settings::probe_addresses(candidates).await.into_iter().map(|node| node.address).collect()
+    } else {
+        candidates
+    };
+    let id = host_config::device_id_bytes(&cfg.device_id).unwrap_or(*b"00000000");
+    let secret = host_config::decode_secret_hex(&cfg.host_secret).unwrap_or([0; 16]);
+    let mut collision = false;
+    for address in &candidates {
+        let relay = match resolve_relay(address).await {
+            Ok(relay) => relay,
+            Err(err) => {
+                herr!("?????? {address}: {err:#}");
+                continue;
+            }
+        };
+        let shim = match shim_host_v2(relay, id, secret, quinn_addr).await {
+            Ok(shim) => shim,
+            Err(err) => {
+                herr!("?????? {address}: {err:#}");
+                continue;
+            }
+        };
+        let mut pending = PendingRegistration(Some(shim));
+        let status = pending.0.as_ref().unwrap().status();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if status.is_relay_online() {
+                return (candidates.clone(), Some((address.clone(), pending.0.take().unwrap())), false);
+            }
+            if status.is_id_in_use() {
+                collision = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    (candidates, None, collision)
+}
+
 /// Unified v2 MistRDP Host loop:
-/// - Hot-reloads `C:\ProgramData\MistStream\host.json` (ID, policy, password hash, relay, video opts)
+/// - Hot-reloads host.json (ID, policy, password hash, video options) and the shared relay list
 /// - Maintains `shim_host_v2` registration + `status.json` heartbeat
 /// - Runs non-blocking `BI_AUTH` gate before kicking any active session
 /// - Supports dark-screen Approach 1 auto-unlock when Home Password + unlock_secret provided
@@ -3126,33 +3199,38 @@ async fn run_v2_host_loop(service_managed: bool) -> Result<()> {
     let mut lan_port = initial_cfg.lan_enabled.then_some(initial_cfg.lan_port);
     let mut lan_endpoint = lan_port.and_then(start_lan_listener);
 
-    let mut cur_id = initial_cfg.device_id.clone();
-    let mut cur_secret = initial_cfg.host_secret.clone();
-    let mut cur_relay = initial_cfg.relay.clone();
+    use crate::relay_settings::{LEGACY_HOST_SOURCE, RelayChange, RelaySettings};
 
-    async fn start_shim(cfg: HostConfig, qa: SocketAddr) -> (HostConfig, Result<Option<HostShimHandle>>) {
-        let result = async {
-            if cfg.relay.trim().is_empty() {
-                return Ok(None);
-            }
-            let relay_addr = resolve_relay(&cfg.relay).await?;
-            let id_bytes = host_config::device_id_bytes(&cfg.device_id).unwrap_or(*b"00000000");
-            let secret_bytes = host_config::decode_secret_hex(&cfg.host_secret).unwrap_or([0u8; 16]);
-            shim_host_v2(relay_addr, id_bytes, secret_bytes, qa).await.map(Some)
+    if !initial_cfg.relay.is_empty()
+        && let Ok(settings) = RelaySettings::load()
+        && !settings.has_migrated(LEGACY_HOST_SOURCE)
+    {
+        if let Err(err) = RelaySettings::update(&[RelayChange::Migrate {
+            source: LEGACY_HOST_SOURCE.into(),
+            addresses: vec![initial_cfg.relay.clone()],
+        }]) {
+            herr!("????????: {err:#}");
         }
-        .await;
-        (cfg, result)
     }
 
+    let mut cur_id = initial_cfg.device_id.clone();
+    let mut cur_secret = initial_cfg.host_secret.clone();
+    let mut cur_relay = String::new();
+    let mut desired_relays = RelaySettings::load().map(|settings| settings.host_addresses(&initial_cfg.relay))
+        .unwrap_or_default();
+    let mut ranked_relays = desired_relays.clone();
     let mut shim_handle = None;
-    // Keep relay DNS and setup in their own select branch so they cannot stall LAN authentication.
-    let mut pending_shim = (!cur_relay.trim().is_empty())
-        .then(|| Box::pin(start_shim(initial_cfg.clone(), qa)));
+    let initial_probe = !desired_relays.is_empty();
+    let mut pending_shim = initial_probe.then(|| Box::pin(
+        register_host_relay(initial_cfg.clone(), ranked_relays.clone(), true, qa)
+    ));
+    let mut last_relay_attempt = Instant::now();
+    let mut relay_collision = false;
     hlog!(
-        "MistRDP Unified Host v{} ready | ID: {} | Relay: {} | Policy: {:?} | Service: {}",
+        "MistRDP Unified Host v{} ready | ID: {} | {} relay candidates | Policy: {:?} | Service: {}",
         env!("CARGO_PKG_VERSION"),
         host_config::format_device_id(&cur_id),
-        cur_relay,
+        desired_relays.len(),
         initial_cfg.access_policy,
         if service_managed { "SYSTEM" } else { "Standalone" }
     );
@@ -3166,6 +3244,7 @@ async fn run_v2_host_loop(service_managed: bool) -> Result<()> {
 
     let write_status = |id: &str,
                         relay: &str,
+                        relay_collision: bool,
                         sh: &Option<HostShimHandle>,
                         lan: &Option<quinn::Endpoint>,
                         act: &Option<ActiveSessionHandle>| {
@@ -3176,7 +3255,7 @@ async fn run_v2_host_loop(service_managed: bool) -> Result<()> {
             relay_online: st.as_ref().is_some_and(|st| st.is_relay_online()),
             lan_listening: lan.is_some(),
             lan_addresses: lan.as_ref().map(lan_addresses).unwrap_or_default(),
-            id_in_use: st.as_ref().is_some_and(|st| st.is_id_in_use()),
+            id_in_use: relay_collision || st.as_ref().is_some_and(|st| st.is_id_in_use()),
             active_viewer: act.as_ref().map(|a| {
                 let mut info = a.viewer_info.clone();
                 info.view_only = a.live_view_only.load(Ordering::Acquire);
@@ -3187,6 +3266,7 @@ async fn run_v2_host_loop(service_managed: bool) -> Result<()> {
             vdd_installed: vdd_ok,
             is_system_service: service_managed,
             host_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            uses_global_relays: true,
         };
         let _ = host_config::save_host_status(&snap);
     };
@@ -3206,7 +3286,7 @@ async fn run_v2_host_loop(service_managed: bool) -> Result<()> {
         if active.as_ref().is_some_and(|a| a.join.is_finished()) {
             let finished = active.take().unwrap();
             let _ = finished.join.await;
-            write_status(&cur_id, &cur_relay, &shim_handle, &lan_endpoint, &active);
+            write_status(&cur_id, &cur_relay, relay_collision, &shim_handle, &lan_endpoint, &active);
             hlog!("session finished; waiting for next viewer...");
         }
 
@@ -3222,10 +3302,7 @@ async fn run_v2_host_loop(service_managed: bool) -> Result<()> {
                     last_status_write = Instant::now() - Duration::from_secs(2);
                 }
 
-                let need_reshim = fresh.device_id != cur_id
-                    || fresh.host_secret != cur_secret
-                    || fresh.relay != cur_relay
-                    || (shim_handle.is_none() && !fresh.relay.trim().is_empty());
+                let identity_changed = fresh.device_id != cur_id || fresh.host_secret != cur_secret;
                 {
                     let mut cfg_w = shared_cfg.write().unwrap();
                     if cfg_w.password_hash != fresh.password_hash
@@ -3235,8 +3312,50 @@ async fn run_v2_host_loop(service_managed: bool) -> Result<()> {
                     }
                     *cfg_w = fresh.clone();
                 }
-                if need_reshim && pending_shim.is_none() {
-                    pending_shim = Some(Box::pin(start_shim(fresh, qa)));
+                let next_relays = RelaySettings::load().map(|settings| settings.host_addresses(&fresh.relay))
+                    .unwrap_or_else(|_| desired_relays.clone());
+                let list_changed = next_relays != desired_relays;
+                if list_changed {
+                    ranked_relays.retain(|address| next_relays.contains(address));
+                    for address in &next_relays {
+                        if !ranked_relays.contains(address) {
+                            ranked_relays.push(address.clone());
+                        }
+                    }
+                    desired_relays = next_relays;
+                }
+                if identity_changed || list_changed {
+                    pending_shim = None;
+                    if identity_changed || !desired_relays.contains(&cur_relay) {
+                        if let Some(shim) = shim_handle.take() {
+                            shim.stop();
+                        }
+                        cur_relay.clear();
+                        cur_id = fresh.device_id.clone();
+                        cur_secret = fresh.host_secret.clone();
+                    }
+                    relay_collision = false;
+                    last_relay_attempt = Instant::now() - Duration::from_secs(15);
+                }
+                if pending_shim.is_none() && !ranked_relays.is_empty() {
+                    let failed = shim_handle.as_ref().is_some_and(|shim: &HostShimHandle| {
+                        let status = shim.status();
+                        !status.is_relay_online() || status.is_id_in_use()
+                    });
+                    if failed || (shim_handle.is_none() && last_relay_attempt.elapsed() >= Duration::from_secs(15)) {
+                        let mut candidates = ranked_relays.clone();
+                        if failed {
+                            if let Some(shim) = shim_handle.take() {
+                                shim.stop();
+                            }
+                            if let Some(index) = candidates.iter().position(|address| address == &cur_relay) {
+                                let after_current = (index + 1) % candidates.len();
+                                candidates.rotate_left(after_current);
+                            }
+                            cur_relay.clear();
+                        }
+                        pending_shim = Some(Box::pin(register_host_relay(fresh, candidates, false, qa)));
+                    }
                 }
             }
         }
@@ -3245,39 +3364,25 @@ async fn run_v2_host_loop(service_managed: bool) -> Result<()> {
 
         if last_status_write.elapsed() >= Duration::from_secs(2) {
             last_status_write = Instant::now();
-            write_status(&cur_id, &cur_relay, &shim_handle, &lan_endpoint, &active);
+            write_status(&cur_id, &cur_relay, relay_collision, &shim_handle, &lan_endpoint, &active);
         }
 
         tokio::select! {
-            (attempt, result) = async {
+            (ordered, selected, collision) = async {
                 match &mut pending_shim {
                     Some(pending) => pending.await,
                     None => std::future::pending().await,
                 }
             } => {
                 pending_shim = None;
-                let still_current = {
-                    let cfg = shared_cfg.read().unwrap();
-                    cfg.device_id == attempt.device_id
-                        && cfg.host_secret == attempt.host_secret
-                        && cfg.relay == attempt.relay
-                };
-                match result {
-                    Ok(new_shim) if still_current => {
-                        if let Some(old) = shim_handle.take() {
-                            old.stop();
-                        }
-                        shim_handle = new_shim;
-                        cur_id = attempt.device_id;
-                        cur_secret = attempt.host_secret;
-                        cur_relay = attempt.relay;
-                        write_status(&cur_id, &cur_relay, &shim_handle, &lan_endpoint, &active);
-                    }
-                    Ok(Some(stale)) => stale.stop(),
-                    Ok(None) => {}
-                    Err(e) if still_current => herr!("無法套用中繼設定，保留原連線: {e:#}"),
-                    Err(_) => {}
+                last_relay_attempt = Instant::now();
+                ranked_relays = ordered;
+                relay_collision = collision;
+                if let Some((address, shim)) = selected {
+                    cur_relay = address;
+                    shim_handle = Some(shim);
                 }
+                write_status(&cur_id, &cur_relay, relay_collision, &shim_handle, &lan_endpoint, &active);
             }
             Some(mut viewer) = auth_rx.recv() => {
                 // Only kick previous active viewer AFTER new viewer passed authentication!
@@ -3298,6 +3403,39 @@ async fn run_v2_host_loop(service_managed: bool) -> Result<()> {
 
                 let hc = shared_cfg.read().unwrap().clone();
                 let mut preopened_vdd: Option<VddSession> = None;
+                if hc.monitor_off == Some(true) {
+                    let fps = hc.fps;
+                    let enable_vdd = hc.enable_vdd;
+                    let prep = tokio::task::spawn_blocking(move || -> Result<VddSession> {
+                        if !enable_vdd || !win_desktop::can_safely_use_vdd() {
+                            bail!("Display privacy requires MistVDD on the active console");
+                        }
+                        let vdd = VddSession::open()?;
+                        vdd.apply_mode(1920, 1080, fps, Some(true))?;
+                        Ok(vdd)
+                    })
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|result| result);
+                    match prep {
+                        Ok(vdd) => preopened_vdd = Some(vdd),
+                        Err(error) => {
+                            herr!("could not isolate physical displays: {error:#}");
+                            if let Some(secret) = viewer.unlock_secret.as_mut() {
+                                secret.zeroize();
+                            }
+                            send_denied_and_close(
+                                &viewer.conn,
+                                &mut viewer.auth_send,
+                                "privacy_display_unavailable",
+                                "Unable to isolate the physical displays with MistVDD".into(),
+                                ERR_AUTH_FAILED,
+                            )
+                            .await;
+                            continue;
+                        }
+                    }
+                }
 
                 // Approach 1 safe auto-unlock: ONLY when authorized via Home Password + full control + locked.
                 if viewer.used_password && !viewer.view_only {
@@ -3305,9 +3443,13 @@ async fn run_v2_host_loop(service_managed: bool) -> Result<()> {
                         if !secret.is_empty() && win_unlock::is_workstation_locked() {
                             hlog!("host is locked -> engaging MistVDD dark screen & attempting auto-unlock");
                             let _ = host_config::write_auth_msg(&mut viewer.auth_send, &AuthEvent::Unlocking).await;
-                            if hc.enable_vdd && vdd::is_installed() && win_desktop::can_safely_use_vdd() {
+                            if preopened_vdd.is_none()
+                                && hc.enable_vdd
+                                && vdd::is_installed()
+                                && win_desktop::can_safely_use_vdd()
+                            {
                                 if let Ok(v) = VddSession::open() {
-                                    let _ = v.apply_mode(1920, 1080, hc.fps);
+                                    let _ = v.apply_mode(1920, 1080, hc.fps, None);
                                     preopened_vdd = Some(v);
                                 }
                             }
@@ -3321,6 +3463,9 @@ async fn run_v2_host_loop(service_managed: bool) -> Result<()> {
                             .await
                             .unwrap_or(win_unlock::UnlockOutcome::StillLocked);
                             hlog!("auto-unlock result: {unlock_res:?}");
+                            if hc.monitor_off == Some(false) {
+                                drop(preopened_vdd.take());
+                            }
                         } else {
                             secret.zeroize();
                         }
@@ -3364,6 +3509,7 @@ async fn run_v2_host_loop(service_managed: bool) -> Result<()> {
                     no_vdd: !hc.enable_vdd,
                     lock_on_disconnect: hc.lock_on_disconnect,
                     block_local_input: hc.block_local_input,
+                    monitor_off: hc.monitor_off,
                     local_takeover: true,
                     kick_existing: true,
                 };
@@ -3408,7 +3554,7 @@ async fn run_v2_host_loop(service_managed: bool) -> Result<()> {
                     viewer_info,
                     live_view_only: live_vo,
                 });
-                write_status(&cur_id, &cur_relay, &shim_handle, &lan_endpoint, &active);
+                write_status(&cur_id, &cur_relay, relay_collision, &shim_handle, &lan_endpoint, &active);
             }
             incoming = async {
                 tokio::select! {
@@ -3481,6 +3627,7 @@ async fn run_v2_host_loop(service_managed: bool) -> Result<()> {
         vdd_installed: vdd_ok,
         is_system_service: service_managed,
         host_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        uses_global_relays: true,
     });
     Ok(())
 }
@@ -3609,6 +3756,7 @@ async fn run_legacy_host_async(a: Vec<String>) -> Result<()> {
         no_vdd,
         lock_on_disconnect,
         block_local_input,
+        monitor_off: None,
         local_takeover,
         kick_existing,
     };
@@ -3642,6 +3790,33 @@ async fn run_legacy_host_async(a: Vec<String>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn host_registration_uses_the_next_relay_without_an_ack() {
+        use tokio::net::UdpSocket;
+
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let backup = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let backup_address = backup.local_addr().unwrap().to_string();
+        let reply = tokio::spawn(async move {
+            let mut buffer = [0u8; 128];
+            let (length, source) = backup.recv_from(&mut buffer).await.unwrap();
+            assert!(length >= 26);
+            assert_eq!(&buffer[..2], b"rh");
+            backup.send_to(b"QK", source).await.unwrap();
+        });
+        let candidates = vec![silent.local_addr().unwrap().to_string(), backup_address.clone()];
+        let endpoint = shim_server_endpoint().unwrap();
+        let (_, registered, collision) = tokio::time::timeout(
+            Duration::from_secs(6),
+            register_host_relay(HostConfig::new_default(), candidates, false, endpoint.local_addr().unwrap()),
+        ).await.expect("relay backup must be registered");
+        let (address, shim) = registered.expect("a relay acknowledged registration");
+        assert_eq!(address, backup_address);
+        assert!(!collision);
+        shim.stop();
+        reply.await.unwrap();
+    }
     use std::net::Ipv4Addr;
 
     #[test]

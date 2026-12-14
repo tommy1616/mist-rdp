@@ -19,9 +19,10 @@
 //!    `"mist-stream-event"` events, and registers child PIDs for cleanup on App exit.
 
 use crate::AppState;
+use crate::vault::HostProtocol;
 use mist_stream::host_config::{
     self, AccessPolicy, ActiveViewerInfo, EmbedBounds, ViewerLaunchOpts, ViewerStatusEvent,
-    ViewerStdinCmd, DEFAULT_RELAY,
+    ViewerStdinCmd,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -58,7 +59,7 @@ impl Default for EmbedLayoutState {
     fn default() -> Self {
         Self {
             active_session_id: None,
-            top_inset_css: 44.0,
+            top_inset_css: 40.0,
             suppressed: false,
             last_sent: HashMap::new(),
         }
@@ -364,6 +365,22 @@ pub fn try_dispatch_cli() -> Option<i32> {
             return Some(code);
         }
 
+        if has("--mist-relay-update") {
+            clear_elevated_action_error();
+            let path = args.iter().position(|arg| arg == "--mist-relay-update")
+                .and_then(|index| args.get(index + 1))
+                .map(std::path::Path::new);
+            let result = path.ok_or_else(|| "缺少中繼設定檔路徑".to_string())
+                .and_then(crate::relays::apply_pending_update);
+            return Some(match result {
+                Ok(()) => 0,
+                Err(message) => {
+                    write_elevated_action_error(&message);
+                    1
+                }
+            });
+        }
+
         if has("--mist-host-apply-config") {
             clear_elevated_action_error();
             let cfg_file = args
@@ -435,6 +452,7 @@ pub struct MistHostStatusDto {
     pub relay: String,
     pub lock_on_disconnect: bool,
     pub block_local_input: bool,
+    pub monitor_off: bool,
     pub enable_444: bool,
     pub enable_vdd: bool,
     pub app_version: String,
@@ -459,9 +477,9 @@ pub struct MistHostConfigInput {
     pub new_password: Option<String>,
     #[serde(default)]
     pub clear_password: bool,
-    pub relay: Option<String>,
     pub lock_on_disconnect: Option<bool>,
     pub block_local_input: Option<bool>,
+    pub monitor_off: Option<bool>,
     pub enable_444: Option<bool>,
     pub enable_vdd: Option<bool>,
 }
@@ -473,7 +491,6 @@ pub struct MistConnectRequest {
     pub target: Option<String>,
     pub password: Option<String>,
     pub unlock_secret: Option<String>,
-    pub relay: Option<String>,
     pub label: Option<String>,
     pub clipboard_enabled: Option<bool>,
     pub no_punch: Option<bool>,
@@ -517,6 +534,9 @@ fn collect_host_status() -> MistHostStatusDto {
         && runtime
             .as_ref()
             .is_some_and(|st| now_ms.saturating_sub(st.updated_at_ms) < 20_000);
+    let active_relay = runtime.as_ref().filter(|_| status_fresh)
+        .map(|status| status.relay.clone()).unwrap_or_default();
+    let has_global_relays = runtime.as_ref().is_some_and(|status| status.uses_global_relays);
 
     let (lan_listening, lan_addresses) = runtime
         .as_ref()
@@ -566,7 +586,7 @@ fn collect_host_status() -> MistHostStatusDto {
     };
     let service_needs_upgrade = svc.installed
         && (!svc.is_unified_mistrdp
-            || (status_fresh && service_version.as_deref() != Some(app_version.as_str()))
+            || (status_fresh && (!has_global_relays || service_version.as_deref() != Some(app_version.as_str())))
             || (!status_fresh && installed_exe_differs())
             || device_id.len() == 6);
 
@@ -577,9 +597,10 @@ fn collect_host_status() -> MistHostStatusDto {
         formatted_device_id: formatted,
         access_policy: cfg.access_policy,
         has_password: cfg.has_password,
-        relay: cfg.relay.clone(),
+        relay: active_relay,
         lock_on_disconnect: cfg.lock_on_disconnect,
         block_local_input: cfg.block_local_input,
+        monitor_off: cfg.monitor_off.unwrap_or(cfg.enable_vdd && vdd_installed),
         enable_444: cfg.enable_444,
         enable_vdd: cfg.enable_vdd,
         service_installed: svc.installed,
@@ -607,9 +628,10 @@ fn collect_host_status() -> MistHostStatusDto {
         formatted_device_id: String::new(),
         access_policy: AccessPolicy::ConsentOrPassword,
         has_password: false,
-        relay: DEFAULT_RELAY.to_string(),
+        relay: String::new(),
         lock_on_disconnect: false,
         block_local_input: false,
+        monitor_off: false,
         enable_444: true,
         enable_vdd: true,
         service_installed: false,
@@ -651,25 +673,23 @@ fn apply_config_direct(input: &mut MistHostConfigInput) -> Result<(), String> {
             res.map_err(|e| format!("雜湊家門密碼失敗：{e:#}"))?;
         }
     }
-    if let Some(ref relay) = input.relay {
-        let r = relay.trim();
-        cfg.relay = if r.is_empty() {
-            DEFAULT_RELAY.to_string()
-        } else {
-            r.to_string()
-        };
-    }
     if let Some(v) = input.lock_on_disconnect {
         cfg.lock_on_disconnect = v;
     }
     if let Some(v) = input.block_local_input {
         cfg.block_local_input = v;
     }
+    if let Some(v) = input.monitor_off {
+        cfg.monitor_off = Some(v);
+    }
     if let Some(v) = input.enable_444 {
         cfg.enable_444 = v;
     }
     if let Some(v) = input.enable_vdd {
         cfg.enable_vdd = v;
+    }
+    if cfg.monitor_off == Some(true) && !cfg.enable_vdd {
+        return Err("關閉實體螢幕需要啟用 MistVDD".into());
     }
 
     host_config::save_host_config(&cfg).map_err(|e| format!("儲存本機被控設定失敗：{e:#}"))
@@ -697,7 +717,7 @@ fn apply_config_from_pending_file(path: &std::path::Path) -> Result<(), String> 
 }
 
 #[cfg(windows)]
-fn private_pending_config_path() -> Result<std::path::PathBuf, String> {
+pub(crate) fn private_pending_config_path() -> Result<std::path::PathBuf, String> {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
@@ -723,9 +743,6 @@ pub async fn mist_host_save_config(
 
     #[cfg(windows)]
     {
-        if let Some(relay) = input.relay.as_deref().filter(|value| !value.trim().is_empty()) {
-            mist_stream::net::resolve_relay(relay).await.map_err(|e| format!("{e:#}"))?;
-        }
         tokio::task::spawn_blocking(move || -> Result<(), String> {
             // 1. Try direct write first (succeeds immediately if MistRDP is already elevated)
             if apply_config_direct(&mut input).is_ok() {
@@ -770,7 +787,7 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 }
 
 #[cfg(windows)]
-fn run_elevated_self(param: &str) -> Result<(), String> {
+pub(crate) fn run_elevated_self(param: &str) -> Result<(), String> {
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_CANCELLED, WAIT_OBJECT_0,
     };
@@ -901,70 +918,13 @@ pub async fn mist_host_service_action(action: String) -> Result<MistHostStatusDt
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct RelayTestDto {
-    pub ok: bool,
-    pub address: String,
-    pub resolved_addr: String,
-    pub rtt_ms: u32,
-}
-
-#[tauri::command]
-pub async fn mist_test_relay(relay: String) -> Result<RelayTestDto, String> {
-    let trimmed = relay.trim().to_string();
-    if trimmed.is_empty() {
-        return Err("請先輸入中繼伺服器位址（例如 relay.example.com 或 IP:7701）".into());
-    }
-    let res = mist_stream::net::probe_relay(&trimmed)
-        .await
-        .map_err(|e| format!("{e:#}"))?;
-    Ok(RelayTestDto {
-        ok: true,
-        address: trimmed,
-        resolved_addr: res.resolved_addr.to_string(),
-        rtt_ms: res.rtt_ms,
-    })
-}
-
-fn resolve_default_mist_relay(
-    state: &AppState,
-    preferred_vault_id: Option<&str>,
-) -> Option<String> {
-    if let Some(vid) = preferred_vault_id.filter(|s| !s.is_empty()) {
-        if let Ok(profile) = state.profiles.get(vid) {
-            if let Ok(vault) = profile.vault.lock() {
-                if let Some(r) = vault.default_mist_relay() {
-                    return Some(r);
-                }
-            }
-        }
-    }
-    if let Ok(vault) = state.vault.lock() {
-        if let Some(r) = vault.default_mist_relay() {
-            return Some(r);
-        }
-    }
-    if let Some(r) = state.profiles.first_default_mist_relay() {
-        return Some(r);
-    }
-    #[cfg(windows)]
-    {
-        let host_relay = load_public_config_graceful().relay;
-        let trimmed = host_relay.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
-        }
-    }
-    None
-}
-
 #[tauri::command]
 pub fn mist_connect(
     app: AppHandle,
     state: State<'_, AppState>,
     req: MistConnectRequest,
 ) -> Result<String, String> {
-    let (target_raw, mut password, mut unlock_secret, relay_opt, label, clipboard_enabled) =
+    let (target_raw, mut password, mut unlock_secret, label, clipboard_enabled) =
         if let Some(hid) = req.host_id.as_deref().filter(|s| !s.is_empty()) {
             let profile = req
                 .vault_id
@@ -983,49 +943,32 @@ pub fn mist_connect(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
-                .unwrap_or_else(|| saved.address.clone());
+                .unwrap_or_else(|| saved.address_for(HostProtocol::MistStream).unwrap_or_default().to_owned());
             let pwd = req
                 .password
                 .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    if saved.save_password {
-                        saved.password.filter(|s| !s.is_empty())
-                    } else {
-                        None
-                    }
-                });
+                .or_else(|| saved.password_for(HostProtocol::MistStream)
+                    .filter(|password| !password.is_empty()).map(ToOwned::to_owned));
             let unlock = req
                 .unlock_secret
                 .filter(|s| !s.is_empty())
                 .or_else(|| saved.mist_unlock_secret.filter(|s| !s.is_empty()));
-            let relay = req
-                .relay
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
-                    let r = saved.mist_relay.trim();
-                    if r.is_empty() {
-                        None
-                    } else {
-                        Some(r.to_string())
-                    }
-                });
             let label = req
                 .label
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| saved.name.clone());
             let clip = req.clipboard_enabled.unwrap_or(saved.clipboard_enabled);
-            (target, pwd, unlock, relay, label, clip)
+            (target, pwd, unlock, label, clip)
         } else {
             let target = req.target.unwrap_or_default().trim().to_string();
             let pwd = req.password.filter(|s| !s.is_empty());
             let unlock = req.unlock_secret.filter(|s| !s.is_empty());
-            let relay = req.relay.filter(|s| !s.trim().is_empty());
             let label = req
                 .label
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| target.clone());
             let clip = req.clipboard_enabled.unwrap_or(true);
-            (target, pwd, unlock, relay, label, clip)
+            (target, pwd, unlock, label, clip)
         };
 
     let target_trimmed = target_raw.trim();
@@ -1033,20 +976,20 @@ pub fn mist_connect(
         return Err("請輸入 8 碼裝置 ID 或 IP:埠號".into());
     }
 
-    let (device_id, direct, relay, target_display) = if let Some(addr) =
+    let (device_id, direct, relays, target_display) = if let Some(addr) =
         host_config::parse_direct_target(target_trimmed)
     {
         let display = addr.to_string();
-        (None, Some(display.clone()), None, display)
+        (None, Some(display.clone()), Vec::new(), display)
     } else if !target_trimmed.contains([':', '.'])
         && let Some(norm) = host_config::normalize_connect_device_id(target_trimmed)
     {
         let disp = host_config::format_device_id(&norm);
-        let r = relay_opt
-            .or_else(|| resolve_default_mist_relay(&state, req.vault_id.as_deref()))
-            .ok_or_else(|| "尚未設定中繼伺服器，請輸入中繼伺服器位址後再連線".to_string())?;
-        mist_stream::net::relay_host_and_port(&r).map_err(|e| e.to_string())?;
-        (Some(norm), None, Some(r), disp)
+        let relays: Vec<_> = state.relays.list()?.into_iter().map(|node| node.address).collect();
+        if relays.is_empty() {
+            return Err("?????????? MistStream ?? IP ? IP:???".into());
+        }
+        (Some(norm), None, relays, disp)
     } else {
         return Err("請輸入裝置 ID、IP:埠號或 mist://IP".into());
     };
@@ -1089,7 +1032,8 @@ pub fn mist_connect(
 
     let opts = ViewerLaunchOpts {
         device_id,
-        relay,
+        relay: None,
+        relays,
         direct,
         password: password.take(),
         unlock_secret: unlock_secret.take(),
@@ -1298,34 +1242,34 @@ mod tests {
 
     #[test]
     fn compute_embed_bounds_scales_and_handles_window_states() {
-        // Windowed at 150% DPI: top=44*1.5=66, edge=4*1.5=6
-        let b = compute_embed_bounds(100, 50, 1280, 820, 1.5, 44.0, true, false, false, false, true);
+        // Windowed at 150% DPI: top=40*1.5=60, edge=4*1.5=6
+        let b = compute_embed_bounds(100, 50, 1280, 820, 1.5, 40.0, true, false, false, false, true);
         assert_eq!(
             b,
             EmbedBounds {
                 visible: true,
                 x: 106,
-                y: 116,
+                y: 110,
                 width: 1268,
-                height: 748,
+                height: 754,
             }
         );
 
         // Maximized: edge inset drops to 0, top titlebar stays
-        let max_b = compute_embed_bounds(0, 0, 1920, 1040, 1.0, 44.0, true, false, true, false, true);
+        let max_b = compute_embed_bounds(0, 0, 1920, 1040, 1.0, 40.0, true, false, true, false, true);
         assert_eq!(
             max_b,
             EmbedBounds {
                 visible: true,
                 x: 0,
-                y: 44,
+                y: 40,
                 width: 1920,
-                height: 996,
+                height: 1000,
             }
         );
 
         // Fullscreen: both top and edge insets drop to 0
-        let fs_b = compute_embed_bounds(0, 0, 1920, 1080, 1.0, 44.0, true, false, false, true, true);
+        let fs_b = compute_embed_bounds(0, 0, 1920, 1080, 1.0, 40.0, true, false, false, true, true);
         assert_eq!(
             fs_b,
             EmbedBounds {
@@ -1345,9 +1289,9 @@ mod tests {
             width: 0,
             height: 0,
         };
-        assert_eq!(compute_embed_bounds(-32000, -32000, 0, 0, 1.0, 44.0, true, true, false, false, true), hidden);
-        assert_eq!(compute_embed_bounds(0, 0, 1280, 820, 1.0, 44.0, true, true, false, false, true), hidden);
-        assert_eq!(compute_embed_bounds(0, 0, 1280, 820, 1.0, 44.0, true, false, false, false, false), hidden);
-        assert_eq!(compute_embed_bounds(0, 0, 40, 80, 1.0, 44.0, true, false, false, false, true), hidden);
+        assert_eq!(compute_embed_bounds(-32000, -32000, 0, 0, 1.0, 40.0, true, true, false, false, true), hidden);
+        assert_eq!(compute_embed_bounds(0, 0, 1280, 820, 1.0, 40.0, true, true, false, false, true), hidden);
+        assert_eq!(compute_embed_bounds(0, 0, 1280, 820, 1.0, 40.0, true, false, false, false, false), hidden);
+        assert_eq!(compute_embed_bounds(0, 0, 40, 80, 1.0, 40.0, true, false, false, false, true), hidden);
     }
 }

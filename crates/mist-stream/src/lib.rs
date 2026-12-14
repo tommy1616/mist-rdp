@@ -12,6 +12,7 @@ pub mod d3d11_render;
 pub mod mf_dec;
 pub mod host_config;
 pub mod net;
+pub mod relay_settings;
 mod viewer_session;
 #[cfg(windows)]
 pub mod nvenc;

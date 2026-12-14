@@ -1,11 +1,9 @@
-// MistStream 120fps Client & Local Windows Host Control UI (v0.5.0 AnyDesk-style)
+// MistStream client, local sharing and global relay controls
 
 const RECENT_SESSIONS_KEY = 'mistrdp.recentSessions.v1';
 const MAX_RECENT_SESSIONS = 8;
 
 const mistState = {
-  quickProto: 'rdp',
-  quickProtoManual: false,
   hostStatus: null,
   hostBusy: false,
   pollTimer: null,
@@ -13,123 +11,13 @@ const mistState = {
   pendingSessions: new Map(),
   earlyEvents: new Map(),
   launchingTargets: new Set(),
-  pendingRelayPrompt: null,
+  relayRows: [],
+  relayBusy: false,
+  relayProbe: null,
+  relayUpdates: 0,
+  hostRefresh: 0,
   activeAuth: null,
 };
-
-function getEffectiveDefaultMistRelay(preferredVaultId = null) {
-  const candidates = [];
-  if (preferredVaultId && typeof getVault === 'function') {
-    candidates.push(getVault(preferredVaultId)?.data?.settings?.default_mist_relay);
-  }
-  if (typeof state !== 'undefined' && state.activeVault && typeof getVault === 'function') {
-    candidates.push(getVault(state.activeVault)?.data?.settings?.default_mist_relay);
-  }
-  if (typeof LOCAL_VAULT !== 'undefined' && typeof getVault === 'function') {
-    candidates.push(getVault(LOCAL_VAULT)?.data?.settings?.default_mist_relay);
-  }
-  if (typeof unlockedVaults === 'function') {
-    for (const v of unlockedVaults()) {
-      candidates.push(v?.data?.settings?.default_mist_relay);
-    }
-  }
-  if (mistState.hostStatus?.relay) {
-    candidates.push(mistState.hostStatus.relay);
-  }
-  for (const raw of candidates) {
-    const trimmed = String(raw || '').trim();
-    if (trimmed) return trimmed;
-  }
-  return '';
-}
-
-function setRelayFeedback(el, text, kind = '') {
-  if (!el) return;
-  el.textContent = text || '';
-  el.classList.toggle('ok', kind === 'ok');
-  el.classList.toggle('err', kind === 'err');
-}
-
-function syncMistRelayHints() {
-  const def = getEffectiveDefaultMistRelay();
-  const quickEl = $('quickMistRelay');
-  if (quickEl) {
-    quickEl.placeholder = def ? tr('mistRelayDefaultHint', { relay: def }) : tr('mistRelayPlaceholder');
-  }
-  const hostEl = $('hostMistRelay');
-  if (hostEl) {
-    hostEl.placeholder = def ? tr('mistRelayFollowDefault', { relay: def }) : tr('mistRelayPlaceholder');
-  }
-  const dlgEl = $('mistDlgRelay');
-  if (dlgEl) {
-    dlgEl.placeholder = def ? tr('mistRelayDefaultHint', { relay: def }) : tr('mistRelayPlaceholder');
-  }
-}
-
-async function saveDefaultMistRelay(relay, preferredVaultId = null) {
-  if (!invoke || typeof unlockedVaults !== 'function') return false;
-  const trimmed = String(relay || '').trim();
-  const owner = (preferredVaultId && getVault(preferredVaultId)?.data ? getVault(preferredVaultId) : null)
-    || (typeof settingsOwner === 'function' ? settingsOwner() : null)
-    || getVault(LOCAL_VAULT)
-    || unlockedVaults()[0];
-  if (!owner?.data) return false;
-  const settings = { ...owner.data.settings, default_mist_relay: trimmed };
-  const data = await invoke('vault_update_settings', { ...vaultArgs(owner.id), settings });
-  applyVaultData(data, owner.id);
-  syncMistRelayHints();
-  return true;
-}
-
-async function testMistRelay(inputEl, btnEl, feedbackEl) {
-  if (!invoke || !btnEl || btnEl.disabled) return false;
-  let relay = String(inputEl?.value || '').trim();
-  if (!relay && btnEl.dataset.fallbackDefault === '1') {
-    relay = getEffectiveDefaultMistRelay($('hostVault')?.value || null);
-  }
-  if (!relay) {
-    setRelayFeedback(feedbackEl, tr('mistRelayEnterFirst'), 'err');
-    inputEl?.focus();
-    return false;
-  }
-  btnEl.disabled = true;
-  setRelayFeedback(feedbackEl, tr('mistRelayTesting'));
-  try {
-    const res = await invoke('mist_test_relay', { relay });
-    setRelayFeedback(
-      feedbackEl,
-      tr('mistRelayTestOk', { addr: res.resolved_addr || res.address, rtt: res.rtt_ms }),
-      'ok',
-    );
-    return true;
-  } catch (err) {
-    setRelayFeedback(feedbackEl, tr('mistRelayTestFail', { error: String(err) }), 'err');
-    return false;
-  } finally {
-    btnEl.disabled = false;
-  }
-}
-
-function openMistRelayPrompt(req) {
-  const dlg = $('mistRelayPromptDialog');
-  if (!dlg) {
-    notify(tr('mistRelayEnterFirst'), true);
-    return;
-  }
-  mistState.pendingRelayPrompt = { ...req };
-  const input = $('mistPromptRelay');
-  if (input) input.value = getEffectiveDefaultMistRelay(req.vault_id || null);
-  setRelayFeedback($('mistPromptRelayFeedback'), '');
-  const canSaveDefault = typeof unlockedVaults === 'function' && unlockedVaults().length > 0;
-  $('mistPromptSaveDefaultWrap')?.classList.toggle('hidden', !canSaveDefault);
-  const chk = $('mistPromptSaveDefault');
-  if (chk) chk.checked = canSaveDefault;
-  if (!dlg.open) {
-    dlg.showModal();
-    setModalOpenFlag(true);
-  }
-  setTimeout(() => input?.focus(), 20);
-}
 
 function hasOpenModalOrDialog() {
   if (state.modalOpen || appGate.locked || state.gateVisible) return true;
@@ -145,7 +33,7 @@ function syncMistEmbedLayout() {
   const sess = isMistTab ? mistState.sessions.get(tab.id) : null;
   const suppressed = hasOpenModalOrDialog() || !isMistTab || !sess || sess.state !== 'connected';
   const titlebar = document.querySelector('.titlebar');
-  const topInsetCss = state.isFullscreen ? 0 : Math.round(titlebar?.getBoundingClientRect().height || 44);
+  const topInsetCss = state.isFullscreen ? 0 : Math.round(titlebar?.getBoundingClientRect().height || 40);
   invoke('mist_sync_embed_layout', {
     activeSessionId: isMistTab ? tab.id : null,
     topInsetCss,
@@ -223,6 +111,7 @@ function closeMistTab(sid, sendDisconnect = true) {
     renderTabs();
     syncMistEmbedLayout();
   }
+  if (state.workspaceLoaded && !appGate.locked) renderHosts();
 }
 
 function retryMistTab(sid) {
@@ -242,9 +131,8 @@ function isMistDeviceIdInput(raw) {
   return /^\d{8}$/.test(s) || /^\d{6}$/.test(s);
 }
 
-function isMistDirectInput(raw) {
-  return /^mist:\/\//i.test(raw) || /^\d{1,3}(?:\.\d{1,3}){3}:\d+$/.test(raw)
-    || /^\[[\da-f:%]+\]:\d+$/i.test(raw);
+function mistAddressKey(address) {
+  return isMistDeviceIdInput(address) ? normalizeMistDigits(address) : String(address || '').toLowerCase();
 }
 
 function formatMistDeviceId(raw) {
@@ -254,38 +142,6 @@ function formatMistDeviceId(raw) {
   if (digits.length === 6) return `${digits.slice(0, 3)} ${digits.slice(3)}`;
   return String(raw || '');
 }
-
-function setQuickProto(proto, manual = false) {
-  mistState.quickProto = proto === 'mist_stream' ? 'mist_stream' : 'rdp';
-  if (manual) mistState.quickProtoManual = true;
-  const isMist = mistState.quickProto === 'mist_stream';
-  document.querySelectorAll('#quickProtoToggle [data-proto]').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.proto === mistState.quickProto);
-  });
-  $('quickSep')?.classList.toggle('hidden', isMist);
-  $('quickPort')?.classList.toggle('hidden', isMist);
-  $('quickRes')?.classList.toggle('hidden', isMist);
-  $('quickMistRelay')?.classList.toggle('hidden', !isMist);
-  const addr = $('quickAddr');
-  if (addr) {
-    addr.placeholder = isMist ? tr('mistIdOrDirect') : tr('hostIpDomain');
-  }
-}
-
-function autoDetectQuickProto(val) {
-  const trimmed = String(val || '').trim();
-  if (!trimmed) {
-    mistState.quickProtoManual = false;
-    return;
-  }
-  if (isMistDeviceIdInput(trimmed) || /^mist:\/\//i.test(trimmed)) {
-    setQuickProto('mist_stream');
-  } else if (!mistState.quickProtoManual) {
-    setQuickProto(isMistDirectInput(trimmed) ? 'mist_stream' : 'rdp');
-  }
-}
-
-// ── Interactive Post-Connect Auth Dialog (#mistAuthDialog) ──────────────────
 
 function clearMistAuthTimer() {
   if (mistState.activeAuth?.timerId) {
@@ -333,7 +189,6 @@ function openMistAuthDialog(sessionId, meta) {
     label: meta.label || targetDisp || 'MistStream',
     hostId: meta.host_id || null,
     vaultId: meta.vault_id || null,
-    relay: meta.relay || null,
     timerId: null,
     remainingSecs: 0,
     submittedPwd: null,
@@ -396,6 +251,7 @@ async function persistRememberedMistPassword(auth) {
         hostId: auth.hostId,
         username: null,
         password: auth.submittedPwd,
+        protocol: 'mist_stream',
       });
       applyVaultData(data, vid);
       return;
@@ -403,6 +259,21 @@ async function persistRememberedMistPassword(auth) {
     const targetVault = unlockedVaults().find((v) => v.id === state.activeVault) || unlockedVaults()[0];
     if (!targetVault) return;
     const normTarget = isMistDeviceIdInput(auth.target) ? normalizeMistDigits(auth.target) : auth.target;
+    const matching = targetVault.data.hosts.find((h) => (
+      mistAddressKey(hostAddresses(h).mist_stream) === mistAddressKey(normTarget)
+    ));
+    if (matching) {
+      const data = await invoke('vault_update_host_credentials', {
+        ...vaultArgs(targetVault.id),
+        hostId: matching.id,
+        username: null,
+        password: auth.submittedPwd,
+        protocol: 'mist_stream',
+      });
+      applyVaultData(data, targetVault.id);
+      linkRecentSessionToHost(normTarget, matching.id, targetVault.id);
+      return;
+    }
     const data = await invoke('vault_save_host', {
       ...vaultArgs(targetVault.id),
       input: {
@@ -422,17 +293,16 @@ async function persistRememberedMistPassword(auth) {
         audio_enabled: true,
         shared_folder: '',
         protocol: 'mist_stream',
-        mist_relay: auth.relay || '',
         mist_unlock_secret: auth.submittedUnlock || null,
         clear_mist_unlock_secret: false,
       },
     });
     applyVaultData(data, targetVault.id);
     const created = [...(data?.hosts || [])]
-      .filter((h) => h.protocol === 'mist_stream' && normalizeMistDigits(h.address) === normalizeMistDigits(normTarget))
+      .filter((h) => h.protocol === 'mist_stream' && mistAddressKey(h.address) === mistAddressKey(normTarget))
       .sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0))[0];
     if (created) {
-      linkRecentSessionToHost(normTarget, created.id, targetVault.id, created.mist_relay || '');
+      linkRecentSessionToHost(normTarget, created.id, targetVault.id);
     }
   } catch (err) {
     console.warn('[mist-auth] remember password failed:', err);
@@ -456,27 +326,13 @@ async function launchMistConnect(req) {
     notify(tr('enterHostAddress'), true);
     return;
   }
-  const savedHost = req.host_id && req.vault_id && typeof hostById === 'function'
-    ? hostById(req.vault_id, req.host_id)
-    : null;
-  const explicitRelay = String(req.relay || savedHost?.mist_relay || '').trim();
-  const defaultRelay = getEffectiveDefaultMistRelay(req.vault_id || null);
-  const isDeviceIdTarget = !rawTarget.includes(':') && isMistDeviceIdInput(rawTarget);
-  if (isDeviceIdTarget && !explicitRelay && !defaultRelay) {
-    openMistRelayPrompt(req);
-    return;
-  }
-
-  const launchKey = req.host_id ? `host:${req.vault_id || ''}:${req.host_id}` : `target:${normalizeMistDigits(rawTarget)}`;
+  const launchKey = req.host_id ? `host:${req.vault_id || ''}:${req.host_id}` : `target:${mistAddressKey(rawTarget)}`;
   if (mistState.launchingTargets.has(launchKey)) return;
   mistState.launchingTargets.add(launchKey);
 
   try {
     const targetDisplay = formatMistDeviceId(rawTarget);
     const label = req.label || targetDisplay || 'MistStream';
-    const relayForInvoke = req.host_id
-      ? (String(req.relay || '').trim() || null)
-      : (explicitRelay || defaultRelay || null);
     const sessionId = await invoke('mist_connect', {
       req: {
         host_id: req.host_id || null,
@@ -484,17 +340,14 @@ async function launchMistConnect(req) {
         target: rawTarget || null,
         password: req.password || null,
         unlock_secret: req.unlock_secret || null,
-        relay: relayForInvoke,
         label,
         clipboard_enabled: req.clipboard_enabled ?? null,
         no_punch: false,
         force_sw: false,
       },
     });
-    const recentRelay = explicitRelay && explicitRelay !== defaultRelay ? explicitRelay : '';
     const meta = {
       ...req,
-      relay: recentRelay,
       target: rawTarget,
       targetDisplay,
       label,
@@ -536,7 +389,10 @@ function loadRecentSessions() {
   try {
     const raw = localStorage.getItem(RECENT_SESSIONS_KEY);
     const arr = JSON.parse(raw || '[]');
-    return Array.isArray(arr) ? arr : [];
+    if (!Array.isArray(arr)) return [];
+    return arr.map((entry) => entry.protocol === 'mist_stream'
+      ? { ...entry, key: `mist:${mistAddressKey(entry.target)}` }
+      : entry);
   } catch (_) {
     return [];
   }
@@ -546,6 +402,7 @@ function saveRecentSessions(list) {
   try {
     localStorage.setItem(RECENT_SESSIONS_KEY, JSON.stringify(list.slice(0, MAX_RECENT_SESSIONS)));
   } catch (_) {}
+  if (state.workspaceLoaded && !appGate.locked) renderHosts();
 }
 
 function recordRecentSession(entry) {
@@ -554,7 +411,7 @@ function recordRecentSession(entry) {
   if (!target) return;
   const port = protocol === 'rdp' ? (entry.port || 3389) : null;
   const normKey = protocol === 'mist_stream'
-    ? `mist:${normalizeMistDigits(target)}`
+    ? `mist:${mistAddressKey(target)}`
     : `rdp:${target.toLowerCase()}:${port}`;
 
   const list = loadRecentSessions().filter((item) => item.key !== normKey);
@@ -566,16 +423,13 @@ function recordRecentSession(entry) {
     label: String(entry.label || '').trim() || (protocol === 'mist_stream' ? formatMistDeviceId(target) : target),
     hostId: entry.hostId || null,
     vaultId: entry.vaultId || null,
-    relay: entry.relay || '',
     lastUsedAt: Date.now(),
   });
   saveRecentSessions(list);
-  renderRecentSessions();
 }
 
 function clearRecentSessions() {
   saveRecentSessions([]);
-  renderRecentSessions();
 }
 
 function removeRecentSession(idx) {
@@ -583,42 +437,21 @@ function removeRecentSession(idx) {
   if (idx < 0 || idx >= list.length) return;
   list.splice(idx, 1);
   saveRecentSessions(list);
-  renderRecentSessions();
 }
 
-function updateRecentSessionRelay(target, relay) {
-  const norm = `mist:${normalizeMistDigits(target)}`;
-  const list = loadRecentSessions();
-  let changed = false;
-  const trimmed = String(relay || '').trim();
-  const def = getEffectiveDefaultMistRelay();
-  for (const item of list) {
-    if (item.key === norm) {
-      item.relay = trimmed && trimmed !== def ? trimmed : '';
-      changed = true;
-    }
-  }
-  if (changed) {
-    saveRecentSessions(list);
-    renderRecentSessions();
-  }
-}
-
-function linkRecentSessionToHost(target, hostId, vaultId, relay = '') {
-  const norm = `mist:${normalizeMistDigits(target)}`;
+function linkRecentSessionToHost(target, hostId, vaultId) {
+  const norm = `mist:${mistAddressKey(target)}`;
   const list = loadRecentSessions();
   let changed = false;
   for (const item of list) {
     if (item.key === norm && !item.hostId) {
       item.hostId = hostId;
       item.vaultId = vaultId;
-      if (relay) item.relay = relay;
       changed = true;
     }
   }
   if (changed) {
     saveRecentSessions(list);
-    renderRecentSessions();
   }
 }
 
@@ -633,99 +466,188 @@ function formatRelativeTime(ts) {
   return tr('daysAgo', { n: days });
 }
 
-function renderRecentSessions() {
-  const section = $('recentSessionsSection');
-  const listEl = $('recentSessionsList');
-  if (!section || !listEl) return;
-  const items = loadRecentSessions();
-  if (!items.length) {
-    section.classList.add('hidden');
-    listEl.innerHTML = '';
+function renderMistRelayList() {
+  const rows = mistState.relayRows;
+  const activeIndex = rows.findIndex((entry) => Number.isFinite(entry.rtt_ms));
+  const status = $('mistRelayStatus');
+  if (status) {
+    status.textContent = !rows.length ? tr('mistRelayDirect')
+      : activeIndex < 0 ? tr('mistRelayAuto')
+      : `${tr('mistRelayAuto')} · ${rows[activeIndex].rtt_ms} ms`;
+  }
+  $('mistRelayDot')?.classList.toggle('o', activeIndex < 0);
+
+  const list = $('mistRelayList');
+  if (!list) return;
+  if (!rows.length) {
+    const empty = document.createElement('p');
+    empty.className = 'relay-empty';
+    empty.textContent = tr('relayListEmpty');
+    list.replaceChildren(empty);
     return;
   }
-  section.classList.remove('hidden');
-  listEl.innerHTML = items.map((item, idx) => {
-    const isMist = item.protocol === 'mist_stream';
-    const addrText = isMist
-      ? formatMistDeviceId(item.target)
-      : (item.port && item.port !== 3389 ? `${item.target}:${item.port}` : item.target);
-    const savedHost = item.hostId && item.vaultId ? hostById(item.vaultId, item.hostId) : null;
-    const canSave = !savedHost && unlockedVaults().length > 0;
-    const defaultRelay = isMist ? getEffectiveDefaultMistRelay(item.vaultId || null) : '';
-    const customRelay = isMist && item.relay && item.relay !== defaultRelay ? item.relay : '';
-    return `
-      <div class="recent-card" data-recent-idx="${idx}">
-        <div class="recent-card-top">
-          <span class="recent-proto ${isMist ? 'mist' : 'rdp'}">${isMist ? 'MistStream' : 'RDP'}</span>
-          <span class="recent-card-top-right">
-            <span class="recent-time">${escapeHtml(formatRelativeTime(item.lastUsedAt))}</span>
-            <button type="button" class="recent-remove-btn" data-recent-remove="${idx}" title="${escapeHtml(tr('removeRecent'))}" aria-label="${escapeHtml(tr('removeRecent'))}">×</button>
-          </span>
-        </div>
-        <div class="recent-label" title="${escapeHtml(item.label)}">${escapeHtml(item.label)}</div>
-        <div class="recent-addr mono">${escapeHtml(addrText)}</div>
-        ${customRelay ? `<div class="recent-relay mono" title="${escapeHtml(customRelay)}">${escapeHtml(customRelay)}</div>` : ''}
-        <div class="recent-actions">
-          <button type="button" class="btn btn-sm btn-primary" data-recent-connect="${idx}">${escapeHtml(tr('connect'))}</button>
-          ${canSave ? `<button type="button" class="btn btn-sm" data-recent-save="${idx}">${escapeHtml(tr('saveToVault'))}</button>` : ''}
-        </div>
-      </div>
-    `;
-  }).join('');
+  list.replaceChildren(...rows.map(({ address, rtt_ms }, index) => {
+    const row = document.createElement('div');
+    row.className = 'rr';
+    const dot = document.createElement('span');
+    dot.className = index === activeIndex ? 'dotsm' : 'dotsm o';
+    dot.setAttribute('aria-hidden', 'true');
+    const label = document.createElement('span');
+    label.className = 'mono';
+    label.textContent = address;
+    const rtt = document.createElement('span');
+    rtt.className = 'ms';
+    rtt.textContent = Number.isFinite(rtt_ms) ? `${rtt_ms} ms` : tr('mistRelayUnavailable');
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'tb';
+    remove.dataset.removeRelay = address;
+    remove.title = tr('mistRelayRemove', { address });
+    remove.setAttribute('aria-label', remove.title);
+    remove.textContent = '×';
+    remove.disabled = mistState.relayBusy;
+    row.append(dot, label, rtt, remove);
+    return row;
+  }));
 }
 
-function connectRecentSession(item) {
-  if (!item) return;
-  const saved = item.hostId && item.vaultId ? hostById(item.vaultId, item.hostId) : null;
-  if (saved) {
-    initiateHostConnect(saved);
-    return;
-  }
-  if (item.protocol === 'mist_stream') {
-    launchMistConnect({
-      target: item.target,
-      relay: item.relay || null,
-      label: item.label || formatMistDeviceId(item.target),
-    });
-  } else {
-    const [w, h] = resolveRequestedSize(0, 0);
-    initiateHostConnect({
-      id: 'quick',
-      name: item.label || item.target,
-      address: item.target,
-      port: item.port || 3389,
-      protocol: 'rdp',
-      username: '',
-      has_password: false,
-      width: w,
-      height: h,
-      clipboard_enabled: true,
-      keyboard_hook_enabled: true,
-      audio_enabled: true,
-      shared_folder: '',
-    });
+function setMistRelayRows(rows) {
+  if (!Array.isArray(rows)) return;
+  mistState.relayUpdates += 1;
+  mistState.relayRows = rows;
+  renderMistRelayList();
+}
+
+function setMistRelayFeedback(message, error = false) {
+  const feedback = $('mistRelayFeedback');
+  if (!feedback) return;
+  feedback.textContent = message;
+  feedback.classList.toggle('err', error);
+}
+
+async function loadMistRelays() {
+  if (!invoke) return;
+  const updates = mistState.relayUpdates;
+  try {
+    const rows = await invoke('mist_relay_list');
+    if (updates === mistState.relayUpdates) setMistRelayRows(rows);
+  } catch (err) {
+    setMistRelayFeedback(String(err), true);
   }
 }
 
-function openSaveRecentModal(item) {
-  if (!item || typeof openHostModal !== 'function') return;
-  if (typeof unlockedVaults === 'function' && unlockedVaults().length === 0) {
-    notify(tr('unlockTargetFirst'), true);
-    return;
+async function probeMistRelays() {
+  if (!invoke || mistState.relayProbe) return;
+  const updates = mistState.relayUpdates;
+  const feedback = tr('mistRelayTesting');
+  setMistRelayFeedback(feedback);
+  mistState.relayProbe = invoke('mist_relay_refresh');
+  try {
+    const rows = await mistState.relayProbe;
+    if (updates === mistState.relayUpdates) setMistRelayRows(rows);
+    if ($('mistRelayFeedback')?.textContent === feedback) setMistRelayFeedback('');
+  } catch (err) {
+    setMistRelayFeedback(tr('mistRelayTestFail', { error: String(err) }), true);
+  } finally {
+    mistState.relayProbe = null;
   }
-  openHostModal(null);
-  $('hostProtocol').value = item.protocol === 'mist_stream' ? 'mist_stream' : 'rdp';
-  $('hostName').value = item.label || '';
-  $('hostAddr').value = item.protocol === 'mist_stream' ? formatMistDeviceId(item.target) : item.target;
-  if (item.port && $('hostPort')) $('hostPort').value = item.port;
-  if ($('hostMistRelay')) {
-    const def = getEffectiveDefaultMistRelay();
-    $('hostMistRelay').value = item.relay && item.relay !== def ? item.relay : '';
-  }
-  syncHostModalProtocol($('hostProtocol').value, null);
 }
 
-// ── Local Windows Host Card ─────────────────────────────────────────────────
+async function mutateMistRelays(command, address) {
+  if (!invoke || !address || mistState.relayBusy) return false;
+  mistState.relayBusy = true;
+  const form = $('mistRelayForm');
+  const submit = form?.querySelector('[type="submit"]');
+  if (submit) submit.disabled = true;
+  renderMistRelayList();
+  try {
+    setMistRelayRows(await invoke(command, { address }));
+    setMistRelayFeedback('');
+    return true;
+  } catch (err) {
+    setMistRelayFeedback(String(err), true);
+    return false;
+  } finally {
+    mistState.relayBusy = false;
+    if (submit) submit.disabled = false;
+    renderMistRelayList();
+  }
+}
+
+const MIST_POPOVERS = [
+  ['mistHostPopover', ['btnMistHostSummary']],
+  ['mistRelayPopover', ['btnMistRelays', 'btnRelaySettings']],
+];
+
+function showMistPopover(activeId = null) {
+  for (const [id, openers] of MIST_POPOVERS) {
+    const visible = id === activeId;
+    const panel = $(id);
+    panel?.classList.toggle('hidden', !visible);
+    panel?.classList.toggle('show', visible);
+    for (const opener of openers) $(opener)?.setAttribute('aria-expanded', String(visible));
+  }
+}
+
+function wireMistRelays() {
+  window.__TAURI__?.event?.listen?.('mist-relays-updated', ({ payload }) => setMistRelayRows(payload));
+  loadMistRelays();
+  $('mistRelayForm')?.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const field = $('mistRelayAddress');
+    const address = field.value.trim();
+    if (!address) {
+      setMistRelayFeedback(tr('mistRelayEnterFirst'), true);
+      field.focus();
+      return;
+    }
+    if (await mutateMistRelays('mist_relay_add', address) && field.value.trim() === address) {
+      field.value = '';
+    }
+  });
+  $('mistRelayList')?.addEventListener('click', async (event) => {
+    const button = event.target.closest('[data-remove-relay]');
+    if (!button) return;
+    await mutateMistRelays('mist_relay_remove', button.dataset.removeRelay);
+    $('mistRelayAddress')?.focus();
+  });
+
+  let openedBy = null;
+  for (const [id, openers] of MIST_POPOVERS) {
+    for (const opener of openers) {
+      $(opener)?.addEventListener('click', (event) => {
+        const panel = $(id);
+        if (!panel) return;
+        const show = panel.classList.contains('hidden') || openedBy !== event.currentTarget;
+        openedBy = show ? event.currentTarget : null;
+        showMistPopover(show ? id : null);
+        if (show && id === 'mistRelayPopover') probeMistRelays();
+      });
+    }
+  }
+  document.addEventListener('click', (event) => {
+    const insidePopover = event.composedPath().some((element) => MIST_POPOVERS.some(
+      ([id, openers]) => element.id === id || openers.includes(element.id),
+    ));
+    if (!insidePopover) {
+      showMistPopover();
+      openedBy = null;
+    }
+  });
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape' || !openedBy) return;
+    event.preventDefault();
+    showMistPopover();
+    openedBy.focus();
+    openedBy = null;
+  });
+}
+
+const MIST_PRIVACY_CONTROLS = {
+  chkMistHostBlockLocal: 'block_local_input',
+  chkMistHostLockOnDisc: 'lock_on_disconnect',
+  chkMistHostScreenOff: 'monitor_off',
+};
 
 function renderMistHostCard() {
   const card = $('mistHostCard');
@@ -737,7 +659,32 @@ function renderMistHostCard() {
   }
   card.classList.remove('hidden');
 
-  $('mistHostDeviceId').textContent = st.formatted_device_id || '---- ----';
+  const share = $('btnMistShare');
+  const sharing = Boolean(st.service_running && st.service_is_unified && !st.service_needs_upgrade);
+  if (share) {
+    share.classList.toggle('on', sharing);
+    share.setAttribute('aria-checked', String(sharing));
+    share.disabled = mistState.hostBusy;
+  }
+  $('mistHostDeviceId').textContent = st.formatted_device_id || '—';
+  const copy = $('btnMistCopyId');
+  if (copy) {
+    copy.classList.toggle('off', !sharing);
+    copy.disabled = !st.device_id;
+  }
+  for (const [id, field] of Object.entries(MIST_PRIVACY_CONTROLS)) {
+    const control = $(id);
+    if (!control) continue;
+    control.checked = Boolean(st[field]);
+    control.disabled = mistState.hostBusy;
+  }
+  const summary = $('mistHostSummary');
+  const activePrivacy = Object.values(MIST_PRIVACY_CONTROLS).filter((field) => st[field]).length;
+  if (summary) {
+    const access = tr(st.access_policy === 'password_only' ? 'mistQuickSharePassword' : 'mistQuickShareConsent');
+    const privacy = activePrivacy ? tr('mistQuickSharePrivacyOn', { count: activePrivacy }) : tr('mistQuickSharePrivacyOff');
+    summary.textContent = sharing ? `${access} · ${privacy}` : tr('mistQuickShareOff');
+  }
   const lan = $('mistHostLanAddresses');
   const addresses = st.lan_addresses || [];
   lan.classList.toggle('hidden', addresses.length === 0);
@@ -784,7 +731,7 @@ function renderMistHostCard() {
   btnStop.classList.toggle('hidden', showInstall || !st.service_running);
 
   const policySel = $('mistHostPolicy');
-  if (policySel && document.activeElement !== policySel) {
+  if (policySel) {
     policySel.value = st.access_policy || 'consent_or_password';
   }
 
@@ -813,14 +760,17 @@ function renderMistHostCard() {
     const el = $(id);
     if (el) el.disabled = mistState.hostBusy;
   }
-  syncMistRelayHints();
 }
 
 async function refreshMistHostStatus(silent = true) {
-  if (!invoke || appGate.locked || state.platform !== 'windows') return;
+  if (!invoke || mistState.hostBusy || appGate.locked || state.platform !== 'windows') return;
+  const generation = ++mistState.hostRefresh;
   try {
-    mistState.hostStatus = await invoke('mist_host_status');
-    renderMistHostCard();
+    const status = await invoke('mist_host_status');
+    if (generation === mistState.hostRefresh) {
+      mistState.hostStatus = status;
+      renderMistHostCard();
+    }
   } catch (err) {
     if (!silent) notify(String(err), true);
   }
@@ -828,12 +778,34 @@ async function refreshMistHostStatus(silent = true) {
 
 async function runMistHostAction(action) {
   if (!invoke || mistState.hostBusy) return;
+  mistState.hostRefresh += 1;
   mistState.hostBusy = true;
   renderMistHostCard();
   try {
     mistState.hostStatus = await invoke('mist_host_service_action', { action });
     renderMistHostCard();
     notify(tr('mistSvcActionDone'));
+  } catch (err) {
+    notify(String(err), true);
+  } finally {
+    mistState.hostBusy = false;
+    renderMistHostCard();
+  }
+}
+
+async function saveMistHostControls(input) {
+  if (!invoke || mistState.hostBusy) return;
+  if (input.monitor_off && !mistState.hostStatus?.enable_vdd) {
+    notify(tr('mistPrivacyNeedsVdd'), true);
+    renderMistHostCard();
+    return;
+  }
+  mistState.hostRefresh += 1;
+  mistState.hostBusy = true;
+  renderMistHostCard();
+  try {
+    mistState.hostStatus = await invoke('mist_host_save_config', { input });
+    notify(tr('saved'));
   } catch (err) {
     notify(String(err), true);
   } finally {
@@ -850,81 +822,19 @@ function openMistHostSettingsDialog() {
   $('mistDlgPwd').placeholder = st.has_password ? tr('passwordSavedKeep') : tr('mistHomePwdPlaceholder');
   $('mistDlgClearPwd').checked = false;
   $('mistDlgClearPwdWrap').classList.toggle('hidden', !st.has_password);
-  $('mistDlgRelay').value = st.relay || '';
   $('mistDlgLockOnDisc').checked = Boolean(st.lock_on_disconnect);
   $('mistDlgBlockLocal').checked = Boolean(st.block_local_input);
+  if ($('mistDlgScreenOff')) $('mistDlgScreenOff').checked = Boolean(st.monitor_off);
   $('mistDlg444').checked = Boolean(st.enable_444);
   $('mistDlgVdd').checked = Boolean(st.enable_vdd);
   $('mistDlgFeedback').textContent = '';
-  setRelayFeedback($('mistDlgRelayFeedback'), '');
-  syncMistRelayHints();
   dlg.showModal();
   setModalOpenFlag(true);
   $('mistDlgPwd').focus();
 }
 
-function syncHostModalProtocol(protocol, host = null) {
-  const isMist = protocol === 'mist_stream';
-  $('hostPortWrap')?.classList.toggle('hidden', isMist);
-  $('hostRdpResShareRow')?.classList.toggle('hidden', isMist);
-  $('hostCustomResRow')?.classList.toggle('hidden', isMist || $('hostResPreset').value !== 'custom');
-  $('hostSharePathWrap')?.classList.toggle('hidden', isMist || $('hostSharePreset').value !== '__custom__');
-  $('hostUserWrap')?.classList.toggle('hidden', isMist);
-  $('hostHookSwitchWrap')?.classList.toggle('hidden', isMist);
-  $('hostAudioSwitchWrap')?.classList.toggle('hidden', isMist);
-  $('hostMistExtras')?.classList.toggle('hidden', !isMist);
-
-  const addrLabel = $('hostAddrLabel');
-  if (addrLabel) addrLabel.textContent = isMist ? tr('mistDeviceIdLabel') : tr('address');
-  const addrInput = $('hostAddr');
-  if (addrInput) addrInput.placeholder = isMist ? tr('mistIdOrDirect') : tr('ipOrDomain');
-
-  const pwdLabel = $('hostPwdLabel');
-  if (pwdLabel) pwdLabel.textContent = isMist ? tr('mistHomePwdOptional') : tr('password');
-
-  const clearUnlockWrap = $('hostClearMistUnlockWrap');
-  const unlockInput = $('hostMistUnlock');
-  if (clearUnlockWrap && unlockInput) {
-    const hasUnlock = Boolean(host?.has_mist_unlock_secret);
-    clearUnlockWrap.classList.toggle('hidden', !isMist || !hasUnlock);
-    unlockInput.placeholder = hasUnlock ? tr('passwordSavedKeep') : tr('mistUnlockPlaceholder');
-  }
-}
-
 function wireMistUi() {
-  // Quick connect protocol toggle & smart auto-detect
-  $('quickProtoToggle')?.addEventListener('click', (e) => {
-    const btn = e.target.closest('[data-proto]');
-    if (!btn) return;
-    setQuickProto(btn.dataset.proto, true);
-    $('quickAddr')?.focus();
-  });
-  $('quickAddr')?.addEventListener('input', (e) => {
-    autoDetectQuickProto(e.target.value);
-  });
-
-  // Recent sessions delegation
-  $('btnClearRecent')?.addEventListener('click', clearRecentSessions);
-  $('recentSessionsList')?.addEventListener('click', (e) => {
-    const removeBtn = e.target.closest('[data-recent-remove]');
-    if (removeBtn) {
-      removeRecentSession(Number(removeBtn.dataset.recentRemove));
-      return;
-    }
-    const connBtn = e.target.closest('[data-recent-connect]');
-    if (connBtn) {
-      const items = loadRecentSessions();
-      connectRecentSession(items[Number(connBtn.dataset.recentConnect)]);
-      return;
-    }
-    const saveBtn = e.target.closest('[data-recent-save]');
-    if (saveBtn) {
-      const items = loadRecentSessions();
-      openSaveRecentModal(items[Number(saveBtn.dataset.recentSave)]);
-    }
-  });
-  renderRecentSessions();
-
+  wireMistRelays();
   // Interactive Auth Dialog events
   const authDlg = $('mistAuthDialog');
   if (authDlg) {
@@ -976,90 +886,35 @@ function wireMistUi() {
     });
   }
 
-  // Host modal protocol change & relay test buttons
-  $('hostProtocol')?.addEventListener('change', () => {
-    const editingId = $('hostId').value;
-    const vaultId = $('hostVault').value;
-    const existing = editingId ? hostById(vaultId, editingId) : null;
-    syncHostModalProtocol($('hostProtocol').value, existing);
-    syncMistRelayHints();
-  });
-  $('btnHostRelayTest')?.addEventListener('click', () => {
-    testMistRelay($('hostMistRelay'), $('btnHostRelayTest'), $('hostRelayFeedback'));
-  });
-  $('btnMistDlgRelayTest')?.addEventListener('click', () => {
-    testMistRelay($('mistDlgRelay'), $('btnMistDlgRelayTest'), $('mistDlgRelayFeedback'));
-  });
-
-  // Missing-relay prompt dialog
-  const promptDlg = $('mistRelayPromptDialog');
-  if (promptDlg) {
-    promptDlg.onclose = () => {
-      mistState.pendingRelayPrompt = null;
-      setModalOpenFlag(false);
-    };
-    $('btnMistPromptCancel')?.addEventListener('click', () => promptDlg.close());
-    $('btnMistPromptRelayTest')?.addEventListener('click', () => {
-      testMistRelay($('mistPromptRelay'), $('btnMistPromptRelayTest'), $('mistPromptRelayFeedback'));
-    });
-    $('mistRelayPromptForm')?.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const pending = mistState.pendingRelayPrompt;
-      if (!pending) return;
-      const relay = $('mistPromptRelay')?.value.trim() || '';
-      if (!relay) {
-        setRelayFeedback($('mistPromptRelayFeedback'), tr('mistRelayEnterFirst'), 'err');
-        $('mistPromptRelay')?.focus();
-        return;
-      }
-      const btn = $('btnMistPromptSubmit');
-      if (btn?.disabled) return;
-      if (btn) btn.disabled = true;
-      try {
-        if ($('mistPromptSaveDefault')?.checked) {
-          await saveDefaultMistRelay(relay, pending.vault_id || null);
-        }
-        updateRecentSessionRelay(pending.target, relay);
-        const nextReq = { ...pending, relay };
-        promptDlg.close();
-        launchMistConnect(nextReq);
-      } catch (err) {
-        setRelayFeedback($('mistPromptRelayFeedback'), String(err), 'err');
-      } finally {
-        if (btn) btn.disabled = false;
-      }
-    });
-  }
-
   // Local Host card controls
   $('btnMistCopyId')?.addEventListener('click', async () => {
     const id = mistState.hostStatus?.formatted_device_id || mistState.hostStatus?.device_id;
     if (!id) return;
     try {
       await navigator.clipboard.writeText(id);
+      const copy = $('btnMistCopyId');
+      copy.classList.remove('pulse');
+      void copy.offsetWidth;
+      copy.classList.add('pulse');
       notify(tr('mistIdCopied', { id }));
     } catch (_) {
       notify(id);
     }
   });
 
-  $('mistHostPolicy')?.addEventListener('change', async () => {
-    if (!invoke || mistState.hostBusy) return;
-    mistState.hostBusy = true;
-    renderMistHostCard();
-    try {
-      mistState.hostStatus = await invoke('mist_host_save_config', {
-        input: { access_policy: $('mistHostPolicy').value },
-      });
-      renderMistHostCard();
-      notify(tr('saved'));
-    } catch (err) {
-      notify(String(err), true);
-      await refreshMistHostStatus(true);
-    } finally {
-      mistState.hostBusy = false;
-      renderMistHostCard();
-    }
+  $('mistHostPolicy')?.addEventListener('change', (event) => {
+    saveMistHostControls({ access_policy: event.currentTarget.value });
+  });
+  for (const [id, field] of Object.entries(MIST_PRIVACY_CONTROLS)) {
+    $(id)?.addEventListener('change', (event) => {
+      saveMistHostControls({ [field]: event.currentTarget.checked });
+    });
+  }
+  $('btnMistShare')?.addEventListener('click', () => {
+    const status = mistState.hostStatus;
+    if (!status?.supported) return;
+    const install = !status.service_installed || !status.service_is_unified || status.service_needs_upgrade;
+    runMistHostAction(install ? 'install' : status.service_running ? 'stop' : 'start');
   });
 
   $('btnMistSvcInstall')?.addEventListener('click', () => runMistHostAction('install'));
@@ -1107,15 +962,22 @@ function wireMistUi() {
       try {
         const pwdVal = $('mistDlgPwd').value;
         const clearPwd = $('mistDlgClearPwd').checked;
+        const screenOff = $('mistDlgScreenOff')?.checked ?? null;
+        const enableVdd = $('mistDlgVdd').checked;
+        if (screenOff && !enableVdd) {
+          $('mistDlgFeedback').textContent = tr('mistPrivacyNeedsVdd');
+          return;
+        }
+        mistState.hostRefresh += 1;
         mistState.hostStatus = await invoke('mist_host_save_config', {
           input: {
             new_password: clearPwd ? null : (pwdVal ? pwdVal : null),
             clear_password: clearPwd,
-            relay: $('mistDlgRelay').value.trim(),
             lock_on_disconnect: $('mistDlgLockOnDisc').checked,
             block_local_input: $('mistDlgBlockLocal').checked,
+            monitor_off: screenOff,
             enable_444: $('mistDlg444').checked,
-            enable_vdd: $('mistDlgVdd').checked,
+            enable_vdd: enableVdd,
           },
         });
         renderMistHostCard();
@@ -1133,13 +995,12 @@ function wireMistUi() {
   $('btnMistStageClose')?.addEventListener('click', () => closeMistTab(state.activeTabId, true));
   $('btnMistStageRetry')?.addEventListener('click', () => retryMistTab(state.activeTabId));
   window.addEventListener('i18n-changed', () => {
-    syncMistRelayHints();
-    renderRecentSessions();
+    renderMistHostCard();
+    renderMistRelayList();
     if (mistState.sessions.has(state.activeTabId)) {
       renderActiveMistStage(state.activeTabId);
     }
   });
-  syncMistRelayHints();
 
   // Listen to viewer subprocess status events
   window.__TAURI__?.event?.listen?.('mist-stream-event', (ev) => {
@@ -1343,7 +1204,6 @@ function handleMistStreamEvent(p) {
             label: p.host_name || meta.label || label,
             hostId: meta.host_id || null,
             vaultId: meta.vault_id || null,
-            relay: meta.relay || '',
           });
         }
         syncMistEmbedLayout();
@@ -1366,6 +1226,7 @@ function handleMistStreamEvent(p) {
           renderTabs();
           if (state.activeTabId === sid) renderActiveMistStage(sid);
           syncMistEmbedLayout();
+          if (state.workspaceLoaded && !appGate.locked) renderHosts();
         }
         notify(msg);
         break;
@@ -1380,7 +1241,9 @@ function handleMistStreamEvent(p) {
         if (p.code === 'cancelled') {
           closeMistTab(sid, false);
         } else {
-          const errMsg = p.message || p.code || 'Error';
+          const errMsg = p.code === 'privacy_display_unavailable'
+            ? tr('mistPrivacyDisplayUnavailable')
+            : p.message || p.code || 'Error';
           if (sess) {
             sess.state = 'error';
             sess.code = p.code || 'error';
@@ -1388,6 +1251,7 @@ function handleMistStreamEvent(p) {
             renderTabs();
             if (state.activeTabId === sid) renderActiveMistStage(sid);
             syncMistEmbedLayout();
+            if (state.workspaceLoaded && !appGate.locked) renderHosts();
           }
           notify(`${label}：${errMsg}`, true);
         }
@@ -1422,6 +1286,7 @@ function handleMistStreamEvent(p) {
             renderTabs();
             if (state.activeTabId === sid) renderActiveMistStage(sid);
             syncMistEmbedLayout();
+            if (state.workspaceLoaded && !appGate.locked) renderHosts();
           }
           notify(`${label}：${reason}`);
         }

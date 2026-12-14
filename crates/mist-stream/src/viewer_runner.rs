@@ -2221,95 +2221,16 @@ async fn run_network(
                     },
                 }
             } else {
-                let relay_str = opts
-                    .relay
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(DEFAULT_RELAY);
-                match resolve_relay(relay_str).await {
-                    Err(e) => Err(("invalid_relay".into(), format!("中繼伺服器 {relay_str}: {e}"))),
-                    Ok(relay_addr) => {
-                        if let Some(ref raw_id) = opts.device_id {
-                            if let Some(id_bytes) = host_config::connect_device_id_bytes(raw_id) {
-                                eprintln!(
-                                    "[viewer] dialing Device ID {} via relay {relay_str}",
-                                    host_config::format_device_id(raw_id)
-                                );
-                                match shim_viewer_v2_any(relay_addr, &id_bytes).await {
-                                    Err(e) => Err(("relay_error".into(), format!("中繼連線失敗: {e}"))),
-                                    Ok((la, status)) => {
-                                        match shim_client_endpoint().and_then(|ep| { let c = ep.connect(la, "mist")?; Ok((ep, c)) }) {
-                                            Err(e) => Err(("connect_failed".into(), format!("建立 QUIC 端點失敗: {e}"))),
-                                            Ok((ep, connecting)) => {
-                                                session_endpoint = Some(ep);
-                                                let status_watch = status.clone();
-                                                let offline_wait = async move {
-                                                    let mut offline_since: Option<Instant> = None;
-                                                    loop {
-                                                        tokio::time::sleep(Duration::from_millis(150)).await;
-                                                        if status_watch.is_host_offline() {
-                                                            let t0 = *offline_since.get_or_insert_with(Instant::now);
-                                                            if t0.elapsed() >= Duration::from_millis(1200) {
-                                                                return;
-                                                            }
-                                                        } else {
-                                                            offline_since = None;
-                                                        }
-                                                    }
-                                                };
-                                                let cancel_wait = async {
-                                                    if let Some(rx) = cmd_rx.as_mut() {
-                                                        while let Some(cmd) = rx.recv().await {
-                                                            if matches!(cmd, ViewerStdinCmd::CancelAuth | ViewerStdinCmd::Disconnect) {
-                                                                return true;
-                                                            }
-                                                        }
-                                                    }
-                                                    std::future::pending::<bool>().await
-                                                };
-                                                tokio::select! {
-                                                    res = tokio::time::timeout(Duration::from_secs(15), connecting) => match res {
-                                                        Ok(Ok(c)) => Ok((c, Some(status))),
-                                                        Ok(Err(e)) => Err(("connect_failed".into(), format!("建立 QUIC 連線失敗: {e}"))),
-                                                        Err(_) => Err(("connect_timeout".into(), "無法連上目標電腦（逾時），請確認對方已啟動 MistStream 服務且裝置 ID 正確".into())),
-                                                    },
-                                                    _ = offline_wait => Err((
-                                                        "host_offline".into(),
-                                                        format!("裝置 {} 目前離線，請確認對方電腦已開機並啟動 MistStream 服務", host_config::format_device_id(raw_id)),
-                                                    )),
-                                                    cancelled = cancel_wait => {
-                                                        if cancelled {
-                                                            shared.stop.store(true, Ordering::Release);
-                                                        }
-                                                        Err(("cancelled".into(), "已取消連線".into()))
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            } else {
-                                Err((
-                                    "invalid_device_id".into(),
-                                    format!("裝置 ID 格式不正確，請輸入 8 位數字（收到：{raw_id}）"),
-                                ))
-                            }
-                        } else {
-                            eprintln!("[viewer] dialing legacy v1 relay {relay_str}");
-                            match shim_with_status(relay_addr, b'V', None).await {
-                                Ok((la, status)) => match shim_client_endpoint().and_then(|ep| { let c = ep.connect(la, "mist")?; Ok((ep, c)) }) {
-                                    Ok((ep, connecting)) => {
-                                        session_endpoint = Some(ep);
-                                        match connecting.await {
-                                            Ok(c) => Ok((c, Some(status))),
-                                            Err(e) => Err(("connect_failed".into(), format!("建立 QUIC 連線失敗: {e}"))),
-                                        }
-                                    }
-                                    Err(e) => Err(("connect_failed".into(), format!("建立 QUIC 端點失敗: {e}"))),
-                                },
-                                Err(e) => Err(("relay_error".into(), format!("中繼連線失敗: {e}"))),
-                            }
+                match crate::viewer_session::dial_relays(&opts, cmd_rx.as_mut()).await {
+                    Ok((connection, status, endpoint)) => {
+                        session_endpoint = Some(endpoint);
+                        Ok((connection, Some(status)))
+                    }
+                    Err((code, message)) => {
+                        if code == "cancelled" {
+                            shared.stop.store(true, Ordering::Release);
                         }
+                        Err((code, message))
                     }
                 }
             };
@@ -3242,6 +3163,7 @@ pub fn run_legacy_viewer_cli() -> Result<()> {
     let opts = ViewerLaunchOpts {
         device_id,
         relay,
+        relays: Vec::new(),
         direct,
         password: get("--password"),
         unlock_secret: get("--unlock-secret"),

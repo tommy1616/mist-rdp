@@ -5,6 +5,133 @@ use std::sync::{
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
+#[cfg(any(windows, target_os = "macos", test))]
+pub async fn dial_relays(
+    opts: &crate::host_config::ViewerLaunchOpts,
+    commands: Option<&mut mpsc::UnboundedReceiver<crate::host_config::ViewerStdinCmd>>,
+) -> Result<(quinn::Connection, crate::net::ShimStatus, quinn::Endpoint), (String, String)> {
+    use crate::host_config::{self, ViewerStdinCmd};
+
+    let cancel = async {
+        if let Some(commands) = commands {
+            while let Some(command) = commands.recv().await {
+                if matches!(command, ViewerStdinCmd::CancelAuth | ViewerStdinCmd::Disconnect) {
+                    return;
+                }
+            }
+        }
+        std::future::pending::<()>().await
+    };
+    let connect = async {
+        let legacy = opts.relay.as_deref().into_iter().filter(|relay| !relay.trim().is_empty());
+        let candidates = if opts.relays.is_empty() {
+            legacy.collect::<Vec<_>>()
+        } else {
+            opts.relays.iter().map(String::as_str).collect()
+        };
+        let mut last_error = ("invalid_relay".into(), "中繼清單為空，請輸入區網 IP".into());
+        let id = opts.device_id.as_deref();
+        let id_bytes = id.map(|raw| {
+            host_config::connect_device_id_bytes(raw)
+                .ok_or_else(|| ("invalid_device_id".into(), "裝置 ID 必須是 6 或 8 位數".into()))
+        }).transpose()?;
+        for relay in candidates {
+            match dial_one_relay(relay, id, id_bytes.as_deref()).await {
+                Ok(connection) => return Ok(connection),
+                Err(err) => last_error = err,
+            }
+        }
+        Err(last_error)
+    };
+    tokio::select! {
+        biased;
+        _ = cancel => Err(("cancelled".into(), "已取消連線".into())),
+        result = connect => result,
+    }
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+async fn dial_one_relay(
+    relay: &str,
+    id: Option<&str>,
+    id_bytes: Option<&[u8]>,
+) -> Result<(quinn::Connection, crate::net::ShimStatus, quinn::Endpoint), (String, String)> {
+    use crate::net;
+
+    let remote = net::resolve_relay(relay)
+        .await
+        .map_err(|err| ("invalid_relay".into(), format!("中繼伺服器 {relay}: {err}")))?;
+    let (local, status) = match id_bytes {
+        Some(id_bytes) => net::shim_viewer_v2_any(remote, id_bytes).await,
+        None => net::shim_with_status(remote, b'V', None).await,
+    }.map_err(|err| ("relay_error".into(), format!("中繼連線失敗: {err}")))?;
+    let endpoint = net::shim_client_endpoint()
+        .map_err(|err| ("connect_failed".into(), format!("建立 QUIC 端點失敗: {err}")))?;
+    let connecting = endpoint.connect(local, "mist")
+        .map_err(|err| ("connect_failed".into(), format!("建立 QUIC 端點失敗: {err}")))?;
+    let offline = async {
+        let mut since = None;
+        loop {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            if status.is_host_offline() {
+                if since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(1200) {
+                    return;
+                }
+            } else {
+                since = None;
+            }
+        }
+    };
+    let conn = tokio::select! {
+        result = tokio::time::timeout(Duration::from_secs(15), connecting) => match result {
+            Ok(Ok(conn)) => Ok(conn),
+            Ok(Err(err)) => Err(("connect_failed".into(), format!("建立 QUIC 連線失敗: {err}"))),
+            Err(_) => Err(("connect_timeout".into(), "無法連上目標電腦（逾時），請確認對方服務與裝置 ID".into())),
+        },
+        _ = offline => Err((
+            "host_offline".into(),
+            format!("裝置 {} 目前離線", crate::host_config::format_device_id(id.unwrap_or_default())),
+        )),
+    }?;
+    Ok((conn, status, endpoint))
+}
+
+#[cfg(test)]
+mod relay_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn offline_target_advances_to_the_next_relay() {
+        use crate::host_config::ViewerLaunchOpts;
+        use tokio::net::UdpSocket;
+
+        async fn offline_relay() -> (String, tokio::task::JoinHandle<()>) {
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let address = socket.local_addr().unwrap().to_string();
+            let task = tokio::spawn(async move {
+                let mut buffer = [0u8; 128];
+                let (length, source) = socket.recv_from(&mut buffer).await.unwrap();
+                assert!(length >= 12);
+                assert_eq!(&buffer[..10], b"rv48291763");
+                socket.send_to(b"QO", source).await.unwrap();
+            });
+            (address, task)
+        }
+
+        let (first, first_task) = offline_relay().await;
+        let (second, second_task) = offline_relay().await;
+        let mut opts = ViewerLaunchOpts::default();
+        opts.device_id = Some("48291763".into());
+        opts.relays = vec![first, second];
+        let result = tokio::time::timeout(Duration::from_secs(6), dial_relays(&opts, None))
+            .await.expect("relay failover must not wait for QUIC timeouts");
+        assert!(matches!(result, Err((ref code, _)) if code == "host_offline"));
+        assert!(first_task.is_finished() && second_task.is_finished());
+        first_task.await.unwrap();
+        second_task.await.unwrap();
+    }
+}
+
 // Each transport gets a fresh queue. Drop input until the new desktop has a frame.
 pub(crate) struct Input<T>(Mutex<Option<(mpsc::UnboundedSender<T>, bool)>>);
 
