@@ -29,7 +29,7 @@ Error messages returned by the Rust backend are not translated yet.
 ```bash
 cd src-tauri
 cargo test --bins
-node --check ../frontend/app.js ../frontend/vault-ui.js ../frontend/app-security.js ../frontend/i18n.js
+node --check ../frontend/app.js ../frontend/mist-ui.js ../frontend/vault-ui.js ../frontend/app-security.js ../frontend/i18n.js
 ```
 
 請勿提交真實的保管庫、WebDAV 憑證或個人主機位址；截圖與測試請使用虛構資料（例如 RFC 5737 位址 `192.0.2.x`）。

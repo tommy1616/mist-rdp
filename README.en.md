@@ -9,9 +9,9 @@
 A cross-platform (Windows / macOS Apple Silicon) multi-tab remote desktop client built with **Rust + Tauri v2 + pure Rust IronRDP**, paired with **MistStream 120fps 4:4:4 low-latency streaming**.
 It ships with a **zero-knowledge encrypted vault** that you can sync across devices through your own WebDAV server.
 
-[Download](https://github.com/tommy1616/mist-rdp/releases/latest) · [Shortcuts](#keyboard-shortcuts) · [Security model](SECURITY.md)
+[Download](https://github.com/tommy1616/mist-rdp/releases/latest) · [Shortcuts](#keyboard-shortcuts) · [Features](#features) · [Self-hosting a relay](#self-hosting-a-miststream-relay) · [Security model](SECURITY.md)
 
-<img src="docs/screenshots/hosts-en.png" alt="MistRDP home: host board split by vault">
+<img src="docs/screenshots/hosts-en.png" alt="MistRDP v2 home: dual-pane source navigation, dual-protocol device list, and host sharing panel">
 
 </div>
 
@@ -20,7 +20,7 @@ It ships with a **zero-knowledge encrypted vault** that you can sync across devi
 > [!WARNING]
 > On some Windows and GPU driver combinations, using MistStream's MistVDD virtual display alongside Windows Remote Desktop (RDP) may cause display compatibility issues. Observed symptoms include frozen screens and unresponsive remote sessions. Diagnostic dumps show timeouts in the Windows Remote Display driver. The trigger and affected configurations are still under investigation.
 >
-> If you encounter these symptoms, open **Password & options** on the Windows host, clear **Use MistVDD virtual display**, then reconnect and test with a physical display. Keep another way to sign in before changing this setting on a remote-only host.
+> If you encounter these symptoms, open the status summary under **This computer** at the bottom-left of the Windows host, click **Password & options**, clear **Use MistVDD virtual display**, then reconnect and test with a physical display. Keep another way to sign in before changing this setting on a remote-only host.
 >
 > This software is provided as is under the [MIT license](LICENSE), with no guarantee of compatibility across all Windows builds, GPUs, or drivers.
 
@@ -29,35 +29,39 @@ Please share your Windows build, GPU and driver version, and whether MistVDD and
 ## Why MistRDP
 
 - **One file, no installer**: the Windows build is a portable `.exe`. No OpenSSL, no extra runtime (it uses the built-in WebView2).
-- **Pure Rust RDP engine + MistStream streaming**: standard RDP built on IronRDP (no C / OpenSSL dependencies), plus integrated MistStream (QUIC + NVENC / VideoToolbox, up to 120fps 4:4:4) in the same window.
+- **Pure Rust RDP engine + MistStream streaming**: standard RDP built on IronRDP (no C / OpenSSL dependencies), plus integrated MistStream (QUIC + NVENC / VideoToolbox, up to 120fps True 4:4:4) in the same window.
+- **v2 dual-pane layout & dual-protocol device rows**: the frosted sidebar holds local and cloud sources, the "This computer" host-sharing card with quick privacy toggles, and the bottom relay bar; the main workspace shows monospace-aligned device rows where a single computer can hold both a MistStream ID and an RDP address—click the secondary address to connect with that protocol.
+- **Unified search & quick connect**: one input bar filters saved devices live and launches quick connections; 6- or 8-digit IDs route to MistStream automatically, IP addresses and hostnames route to RDP, and `ms://` (or `mist://`) and `rdp://` prefixes force a specific protocol.
 - **Shortcuts that feel like native mstsc**: `Win`, `Alt+Tab`, `Alt+F4` and `Ctrl+Esc` are forwarded to the remote machine, and mstsc-only combos such as `Ctrl+Alt+End` and `Ctrl+Alt+Break` work too.
-- **Multiple tabs at once**: manage many hosts in one window. Connected RDP tabs show a green dot while MistStream tabs show a blue dot so you can tell protocols apart at a glance; middle-click a tab to close that connection.
-- **Zero-knowledge vault**: hosts and passwords are stored only after Argon2id + AES-256-GCM encryption. A WebDAV server only ever sees ciphertext.
-- **Bring your own storage**: sync through your own WebDAV / NAS. No account to register and no cloud service that can be shut down.
-- **Fits companies and teams**: run your own WebDAV server (a NAS, Nextcloud, Apache / nginx, and so on) and a team can share a host list. Everything stays on your intranet or your own machines with no third-party cloud, and the server only stores ciphertext, so even its administrator cannot read the passwords.
-- **In-app updates**: Settings can check for and install updates (Windows and macOS). It downloads from GitHub Releases, verifies the SHA-256 digest, then replaces itself. On startup it contacts GitHub to look for a new version, and you can turn this off in Settings. Files downloaded by the updater do not get the macOS quarantine flag; the first install still needs the manual step.
-- **Multiple vaults**: a local vault and any number of WebDAV vaults side by side, each with its own vault password, groups, hosts and sync settings, shown as columns on the home board.
+- **Multiple tabs at once**: manage many hosts in one window. Connected RDP tabs show a green dot while MistStream tabs show a blue dot, and sessions stay alive in background tabs; middle-click a tab to close that connection.
+- **Instant startup & inline vault unlock**: MistRDP opens directly to Home without blocking on a vault prompt. Keychain-remembered vaults unlock automatically, while locked cloud vaults collapse to a compact row with inline password unlock.
+- **Zero-knowledge vaults with BYOS**: hosts and passwords are encrypted locally with Argon2id + AES-256-GCM before syncing through your own WebDAV / NAS (Nextcloud, Synology, Apache / nginx, etc.). No third-party cloud and zero plaintext on the server, plus in-app vault master password changes for both local and WebDAV vaults.
+- **Shared multi-relay list with automatic failover**: incoming and outgoing MistStream connections share one local relay list, ranked automatically by measured latency with failover to the next relay. When empty, connect directly over LAN with `ms://IP`.
+- **Host privacy controls**: Windows hosts can switch between consent popup and Home password, block local keyboard/mouse input, auto-lock Windows on disconnect, and turn off physical displays during sessions (with MistVDD).
+- **In-app updates**: check for and install updates under *Settings → General* (Windows and macOS). Releases are downloaded from GitHub, verified by SHA-256, and replaced in place; startup update checks can be turned off in Settings. Self-updated macOS builds do not receive the quarantine flag; the first install still needs manual approval.
 - **App lock**: a separate app master password. Auto-lock is off by default; when enabled it is **suspended while any remote tab is open**.
-- **Two-way clipboard, audio and folder sharing**: copy and paste text, images and files, play remote sound, and mount a local folder as a drive in the remote session.
+- **Two-way clipboard, audio and folder sharing**: copy and paste text, images and files across both platforms (with foreground-window and active-tab isolation), play remote sound, and mount a local folder as a drive in the remote session.
 - **Same experience on both platforms**: one UI and feature set on Windows and macOS (Apple Silicon), with Traditional Chinese and English built in.
 
 ## Screenshots
 
-| Home (multi-vault board & tabs) | Settings |
+| Home (dual-pane & dual-protocol list) | Shared relay list & latency |
 |---|---|
-| <img src="docs/screenshots/hosts-en.png" alt="Home"> | <img src="docs/screenshots/settings-en.png" alt="Settings"> |
-| **App lock** | **Traditional Chinese UI** |
-| <img src="docs/screenshots/lock-zh-TW.png" alt="App lock"> | <img src="docs/screenshots/settings-zh-TW.png" alt="Traditional Chinese settings"> |
+| <img src="docs/screenshots/hosts-en.png" alt="Home"> | <img src="docs/screenshots/mist-relay-en.png" alt="Shared relay list"> |
+| **Settings (General / Network / Device lists)** | **App lock** |
+| <img src="docs/screenshots/settings-en.png" alt="Settings"> | <img src="docs/screenshots/lock-zh-TW.png" alt="App lock"> |
+| **Traditional Chinese UI (Home)** | **Traditional Chinese UI (Settings)** |
+| <img src="docs/screenshots/hosts-zh-TW.png" alt="Traditional Chinese home"> | <img src="docs/screenshots/settings-zh-TW.png" alt="Traditional Chinese settings"> |
 
-> Screenshots use fictional sample data (RFC 5737 documentation addresses).
+> Screenshots use fictional sample data (RFC 5737 documentation addresses and RFC 2606 example domains).
 
 ## Self-hosting a MistStream relay
 
-MistStream device-ID connections use a self-hosted relay. Download the appropriate Linux MistRelay archive from GitHub Releases, extract it, run `sudo bash ./install-linux-systemd.sh`, and allow inbound UDP port 7701 on the VPS firewall. Follow the [MistRelay deployment guide](relay/README.md) to verify the service and access the dashboard.
+MistStream device-ID connections across networks use a self-hosted relay. Download the appropriate Linux MistRelay archive from GitHub Releases, extract it, run `sudo bash ./install-linux-systemd.sh`, and allow inbound UDP port 7701 on the VPS firewall. Follow the [MistRelay deployment guide](relay/README.md) to verify the service, configure systemd, and access the dashboard.
 
-Open the relay list at the bottom of the sidebar to add or remove IPv4 addresses and hostnames. The default is UDP port 7701. To specify a port, use an address like relay-a.example.com:8801. Outgoing and incoming connections share one local relay list. On Windows, changes use administrator authorization because the host service also reads this list.
+Open the relay bar at the bottom-left of the sidebar (or go to **Settings → Network → Manage relays**) to add or remove IPv4 addresses and hostnames. The default port is UDP 7701; to specify a custom port, enter an address like `relay-a.example.com:8801`. Each machine keeps one shared local list used by both outgoing and incoming connections. On Windows, editing the list requests administrator authorization so the host service reads the same list.
 
-MistRDP measures latency at startup and when you open the relay list. Device-ID connections try relays by latency and fall back to the next available entry. New installations start with an empty list. For a direct LAN connection, enter ms:// followed by the MistStream host's LAN IP, optionally with a port.
+MistRDP measures latency (RTT) at startup and when you open the relay popover. Device-ID connections automatically try the lowest-latency relay first and fail over to the next available node. Public builds ship with an empty relay list and no built-in third-party servers. For direct LAN connections without a relay, enter `ms://` followed by the MistStream host's LAN IP (optionally `:port`). Relays saved in older vault or host configs are migrated automatically into the shared list on startup.
 
 ## Download
 
@@ -67,6 +71,7 @@ Get the files from [Releases](https://github.com/tommy1616/mist-rdp/releases/lat
 |---|---|
 | Windows x64 | `MistRDP-vX.Y.Z-windows-x64.exe` (portable, just run it) |
 | macOS Apple Silicon | `MistRDP-vX.Y.Z-macos-arm64.dmg` or `.zip` |
+| MistRelay (self-hosted relay) | `MistRelay-vX.Y.Z-linux-x86_64.tar.gz` / `linux-arm64.tar.gz` / Windows / macOS |
 
 > **macOS**: the app is ad-hoc signed. On first launch, allow it in *System Settings → Privacy & Security*. To use system shortcuts such as `Cmd+Tab` inside a session, grant MistRDP access under *Privacy & Security → Accessibility*.
 > **Windows**: the binary is not code-signed, so SmartScreen may warn you; choose *More info → Run anyway*. Verify the SHA-256 listed on the Release page.
@@ -100,7 +105,7 @@ MistRDP has two shortcut modes. Switch between them with the button on the right
 | Keys | Action |
 |---|---|
 | `Ctrl+Option+Esc` | Emergency switch back to local shortcuts |
-| `Cmd` → `Ctrl` | Enable "macOS: map Command to Ctrl" in Settings |
+| `Cmd` → `Ctrl` | Enable "macOS: map Command to Ctrl" under *Settings → Device lists* |
 | `Ctrl+Alt+End` / `Home` | Remote `Ctrl+Alt+Del` / show the toolbar |
 
 ### In the interface
@@ -108,32 +113,52 @@ MistRDP has two shortcut modes. Switch between them with the button on the right
 | Action | Result |
 |---|---|
 | Middle-click (scroll wheel) a tab | Close that remote connection |
-| Double-click a host card | Connect |
-| `Enter` in the top address bar | Quick connect (RDP or MistStream) |
-| "Lock" at the bottom left | Lock the app now |
+| Double-click a device row (or hover and click **Connect**) | Connect with the primary protocol |
+| Click a device row's secondary address | Connect immediately with the secondary protocol (MistStream or RDP) |
+| Hover a device row and click `⋯` | Swap primary/secondary protocols, edit, or delete |
+| `Enter` in the top search / connect bar | Quick connect (6/8-digit ID → MistStream, IP/hostname → RDP; override with `ms://`, `mist://`, or `rdp://`) |
+| *Settings → General → App lock → Lock* | Lock the app immediately |
 
 When you switch tabs or the window loses focus, MistRDP releases `Ctrl / Alt / Shift / Win` automatically so no key stays stuck on the remote machine.
 
 ## Features
 
-- **Multi-tab RDP & MistStream**: connect to several hosts at once without dropping sessions when switching tabs; green dots mark RDP tabs and blue dots mark MistStream tabs.
-- **MistStream low-latency streaming**: QUIC transport with NVENC / VideoToolbox hardware encode & decode, up to 120fps and 4:4:4 chroma. Adaptive quality uses live NVENC reconfiguration (`nvEncReconfigureEncoder`, <1 ms switch) and low-buffer backpressure control for smooth recovery on constrained links.
-- **Auto-hide toolbar and true fullscreen**: the top toolbar collapses into a small pill during a session (pin it if you like); fullscreen hides the custom title bar and stays in sync with OS fullscreen.
-- **Dynamic resolution**: `DRDYNVC` Display Control fits the remote desktop to the window or fullscreen size. You can also fix a size from 1280×720 up to 4K.
+- **Dual-pane Home & unified device list**:
+  - Sidebar navigation combines *All devices*, *Recent Sessions*, and expandable per-vault group trees with live counts and a quick *Add sync source* action.
+  - Each device entry can store both a MistStream ID (or LAN direct address) and an RDP address/port, with one-click protocol swapping.
+  - *Recent Sessions* never stores passwords and lets you save any recent target directly into an unlocked vault.
+- **Multi-tab RDP & MistStream**: connect to several hosts at once without dropping sessions when switching tabs or minimizing; green dots mark RDP tabs and blue dots mark MistStream tabs.
+- **MistStream low-latency streaming**:
+  - QUIC transport with NVENC / VideoToolbox hardware encode & decode, up to 120fps and True 4:4:4 crisp text.
+  - Adaptive quality uses live NVENC reconfiguration (`nvEncReconfigureEncoder`, <1 ms switch) and low-buffer backpressure control for smooth recovery on constrained links.
+  - Relayed sessions upgrade to direct UDP only after a confirmed hole-punch, with automatic reconnection and ghost-free remote cursor rendering.
+  - Optional background Windows lock-screen auto-unlock (password/PIN stays encrypted only in the viewer's local vault and is never written to the host disk).
+- **Windows Host sharing ("This computer" panel)**:
+  - One switch installs, starts, or stops the unified Windows Host service, with one-click copy of the hardware-bound 8-digit Device ID (plus conflict recovery to regenerate IDs on cloned VMs).
+  - Quick popover for incoming connection policy (consent popup or Home password / Home password only / consent popup only) and privacy controls (block local input, auto-lock Windows on disconnect, turn off physical displays via MistVDD), plus *Password & options* for Argon2id-hashed Home password, True 4:4:4, and MistVDD virtual display toggles.
+- **Auto-hide toolbar (HUD) and true fullscreen**: the top toolbar collapses into a small pill during a session (pin it if you like) with lossless/RemoteFX toggle, audio mute, `Ctrl+Alt+Del`, remote screenshot (`Shift+Win+S`), live resolution selector, and fullscreen; fullscreen hides the custom title bar and stays in sync with OS fullscreen.
+- **Dynamic resolution & HiDPI scaling**: `DRDYNVC` Display Control fits the remote desktop to window, Retina, or fullscreen dimensions with matching desktop scale factor; you can also fix a size from 1280×720 up to 4K or set custom dimensions.
 - **Quality switch**: toggle between lossless 32-bit and RemoteFX low-bandwidth mode with one click.
-- **Clipboard**: native OLE on Windows (text, images, files); text and PNG ↔ `CF_DIB` image sync on macOS.
+- **Clipboard with foreground & tab isolation**: native OLE and MistStream transfer text, images, and files on Windows; macOS syncs text, PNG ↔ `CF_DIB` images, and files. Sync is restricted to the active tab while the window is in the foreground to prevent unintended background transfers.
 - **Remote audio**: pure Rust `RDPSND` and `AUDIO_PLAYBACK_DVC` (PCM / ADPCM / G.711 via `cpal`), configurable per host.
 - **Local folder sharing (RDPDR)**: Desktop, Downloads and Documents presets or a custom path, mounted as a remote drive.
-- **Vault**: client-side Argon2id + AES-256-GCM encryption, atomic writes and up to 5 rolling local backups. Optionally keep the vault password in the system keychain (Windows Credential Manager / macOS Keychain). Each host can save its password or ask every time.
-- **Groups**: create, rename and delete groups independently in each vault; hosts of a deleted group move to Ungrouped.
-- **WebDAV sync**:
-  - Create or connect any number of WebDAV vaults and test each connection separately.
+- **Streamlined 3-tab Settings**:
+  - **General**: interface language (Traditional Chinese / English), in-app GitHub Releases updater with SHA-256 verification, and App master password / idle auto-lock.
+  - **Network**: default RDP quick-connect port and resolution, plus shared relay list management.
+  - **Device lists**: per-vault OS keychain toggle, vault master password change (local and WebDAV), macOS Command-to-Ctrl mapping, self-signed TLS toggle, vault export/import, and WebDAV vault management & connection testing.
+- **Multiple vaults & master password changes**:
+  - Client-side Argon2id + AES-256-GCM encryption, atomic writes, and up to 5 rolling local backups; optional OS keychain storage (Windows Credential Manager / macOS Keychain); per-host choice to remember password or ask on connect.
+  - Change the master password of local or WebDAV vaults in place; when a remote vault's password changes, other devices prompt for the new password on sync and merge any pending local edits.
+  - Create, rename and delete groups independently in each vault; hosts of a deleted group move to Ungrouped.
+- **Zero-knowledge WebDAV sync**:
+  - Create or connect any number of WebDAV vaults and test, sync, or lock each one independently.
   - While the app is unlocked, every unlocked WebDAV vault syncs every 10 seconds, one sync per vault at a time.
   - First creation uses `If-None-Match: *`; updates use a strong `ETag` with `If-Match`. On a version conflict MistRDP fetches, merges again and retries.
-  - Hosts and groups merge on the device. Deleted items are kept as tombstones, so a device that was offline for a long time cannot revive deleted data.
-- **Local vault location**: on Windows, `%ProgramData%\MistRDP\mist-rdp.vault.json`. If the destination is empty, the old encrypted vault is copied there; **the old file is kept and never overwritten**. An older WebDAV connection becomes a separate remote vault.
-- **App master password** is stored only as a hash in the local `app-security.json` and is **never synced** to WebDAV.
-- **i18n**: Traditional Chinese and English built in; switch live under *Settings → Language*. To add a language, copy `frontend/locales/en.js`, translate it and register it. See [CONTRIBUTING.md](CONTRIBUTING.md).
+  - Hosts and groups merge locally after decryption. Deleted items are kept as tombstones, so a device that was offline for a long time cannot revive deleted data.
+- **Local vault & security file locations**:
+  - On Windows, the local vault is stored at `%ProgramData%\MistRDP\mist-rdp.vault.json`. If empty, an existing encrypted vault is copied there while keeping the old file intact.
+  - **App master password** is stored only as a hash in the local `app-security.json` and is **never synced** to WebDAV.
+- **i18n**: Traditional Chinese and English built in; switch live under *Settings → General → Language*. To add a language, copy `frontend/locales/en.js`, translate it and register it. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Zero-knowledge sync flow
 
@@ -152,30 +177,31 @@ See [SECURITY.md](SECURITY.md) for the full cryptographic and threat model.
 mist-rdp/
 ├── .github/workflows/         # CI and cross-platform release workflows
 ├── crates/mist-stream/        # MistStream QUIC engine (NVENC / D3D11 / VideoToolbox / adaptive quality)
-├── relay/                     # Self-hosted MistRelay server (Linux systemd package)
-├── docs/screenshots/          # README screenshots (sample data)
+├── relay/                     # Self-hosted MistRelay server (Linux systemd / Windows / macOS)
+├── docs/screenshots/          # README screenshots (fictional sample data)
 ├── frontend/                  # Web UI (HTML / CSS / JS, no bundler)
 │   ├── index.html
 │   ├── style.css
 │   ├── i18n.js                # tr() and language switching
 │   ├── locales/               # zh-TW.js, en.js language packs
-│   ├── app.js                 # main app and RDP sessions
-│   ├── mist-ui.js             # MistStream UI, relay list and connections
-│   ├── vault-ui.js            # multi-vault UI and sync scheduling
+│   ├── app.js                 # main app, quick-connect parser, and RDP sessions
+│   ├── mist-ui.js             # MistStream UI, host sharing card, and shared relay list
+│   ├── vault-ui.js            # multi-vault UI, dual-protocol list, inline unlock, and sync
 │   └── app-security.js        # app lock UI
 ├── src-tauri/                 # Tauri v2 + IronRDP Rust backend
 │   └── src/
 │       ├── main.rs            # Tauri commands & window lifecycle
 │       ├── rdp.rs             # Multi-session IronRDP engine (display, audio, clipboard, RDPDR)
-│       ├── mist_bridge.rs     # MistStream Host / Viewer bridge
+│       ├── mist_bridge.rs     # MistStream Host / Viewer bridge & embedded viewport layout
 │       ├── relays.rs          # Shared relay list, migration and latency probes
 │       ├── vault.rs           # Argon2id + AES-256-GCM vault, LWW merge & rolling backups
 │       ├── profiles.rs        # WebDAV vault registry and isolated caches
 │       ├── sync.rs            # Zero-knowledge WebDAV sync engine
 │       ├── app_security.rs    # App master password and idle-lock settings
+│       ├── update.rs          # In-app GitHub Releases checker & SHA-256 verified updater
 │       ├── ws_stream.rs       # Loopback binary RGBA dirty-rect stream (constant-time token auth)
 │       ├── keyboard_hook.rs   # Windows WH_KEYBOARD_LL / macOS CGEventTap
-│       ├── mac_clipboard.rs   # macOS NSPasteboard text & image sync
+│       ├── mac_clipboard.rs   # macOS NSPasteboard text, image & file sync
 │       └── dib.rs             # Pure Rust BMP <-> Windows CF_DIB converter
 ├── LICENSE                    # MIT
 └── SECURITY.md                # Zero-knowledge security model
@@ -196,7 +222,7 @@ cargo build --release
 
 ## Building a release
 
-Push a tag matching the app version, such as `v0.7.12`, to build Windows x64, macOS Apple Silicon and MistRelay for Linux x86_64 and ARM64 from the tagged public source. After the tests pass, GitHub Actions creates a release draft with the packages and SHA-256 checksums. The macOS packages are ad-hoc signed and are not notarized.
+Push a tag matching the app version, such as `v0.7.12`, to build Windows x64, macOS Apple Silicon and MistRelay (Linux x86_64 / ARM64, Windows, macOS) from the tagged public source. After the tests pass, GitHub Actions creates a release draft with the packages and SHA-256 checksums. The macOS packages are ad-hoc signed and are not notarized.
 
 Use **Actions → Build release → Run workflow** to test packaging and download the build artifacts.
 
