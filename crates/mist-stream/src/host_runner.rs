@@ -3145,14 +3145,14 @@ async fn register_host_relay(
         let relay = match resolve_relay(address).await {
             Ok(relay) => relay,
             Err(err) => {
-                herr!("?????? {address}: {err:#}");
+                herr!("中繼位址解析失敗 {address}: {err:#}");
                 continue;
             }
         };
         let shim = match shim_host_v2(relay, id, secret, quinn_addr).await {
             Ok(shim) => shim,
             Err(err) => {
-                herr!("?????? {address}: {err:#}");
+                herr!("中繼註冊連線失敗 {address}: {err:#}");
                 continue;
             }
         };
@@ -3209,7 +3209,7 @@ async fn run_v2_host_loop(service_managed: bool) -> Result<()> {
             source: LEGACY_HOST_SOURCE.into(),
             addresses: vec![initial_cfg.relay.clone()],
         }]) {
-            herr!("????????: {err:#}");
+            herr!("舊中繼設定遷移失敗: {err:#}");
         }
     }
 

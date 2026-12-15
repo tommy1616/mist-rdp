@@ -761,6 +761,22 @@ function renderMistHostCard() {
   lan.classList.toggle('hidden', addresses.length === 0);
   lan.textContent = tr('mistHostLanAddresses', { addresses: addresses.join(', ') });
 
+  const copyLan = $('btnMistCopyLan');
+  const lanPrimary = $('mistHostLanPrimary');
+  if (copyLan && lanPrimary) {
+    copyLan.classList.toggle('hidden', addresses.length === 0);
+    if (addresses.length) {
+      lanPrimary.textContent = addresses.length > 1
+        ? `${addresses[0]} +${addresses.length - 1}`
+        : addresses[0];
+      copyLan.title = addresses.join(', ');
+      copyLan.setAttribute('aria-label', tr('mistCopyLan'));
+    } else {
+      lanPrimary.textContent = '';
+      copyLan.removeAttribute('title');
+    }
+  }
+
   const badge = $('mistHostStatusBadge');
   let badgeText = tr('mistSvcStopped');
   let badgeClass = 'mist-badge muted';
@@ -970,6 +986,18 @@ function wireMistUi() {
       notify(tr('mistIdCopied', { id }));
     } catch (_) {
       notify(id);
+    }
+  });
+
+  $('btnMistCopyLan')?.addEventListener('click', async () => {
+    const address = (mistState.hostStatus?.lan_addresses || [])[0];
+    if (!address) return;
+    try {
+      await navigator.clipboard.writeText(address);
+      pulseHomeElement($('btnMistCopyLan'));
+      notify(tr('mistLanCopied', { address }));
+    } catch (_) {
+      notify(address);
     }
   });
 

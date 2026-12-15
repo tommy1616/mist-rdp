@@ -987,7 +987,10 @@ pub fn mist_connect(
         let disp = host_config::format_device_id(&norm);
         let relays: Vec<_> = state.relays.list()?.into_iter().map(|node| node.address).collect();
         if relays.is_empty() {
-            return Err("?????????? MistStream ?? IP ? IP:???".into());
+            return Err(
+                "尚未設定中繼伺服器，請先新增中繼，或輸入 MistStream 區網 IP / IP:埠號直連"
+                    .into(),
+            );
         }
         (Some(norm), None, relays, disp)
     } else {

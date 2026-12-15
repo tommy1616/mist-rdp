@@ -1,9 +1,183 @@
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Mutex,
+    atomic::{AtomicBool, AtomicI64, Ordering},
+    Arc, Mutex,
 };
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+
+#[cfg(any(windows, target_os = "macos", test))]
+const RELAY_LOOKUP_WINDOW: Duration = Duration::from_millis(1200);
+#[cfg(any(windows, target_os = "macos", test))]
+const RELAY_LOOKUP_RETRY_AFTER: Duration = Duration::from_millis(400);
+
+/// Result of the lightweight parallel relay lookup for a target host ID.
+#[cfg(any(windows, target_os = "macos", test))]
+#[derive(Debug, Default)]
+struct RelayRanking {
+    /// Candidates ordered best-first: a `QP`-confirmed relay first when `online`,
+    /// then unconfirmed candidates, then relays that explicitly replied `QO`.
+    order: Vec<String>,
+    /// At least one relay confirmed the target host with `QP`.
+    online: bool,
+    /// Every resolvable candidate explicitly replied `QO` without any `QP`.
+    all_offline: bool,
+}
+
+/// Queries all candidate relays in parallel with `<reg_prefix> 'v' <id> <tag_le>`
+/// and ranks them without waiting for silent relays once one answers `QP`.
+#[cfg(any(windows, target_os = "macos", test))]
+async fn rank_relays_for_host(candidates: &[String], id_bytes: &[u8]) -> RelayRanking {
+    use crate::net;
+    use std::collections::HashMap;
+    use std::net::SocketAddr;
+    use tokio::net::UdpSocket;
+
+    let unchanged = || RelayRanking {
+        order: candidates.to_vec(),
+        online: false,
+        all_offline: false,
+    };
+    let Ok((reg_prefix, _)) = net::viewer_v2_prefixes(id_bytes) else {
+        return unchanged();
+    };
+
+    // Resolve all candidates concurrently so one slow DNS lookup cannot hold up the rest.
+    let mut set = tokio::task::JoinSet::new();
+    for (index, relay) in candidates.iter().enumerate() {
+        let relay = relay.clone();
+        set.spawn(async move { (index, net::resolve_relay(&relay).await.ok()) });
+    }
+    let mut resolved: Vec<Option<SocketAddr>> = vec![None; candidates.len()];
+    while let Some(joined) = set.join_next().await {
+        if let Ok((index, Some(addr))) = joined {
+            resolved[index] = Some(addr);
+        }
+    }
+    let Ok(socket) = UdpSocket::bind("0.0.0.0:0").await else {
+        return unchanged();
+    };
+
+    let mut by_addr: HashMap<SocketAddr, Vec<usize>> = HashMap::new();
+    for (index, addr) in resolved.iter().enumerate() {
+        if let Some(addr) = addr {
+            by_addr.entry(*addr).or_default().push(index);
+        }
+    }
+    if by_addr.is_empty() {
+        return unchanged();
+    }
+
+    let tag: u16 = rand::Rng::gen_range(&mut rand::rngs::OsRng, 1..=u16::MAX);
+    let mut query = Vec::with_capacity(2 + id_bytes.len() + 2);
+    query.push(reg_prefix);
+    query.push(b'v');
+    query.extend_from_slice(id_bytes);
+    query.extend_from_slice(&tag.to_le_bytes());
+    for addr in by_addr.keys() {
+        let _ = socket.send_to(&query, addr).await;
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Probe {
+        Pending,
+        Offline,
+    }
+    let mut status = vec![Probe::Pending; candidates.len()];
+    let mut pending = by_addr.len();
+
+    let ordered = |winner: Option<&[usize]>, status: &[Probe]| -> Vec<String> {
+        let mut order = Vec::with_capacity(candidates.len());
+        if let Some(winner) = winner {
+            for &index in winner {
+                order.push(candidates[index].clone());
+            }
+        }
+        for (index, candidate) in candidates.iter().enumerate() {
+            if winner.is_some_and(|w| w.contains(&index)) {
+                continue;
+            }
+            if status[index] != Probe::Offline {
+                order.push(candidate.clone());
+            }
+        }
+        for (index, candidate) in candidates.iter().enumerate() {
+            if winner.is_some_and(|w| w.contains(&index)) {
+                continue;
+            }
+            if status[index] == Probe::Offline {
+                order.push(candidate.clone());
+            }
+        }
+        order
+    };
+
+    let start = Instant::now();
+    let deadline = start + RELAY_LOOKUP_WINDOW;
+    let retry_at = start + RELAY_LOOKUP_RETRY_AFTER;
+    let mut retried = false;
+    let mut buf = [0u8; 512];
+    while pending > 0 {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        if !retried && now >= retry_at {
+            for (addr, indices) in &by_addr {
+                if indices.iter().any(|&i| status[i] == Probe::Pending) {
+                    let _ = socket.send_to(&query, addr).await;
+                }
+            }
+            retried = true;
+        }
+        let wake = if retried { deadline } else { deadline.min(retry_at) };
+        let wait = wake.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(wait, socket.recv_from(&mut buf)).await {
+            Ok(Ok((n, from))) => {
+                let Some(indices) = by_addr.get(&from) else {
+                    continue;
+                };
+                if n < 2 || buf[0] != b'Q' {
+                    continue;
+                }
+                match buf[1] {
+                    b'P' if n >= 4 && u16::from_le_bytes([buf[2], buf[3]]) == tag => {
+                        return RelayRanking {
+                            order: ordered(Some(indices), &status),
+                            online: true,
+                            all_offline: false,
+                        };
+                    }
+                    b'O' => {
+                        let mut newly_offline = false;
+                        for &index in indices {
+                            if status[index] == Probe::Pending {
+                                status[index] = Probe::Offline;
+                                newly_offline = true;
+                            }
+                        }
+                        if newly_offline {
+                            pending = pending.saturating_sub(1);
+                        }
+                        if pending == 0 {
+                            return RelayRanking {
+                                order: ordered(None, &status),
+                                online: false,
+                                all_offline: true,
+                            };
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Err(_)) | Err(_) => break,
+        }
+    }
+    RelayRanking {
+        order: ordered(None, &status),
+        online: false,
+        all_offline: false,
+    }
+}
 
 #[cfg(any(windows, target_os = "macos", test))]
 pub async fn dial_relays(
@@ -24,10 +198,10 @@ pub async fn dial_relays(
     };
     let connect = async {
         let legacy = opts.relay.as_deref().into_iter().filter(|relay| !relay.trim().is_empty());
-        let candidates = if opts.relays.is_empty() {
-            legacy.collect::<Vec<_>>()
+        let candidates: Vec<String> = if opts.relays.is_empty() {
+            legacy.map(str::to_string).collect()
         } else {
-            opts.relays.iter().map(String::as_str).collect()
+            opts.relays.clone()
         };
         let mut last_error = ("invalid_relay".into(), "中繼清單為空，請輸入區網 IP".into());
         let id = opts.device_id.as_deref();
@@ -35,7 +209,24 @@ pub async fn dial_relays(
             host_config::connect_device_id_bytes(raw)
                 .ok_or_else(|| ("invalid_device_id".into(), "裝置 ID 必須是 6 或 8 位數".into()))
         }).transpose()?;
-        for relay in candidates {
+        let ordered = if let Some(bytes) = id_bytes.as_deref()
+            && candidates.len() > 1
+        {
+            let ranking = rank_relays_for_host(&candidates, bytes).await;
+            if ranking.all_offline {
+                return Err((
+                    "host_offline".into(),
+                    format!(
+                        "裝置 {} 目前離線",
+                        host_config::format_device_id(id.unwrap_or_default())
+                    ),
+                ));
+            }
+            ranking.order
+        } else {
+            candidates
+        };
+        for relay in &ordered {
             match dial_one_relay(relay, id, id_bytes.as_deref()).await {
                 Ok(connection) => return Ok(connection),
                 Err(err) => last_error = err,
@@ -83,7 +274,7 @@ async fn dial_one_relay(
         }
     };
     let conn = tokio::select! {
-        result = tokio::time::timeout(Duration::from_secs(15), connecting) => match result {
+        result = tokio::time::timeout(Duration::from_secs(8), connecting) => match result {
             Ok(Ok(conn)) => Ok(conn),
             Ok(Err(err)) => Err(("connect_failed".into(), format!("建立 QUIC 連線失敗: {err}"))),
             Err(_) => Err(("connect_timeout".into(), "無法連上目標電腦（逾時），請確認對方服務與裝置 ID".into())),
@@ -96,30 +287,127 @@ async fn dial_one_relay(
     Ok((conn, status, endpoint))
 }
 
+#[cfg(any(windows, target_os = "macos", test))]
+/// Runs clock sync in the background so it never blocks the first video frame.
+pub fn spawn_clock_sync(
+    conn: quinn::Connection,
+    host_offset_us: Arc<AtomicI64>,
+) -> tokio::task::JoinHandle<()> {
+    use crate::net;
+    tokio::spawn(async move {
+        let mut best = (u64::MAX, 0i64);
+        for _ in 0..6 {
+            let probe = async {
+                let (mut s, mut r) = conn.open_bi().await.ok()?;
+                let t0 = net::now_us();
+                let mut req = [0u8; 9];
+                req[0] = net::BI_CLOCK_SYNC;
+                req[1..9].copy_from_slice(&t0.to_le_bytes());
+                s.write_all(&req).await.ok()?;
+                s.finish().ok()?;
+                let mut b = [0u8; 8];
+                r.read_exact(&mut b).await.ok()?;
+                let t3 = net::now_us();
+                let th = u64::from_le_bytes(b);
+                let rtt = t3.saturating_sub(t0);
+                Some((rtt, th as i64 - (t0 + rtt / 2) as i64))
+            };
+            match tokio::time::timeout(Duration::from_secs(2), probe).await {
+                Ok(Some((rtt, offset))) => {
+                    if rtt < best.0 {
+                        best = (rtt, offset);
+                    }
+                }
+                _ => break,
+            }
+        }
+        if best.0 < u64::MAX {
+            host_offset_us.store(best.1, Ordering::Relaxed);
+            eprintln!("[viewer] clock sync: min rtt {} us, offset {} us", best.0, best.1);
+        }
+    })
+}
+
 #[cfg(test)]
 mod relay_tests {
     use super::*;
 
+    /// Local UDP mock that replies to the first v2 lookup query and validates its format.
+    async fn mock_relay(reply: &'static [u8]) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::net::UdpSocket;
+
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = socket.local_addr().unwrap().to_string();
+        let task = tokio::spawn(async move {
+            let mut buffer = [0u8; 128];
+            let (length, source) = socket.recv_from(&mut buffer).await.unwrap();
+            assert!(length >= 12);
+            assert_eq!(&buffer[..10], b"rv48291763");
+            let tag = [buffer[10], buffer[11]];
+            let mut packet = reply.to_vec();
+            if reply.starts_with(b"QP") {
+                packet.extend_from_slice(&tag);
+            }
+            socket.send_to(&packet, source).await.unwrap();
+        });
+        (address, task)
+    }
+
+    #[tokio::test]
+    async fn silent_first_relay_ranks_online_second_first() {
+        use tokio::net::UdpSocket;
+
+        // Bound but never responding: stays silent for the whole lookup window.
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let first = silent.local_addr().unwrap().to_string();
+        let (second, second_task) = mock_relay(b"QP").await;
+        let candidates = vec![first.clone(), second.clone()];
+        let started = Instant::now();
+        let ranking = rank_relays_for_host(&candidates, b"48291763").await;
+        assert!(ranking.online);
+        assert_eq!(ranking.order[0], second);
+        assert_eq!(ranking.order[1], first);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        second_task.await.unwrap();
+        drop(silent);
+    }
+
+    #[tokio::test]
+    async fn offline_first_relay_immediately_selects_online_second() {
+        let (first, first_task) = mock_relay(b"QO").await;
+        let (second, second_task) = mock_relay(b"QP").await;
+        let candidates = vec![first.clone(), second.clone()];
+        let started = Instant::now();
+        let ranking = rank_relays_for_host(&candidates, b"48291763").await;
+        assert!(ranking.online);
+        assert!(!ranking.all_offline);
+        assert_eq!(ranking.order[0], second);
+        assert_eq!(ranking.order[1], first);
+        assert!(started.elapsed() < Duration::from_millis(900));
+        first_task.await.unwrap();
+        second_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn all_relays_offline_is_reported_fast() {
+        let (first, first_task) = mock_relay(b"QO").await;
+        let (second, second_task) = mock_relay(b"QO").await;
+        let candidates = vec![first, second];
+        let started = Instant::now();
+        let ranking = rank_relays_for_host(&candidates, b"48291763").await;
+        assert!(!ranking.online);
+        assert!(ranking.all_offline);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        first_task.await.unwrap();
+        second_task.await.unwrap();
+    }
+
     #[tokio::test]
     async fn offline_target_advances_to_the_next_relay() {
         use crate::host_config::ViewerLaunchOpts;
-        use tokio::net::UdpSocket;
 
-        async fn offline_relay() -> (String, tokio::task::JoinHandle<()>) {
-            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let address = socket.local_addr().unwrap().to_string();
-            let task = tokio::spawn(async move {
-                let mut buffer = [0u8; 128];
-                let (length, source) = socket.recv_from(&mut buffer).await.unwrap();
-                assert!(length >= 12);
-                assert_eq!(&buffer[..10], b"rv48291763");
-                socket.send_to(b"QO", source).await.unwrap();
-            });
-            (address, task)
-        }
-
-        let (first, first_task) = offline_relay().await;
-        let (second, second_task) = offline_relay().await;
+        let (first, first_task) = mock_relay(b"QO").await;
+        let (second, second_task) = mock_relay(b"QO").await;
         let mut opts = ViewerLaunchOpts::default();
         opts.device_id = Some("48291763".into());
         opts.relays = vec![first, second];

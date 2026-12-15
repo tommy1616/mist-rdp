@@ -100,7 +100,7 @@ struct SharedState {
     is_p2p: AtomicBool,
     title: Mutex<String>,
     title_dirty: AtomicBool,
-    host_offset_us: AtomicI64,
+    host_offset_us: Arc<AtomicI64>,
     out_tx: crate::viewer_session::Input<OutEvent>,
     frames_decoded: AtomicU64,
     authenticated: AtomicBool,
@@ -784,37 +784,9 @@ async fn run_network(
                 };
         }
 
-        // Clock sync
-        let mut best = (u64::MAX, 0i64);
-        let mut clock_ok = true;
-        for _ in 0..12 {
-            let Ok((mut s, mut r)) = conn.open_bi().await else {
-                clock_ok = false;
-                break;
-            };
-            let t0 = now_us();
-            let mut req = [0u8; 9];
-            req[0] = BI_CLOCK_SYNC;
-            req[1..9].copy_from_slice(&t0.to_le_bytes());
-            if s.write_all(&req).await.is_err() || s.finish().is_err() {
-                clock_ok = false;
-                break;
-            }
-            let mut b = [0u8; 8];
-            if r.read_exact(&mut b).await.is_err() {
-                clock_ok = false;
-                break;
-            }
-            let t3 = now_us();
-            let th = u64::from_le_bytes(b);
-            let rtt = t3 - t0;
-            if rtt < best.0 {
-                best = (rtt, th as i64 - (t0 + rtt / 2) as i64);
-            }
-        }
-        if clock_ok && best.0 < u64::MAX {
-            shared.host_offset_us.store(best.1, Ordering::Relaxed);
-        }
+        // Clock sync runs in the background so it never delays the first frame.
+        let clock_task =
+            crate::viewer_session::spawn_clock_sync(conn.clone(), shared.host_offset_us.clone());
 
         let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<[u8; EV]>(32);
         shared.authenticated.store(true, Ordering::Release);
@@ -1095,6 +1067,7 @@ async fn run_network(
 
         };
         crate::viewer_session::supervise(input_task, receive, &shared.frames_decoded).await;
+        clock_task.abort();
         shared.clip_active.store(false, Ordering::Release);
         // Only a decoded frame proves the connection recovered.
         if stats.connected.is_none() {
@@ -1195,7 +1168,7 @@ fn run_viewer_with_cmds(
         is_p2p: AtomicBool::new(true),
         title: Mutex::new("MistStream — 連線中...".into()),
         title_dirty: AtomicBool::new(true),
-        host_offset_us: AtomicI64::new(0),
+        host_offset_us: Arc::new(AtomicI64::new(0)),
         out_tx,
         frames_decoded: AtomicU64::new(0),
         authenticated: AtomicBool::new(false),
