@@ -85,21 +85,33 @@ impl Relays {
     }
 
     async fn refresh(&self) -> Result<RelaySnapshot, String> {
+        self.refresh_inner(false).await
+    }
+
+    async fn refresh_force(&self) -> Result<RelaySnapshot, String> {
+        self.refresh_inner(true).await
+    }
+
+    async fn refresh_inner(&self, force: bool) -> Result<RelaySnapshot, String> {
+        let _guard = if force {
+            self.refresh.lock().await
+        } else {
+            match self.refresh.try_lock() {
+                Ok(guard) => guard,
+                Err(_) => {
+                    // Another batch is already in flight; wait for it rather than
+                    // sending duplicate probes, then report its fresh snapshot.
+                    let _guard = self.refresh.lock().await;
+                    return self.snapshot();
+                }
+            }
+        };
         let addresses = configured_addresses()?;
         if addresses.is_empty() {
             self.clear_measurements()?;
             self.probed.store(true, Ordering::Release);
             return self.snapshot_for(Vec::new());
         }
-        let _guard = match self.refresh.try_lock() {
-            Ok(guard) => guard,
-            Err(_) => {
-                // Another batch is already in flight; wait for it rather than
-                // sending duplicate probes, then report its fresh snapshot.
-                let _guard = self.refresh.lock().await;
-                return self.snapshot();
-            }
-        };
         let measured = probe_addresses(addresses).await;
         self.record_measurements(measured)?;
         self.snapshot()
@@ -169,7 +181,7 @@ async fn migrate(app: &AppHandle, source: String, addresses: Vec<String>) -> boo
     }).await;
     match result {
         Ok(Ok(true)) => {
-            match app.state::<AppState>().relays.refresh().await {
+            match app.state::<AppState>().relays.refresh_force().await {
                 Ok(snapshot) => announce(app, &snapshot),
                 Err(err) => tracing::warn!(%err, "Unable to refresh MistStream relays after migration"),
             }
@@ -268,7 +280,7 @@ pub async fn mist_relay_add(app: AppHandle, address: String) -> Result<RelaySnap
     }).await.map_err(|err| err.to_string())??;
     let relays = &app.state::<AppState>().relays;
     let snapshot = if outcome.addresses_added {
-        relays.refresh().await?
+        relays.refresh_force().await?
     } else {
         relays.snapshot()?
     };
