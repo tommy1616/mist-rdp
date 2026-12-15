@@ -577,6 +577,20 @@ details .app-security-form { margin-top: 8px; }
   background: var(--home-accent);
 }
 .device-dot:not(.online), .dotsm.o { background: transparent; box-shadow: inset 0 0 0 1.5px var(--home-offline); }
+.dotsm.err { background: var(--status-danger); }
+.dotsm.standby { background: var(--home-accent); opacity: .45; }
+.dotsm.pending {
+  background: transparent;
+  box-shadow: inset 0 0 0 1.5px var(--home-offline);
+  animation: relay-dot-pulse 1.8s ease-in-out infinite;
+}
+@keyframes relay-dot-pulse {
+  0%, 100% { opacity: .4; }
+  50% { opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .dotsm.pending { animation: none; }
+}
 .device-tag { color: var(--ink-muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .device-address { display: flex; align-items: center; gap: 10px; min-width: 0; padding-right: 12px; }
 .device-address, .mist-id-code, .relay-address {
@@ -1117,6 +1131,8 @@ details .app-security-form { margin-top: 8px; }
   font-size: 12.5px;
 }
 .popover-heading { padding: 8px 10px 4px; color: var(--ink-muted); font-size: 11px; font-weight: 500; }
+.relay-summary-line { padding: 0 10px 4px; color: var(--ink-secondary); font-size: 11px; line-height: 1.45; }
+.relay-summary-line:empty { display: none; }
 .popover-control {
   display: flex;
   align-items: center;

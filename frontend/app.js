@@ -1998,6 +1998,7 @@ window.addEventListener('i18n-changed', () => {
   renderVaultWorkspace();
   updateQuickKind();
   if (typeof renderMistHostCard === 'function') renderMistHostCard();
+  if (typeof renderMistRelayList === 'function') renderMistRelayList();
   const sess = state.sessions.get(state.activeTabId);
   if (sess) renderActiveRdpChrome(sess);
 });

@@ -184,11 +184,12 @@
         </section>
         <div class="sidebar-footer">
           <button type="button" id="btnMistRelays" class="relay-summary" aria-controls="mistRelayPopover" aria-expanded="false">
-            <span class="dotsm o" id="mistRelayDot"></span><span id="mistRelayStatus" data-i18n="mistRelayDirect">區網直連</span>
+            <span class="dotsm o" id="mistRelayDot" aria-hidden="true"></span><span id="mistRelayStatus" data-i18n="mistRelayDirect">區網直連</span>
           </button>
           <button type="button" id="btnOpenSettings" class="sidebar-gear icon-button" data-nav="settings" data-i18n-title="settings" data-i18n-aria-label="settings"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 0 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3l-.2.1a1.7 1.7 0 0 0-1 1.5v.1a2 2 0 0 1-4 0v-.1a1.7 1.7 0 0 0-1.2-1.6 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 0 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8l-.1-.2a1.7 1.7 0 0 0-1.5-1H3a2 2 0 0 1 0-4h.1a1.7 1.7 0 0 0 1.6-1.2 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 0 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3l.2-.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 0 1 4 0v.1a1.7 1.7 0 0 0 1.2 1.6 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 0 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8l.1.2a1.7 1.7 0 0 0 1.5 1h.1a2 2 0 0 1 0 4h-.1a1.7 1.7 0 0 0-1.5.9z"/></svg></button>
           <div class="home-popover relay-popover hidden" id="mistRelayPopover">
             <div class="popover-heading" data-i18n="relayPopoverTitle">中繼 · 連出去和被連共用</div>
+            <div class="relay-summary-line" id="mistRelayPopoverSummary" role="status"></div>
             <div id="mistRelayList"></div>
             <form id="mistRelayForm" class="relay-form">
               <input class="mono" id="mistRelayAddress" data-i18n-aria-label="relayAddress" placeholder="relay-a.example.com" required>

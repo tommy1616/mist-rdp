@@ -12,6 +12,8 @@ const mistState = {
   earlyEvents: new Map(),
   launchingTargets: new Set(),
   relayRows: [],
+  relayProbed: true,
+  relayIntervalSecs: 180,
   relayBusy: false,
   relayProbe: null,
   relayUpdates: 0,
@@ -467,15 +469,58 @@ function formatRelativeTime(ts) {
 }
 
 function renderMistRelayList() {
-  const rows = mistState.relayRows;
+  const rows = Array.isArray(mistState.relayRows) ? mistState.relayRows : [];
+  const probed = mistState.relayProbed !== false;
+  const intervalSecs = Number(mistState.relayIntervalSecs) > 0 ? mistState.relayIntervalSecs : 180;
+  const mins = Math.max(1, Math.round(intervalSecs / 60));
+  const availableCount = rows.filter((entry) => Number.isFinite(entry.rtt_ms)).length;
   const activeIndex = rows.findIndex((entry) => Number.isFinite(entry.rtt_ms));
-  const status = $('mistRelayStatus');
-  if (status) {
-    status.textContent = !rows.length ? tr('mistRelayDirect')
-      : activeIndex < 0 ? tr('mistRelayAuto')
-      : `${tr('mistRelayAuto')} · ${rows[activeIndex].rtt_ms} ms`;
+  const pending = rows.length > 0 && !probed;
+
+  let dotClass = 'dotsm o';
+  let statusText = tr('mistRelayDirect');
+  let buttonTitle = tr('mistRelayTitleDirect');
+  let summaryText = tr('mistRelayPopoverDirect');
+  if (rows.length) {
+    if (pending) {
+      dotClass = 'dotsm pending';
+      statusText = tr('mistRelayStatusConnecting');
+      buttonTitle = tr('mistRelayTitlePending', { mins });
+      summaryText = tr('mistRelayPopoverProbing', { mins });
+    } else if (activeIndex >= 0) {
+      const primary = rows[activeIndex];
+      dotClass = 'dotsm';
+      statusText = tr('mistRelayConnectedRtt', { ms: primary.rtt_ms });
+      buttonTitle = tr('mistRelayTitleConnected', {
+        address: primary.address,
+        available: availableCount,
+        total: rows.length,
+        mins,
+      });
+      summaryText = tr('mistRelayPopoverConnected', {
+        available: availableCount,
+        total: rows.length,
+        mins,
+      });
+    } else {
+      dotClass = 'dotsm err';
+      statusText = tr('mistRelayOffline');
+      buttonTitle = tr('mistRelayTitleOffline', { mins });
+      summaryText = tr('mistRelayPopoverOffline', { mins });
+    }
   }
-  $('mistRelayDot')?.classList.toggle('o', activeIndex < 0);
+
+  const status = $('mistRelayStatus');
+  if (status) status.textContent = statusText;
+  const dot = $('mistRelayDot');
+  if (dot) {
+    dot.className = dotClass;
+    dot.setAttribute('aria-hidden', 'true');
+  }
+  const button = $('btnMistRelays');
+  if (button) button.title = buttonTitle;
+  const summary = $('mistRelayPopoverSummary');
+  if (summary) summary.textContent = summaryText;
 
   const list = $('mistRelayList');
   if (!list) return;
@@ -487,17 +532,23 @@ function renderMistRelayList() {
     return;
   }
   list.replaceChildren(...rows.map(({ address, rtt_ms }, index) => {
+    const usable = Number.isFinite(rtt_ms);
     const row = document.createElement('div');
     row.className = 'rr';
-    const dot = document.createElement('span');
-    dot.className = index === activeIndex ? 'dotsm' : 'dotsm o';
-    dot.setAttribute('aria-hidden', 'true');
+    const rowDot = document.createElement('span');
+    if (pending) rowDot.className = 'dotsm pending';
+    else if (index === activeIndex) rowDot.className = 'dotsm';
+    else if (usable) rowDot.className = 'dotsm standby';
+    else rowDot.className = 'dotsm err';
+    rowDot.setAttribute('aria-hidden', 'true');
     const label = document.createElement('span');
     label.className = 'mono';
     label.textContent = address;
     const rtt = document.createElement('span');
     rtt.className = 'ms';
-    rtt.textContent = Number.isFinite(rtt_ms) ? `${rtt_ms} ms` : tr('mistRelayUnavailable');
+    rtt.textContent = usable
+      ? `${rtt_ms} ms`
+      : pending ? tr('mistRelayProbingShort') : tr('mistRelayUnavailable');
     const remove = document.createElement('button');
     remove.type = 'button';
     remove.className = 'tb';
@@ -506,16 +557,36 @@ function renderMistRelayList() {
     remove.setAttribute('aria-label', remove.title);
     remove.textContent = '×';
     remove.disabled = mistState.relayBusy;
-    row.append(dot, label, rtt, remove);
+    row.append(rowDot, label, rtt, remove);
     return row;
   }));
 }
 
-function setMistRelayRows(rows) {
-  if (!Array.isArray(rows)) return;
+function setMistRelayState(payload) {
+  let rows;
+  let probed;
+  let intervalSecs;
+  if (Array.isArray(payload)) {
+    rows = payload;
+    probed = true;
+  } else if (payload && Array.isArray(payload.nodes)) {
+    rows = payload.nodes;
+    probed = payload.probed !== false;
+    intervalSecs = Number(payload.interval_secs);
+  } else {
+    return;
+  }
   mistState.relayUpdates += 1;
   mistState.relayRows = rows;
+  mistState.relayProbed = probed;
+  if (Number.isFinite(intervalSecs) && intervalSecs > 0) {
+    mistState.relayIntervalSecs = intervalSecs;
+  }
   renderMistRelayList();
+}
+
+function setMistRelayRows(payload) {
+  setMistRelayState(payload);
 }
 
 function setMistRelayFeedback(message, error = false) {
@@ -529,8 +600,8 @@ async function loadMistRelays() {
   if (!invoke) return;
   const updates = mistState.relayUpdates;
   try {
-    const rows = await invoke('mist_relay_list');
-    if (updates === mistState.relayUpdates) setMistRelayRows(rows);
+    const snapshot = await invoke('mist_relay_list');
+    if (updates === mistState.relayUpdates) setMistRelayState(snapshot);
   } catch (err) {
     setMistRelayFeedback(String(err), true);
   }
@@ -543,8 +614,8 @@ async function probeMistRelays() {
   setMistRelayFeedback(feedback);
   mistState.relayProbe = invoke('mist_relay_refresh');
   try {
-    const rows = await mistState.relayProbe;
-    if (updates === mistState.relayUpdates) setMistRelayRows(rows);
+    const snapshot = await mistState.relayProbe;
+    if (updates === mistState.relayUpdates) setMistRelayState(snapshot);
     if ($('mistRelayFeedback')?.textContent === feedback) setMistRelayFeedback('');
   } catch (err) {
     setMistRelayFeedback(tr('mistRelayTestFail', { error: String(err) }), true);
@@ -561,7 +632,7 @@ async function mutateMistRelays(command, address) {
   if (submit) submit.disabled = true;
   renderMistRelayList();
   try {
-    setMistRelayRows(await invoke(command, { address }));
+    setMistRelayState(await invoke(command, { address }));
     setMistRelayFeedback('');
     return true;
   } catch (err) {
@@ -590,7 +661,7 @@ function showMistPopover(activeId = null) {
 }
 
 function wireMistRelays() {
-  window.__TAURI__?.event?.listen?.('mist-relays-updated', ({ payload }) => setMistRelayRows(payload));
+  window.__TAURI__?.event?.listen?.('mist-relays-updated', ({ payload }) => setMistRelayState(payload));
   loadMistRelays();
   $('mistRelayForm')?.addEventListener('submit', async (event) => {
     event.preventDefault();
