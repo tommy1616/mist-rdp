@@ -18,6 +18,7 @@ struct RelayRanking {
     /// then unconfirmed candidates, then relays that explicitly replied `QO`.
     order: Vec<String>,
     /// At least one relay confirmed the target host with `QP`.
+    #[cfg_attr(not(test), allow(dead_code))]
     online: bool,
     /// Every resolvable candidate explicitly replied `QO` without any `QP`.
     all_offline: bool,
@@ -169,7 +170,9 @@ async fn rank_relays_for_host(candidates: &[String], id_bytes: &[u8]) -> RelayRa
                     _ => {}
                 }
             }
-            Ok(Err(_)) | Err(_) => break,
+            Ok(Err(err)) if err.kind() == std::io::ErrorKind::ConnectionReset => continue,
+            Ok(Err(_)) => break,
+            Err(_) => continue,
         }
     }
     RelayRanking {
@@ -386,6 +389,33 @@ mod relay_tests {
         assert!(started.elapsed() < Duration::from_millis(900));
         first_task.await.unwrap();
         second_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn retry_recovers_after_dropped_first_lookup_packet() {
+        use tokio::net::UdpSocket;
+
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let first = silent.local_addr().unwrap().to_string();
+
+        let flaky = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let second = flaky.local_addr().unwrap().to_string();
+        let flaky_task = tokio::spawn(async move {
+            let mut buffer = [0u8; 128];
+            // Drop first packet, answer the 400ms retry with QP.
+            let _ = flaky.recv_from(&mut buffer).await.unwrap();
+            let (length, source) = flaky.recv_from(&mut buffer).await.unwrap();
+            assert!(length >= 12);
+            let packet = [b'Q', b'P', buffer[10], buffer[11]];
+            flaky.send_to(&packet, source).await.unwrap();
+        });
+
+        let candidates = vec![first.clone(), second.clone()];
+        let ranking = rank_relays_for_host(&candidates, b"48291763").await;
+        assert!(ranking.online);
+        assert_eq!(ranking.order[0], second);
+        flaky_task.await.unwrap();
+        drop(silent);
     }
 
     #[tokio::test]
