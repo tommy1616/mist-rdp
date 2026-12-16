@@ -935,6 +935,8 @@ details .app-security-form { margin-top: 8px; }
 .modal {
   width: 430px;
   max-width: 92vw;
+  max-height: calc(100vh - 36px);
+  overflow-y: auto;
   background: var(--bg-surface);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-lg);
@@ -947,9 +949,12 @@ details .app-security-form { margin-top: 8px; }
 .modal h3 { font-size: 15px; font-weight: 700; }
 .field { display: flex; flex-direction: column; gap: 4px; }
 .field-row { display: flex; gap: 10px; }
+.field-row > .field { min-width: 0; }
 .field label { font-size: 11.5px; font-weight: 600; color: var(--ink-secondary); }
 .field input, .field select {
   height: 33px;
+  min-width: 0;
+  width: 100%;
   border-radius: 8px;
   border: 1px solid var(--border-strong);
   padding: 0 10px;
@@ -1008,6 +1013,83 @@ details .app-security-form { margin-top: 8px; }
 }
 .toggle.on::after { transform: translateX(16px); }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; padding-top: 2px; }
+
+/* Wide host editor modal: fixed head/actions, scrollable two-column body, draggable header */
+.modal.modal-host {
+  width: min(860px, 92vw);
+  max-height: calc(100vh - 36px);
+  overflow: hidden;
+  padding: 0;
+  gap: 0;
+}
+.modal-host .modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 14px 20px 12px;
+  border-bottom: 1px solid var(--border);
+  cursor: grab;
+  flex-shrink: 0;
+  user-select: none;
+  touch-action: none;
+}
+.modal-host.dragging .modal-head { cursor: grabbing; }
+.modal-host .modal-head h3 { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.modal-close {
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+.modal-close:hover { background: var(--bg-hover); color: var(--ink); }
+.host-modal-body {
+  padding: 16px 20px;
+  overflow-y: auto;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+.host-modal-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.08fr) minmax(0, 0.92fr);
+  gap: 18px;
+  align-items: start;
+}
+.host-modal-col {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  min-width: 0;
+}
+.host-modal-col-side {
+  border-left: 1px solid var(--border);
+  padding-left: 18px;
+}
+.modal-host .modal-actions {
+  padding: 12px 20px 14px;
+  border-top: 1px solid var(--border);
+  flex-shrink: 0;
+  background: var(--bg-surface);
+}
+@media (max-width: 740px) {
+  .host-modal-grid { grid-template-columns: 1fr; gap: 12px; }
+  .host-modal-col-side {
+    border-left: none;
+    padding-left: 0;
+    border-top: 1px solid var(--border);
+    padding-top: 12px;
+  }
+}
 
 .toast {
   position: fixed;

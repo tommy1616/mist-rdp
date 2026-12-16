@@ -1483,7 +1483,14 @@ function wireUiEvents() {
 
   // Host Modal
   $('btnNewHost').onclick = () => openHostModal(null);
-  $('btnHostCancel').onclick = () => { $('hostModal').classList.remove('open'); setModalOpenFlag(false); };
+  const closeHostModal = () => {
+    $('hostModal').classList.remove('open');
+    setModalOpenFlag(false);
+    hostModalDrag?.reset();
+  };
+  $('btnHostCancel').onclick = closeHostModal;
+  $('btnHostClose').onclick = closeHostModal;
+  hostModalDrag = initDraggableModal($('hostModal'), $('hostModalCard'), document.querySelector('#hostModalCard .modal-head'));
   $('hostResPreset').onchange = () => {
     $('hostCustomResRow').classList.toggle('hidden', $('hostResPreset').value !== 'custom');
   };
@@ -1775,6 +1782,82 @@ function openGroupDialog(action) {
   (deleting ? $('btnGroupCancel') : $('groupName')).focus();
 }
 
+let hostModalDrag = null;
+
+function initDraggableModal(backdrop, card, handle) {
+  if (!backdrop || !card || !handle) return { reset() {} };
+  const MARGIN = 12;
+  const INTERACTIVE = 'button, input, select, textarea, a';
+  let dx = 0;
+  let dy = 0;
+  let drag = null;
+
+  function clamp(x, y) {
+    const maxX = Math.max(0, (window.innerWidth - card.offsetWidth) / 2 - MARGIN);
+    const maxY = Math.max(0, (window.innerHeight - card.offsetHeight) / 2 - MARGIN);
+    return [
+      Math.min(maxX, Math.max(-maxX, x)),
+      Math.min(maxY, Math.max(-maxY, y))
+    ];
+  }
+
+  function apply() {
+    [dx, dy] = clamp(dx, dy);
+    card.style.transform = dx || dy ? `translate3d(${dx}px, ${dy}px, 0)` : '';
+  }
+
+  function endDrag() {
+    if (!drag) return;
+    const pointerId = drag.pointerId;
+    drag = null;
+    card.classList.remove('dragging');
+    if (handle.hasPointerCapture?.(pointerId)) {
+      try { handle.releasePointerCapture(pointerId); } catch (_) {}
+    }
+  }
+
+  function reset() {
+    endDrag();
+    dx = 0;
+    dy = 0;
+    card.style.transform = '';
+  }
+
+  handle.addEventListener('pointerdown', (e) => {
+    if (drag || e.button !== 0 || !e.isPrimary) return;
+    if (e.target.closest(INTERACTIVE)) return;
+    drag = { pointerId: e.pointerId, startX: e.clientX, startY: e.clientY, originX: dx, originY: dy };
+    card.classList.add('dragging');
+    try { handle.setPointerCapture(e.pointerId); } catch (_) {}
+  });
+
+  handle.addEventListener('pointermove', (e) => {
+    if (!drag || e.pointerId !== drag.pointerId) return;
+    dx = drag.originX + (e.clientX - drag.startX);
+    dy = drag.originY + (e.clientY - drag.startY);
+    apply();
+  });
+
+  handle.addEventListener('pointerup', (e) => {
+    if (drag && e.pointerId === drag.pointerId) endDrag();
+  });
+  handle.addEventListener('pointercancel', (e) => {
+    if (drag && e.pointerId === drag.pointerId) endDrag();
+  });
+  handle.addEventListener('lostpointercapture', () => endDrag());
+
+  handle.addEventListener('dblclick', (e) => {
+    if (e.target.closest(INTERACTIVE)) return;
+    reset();
+  });
+
+  window.addEventListener('resize', () => {
+    if (backdrop.classList.contains('open')) apply();
+  });
+
+  return { reset, apply };
+}
+
 function openHostModal(host, draft = null) {
   $('hostModalTitle').textContent = host ? tr('editHost') : tr('newHost');
   $('hostId').value = host ? host.id : '';
@@ -1838,6 +1921,9 @@ function openHostModal(host, draft = null) {
 
   $('hostModal').classList.add('open');
   setModalOpenFlag(true);
+  hostModalDrag?.reset();
+  const hostBody = $('hostModalCard')?.querySelector('.host-modal-body');
+  if (hostBody) hostBody.scrollTop = 0;
   $(proto === 'mist_stream' ? 'hostMistId' : 'hostAddr').focus();
 }
 

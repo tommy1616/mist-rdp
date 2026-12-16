@@ -413,104 +413,115 @@
 
 <!-- Host + Account Unified Modal -->
 <div class="modal-backdrop" id="hostModal">
-  <div class="modal">
-    <h3 data-i18n="newHost" id="hostModalTitle">新增主機</h3>
-    <input type="hidden" id="hostId">
-    <div class="field-row">
-      <div class="field" style="flex:1;">
-        <label data-i18n="vault" for="hostVault">保管庫</label>
-        <select id="hostVault"></select>
-      </div>
-      <div class="field" style="flex:1;">
-        <label data-i18n="primaryProtocol" for="hostProtocol">主要協定</label>
-        <select id="hostProtocol">
-          <option value="rdp">RDP</option>
-          <option value="mist_stream">MistStream (120fps 4:4:4)</option>
-        </select>
-      </div>
+  <div class="modal modal-host" id="hostModalCard">
+    <div class="modal-head">
+      <h3 data-i18n="newHost" id="hostModalTitle">新增主機</h3>
+      <button type="button" class="modal-close" id="btnHostClose" aria-label="關閉" data-i18n-aria-label="close">×</button>
     </div>
-    <div class="field-row">
-      <div class="field" style="flex:1.4;">
-        <label data-i18n="name" for="hostName">名稱</label>
-        <input data-i18n-placeholder="optional" id="hostName" placeholder="選填">
-      </div>
-      <div class="field" style="flex:1;">
-        <label data-i18n="group" for="hostGroup">群組</label>
-        <select id="hostGroup"></select>
-      </div>
-    </div>
-    <div class="field-row">
-      <div class="field" style="flex:2.2;">
-        <label data-i18n="rdpAddress" for="hostAddr" id="hostAddrLabel">位址</label>
-        <input data-i18n-placeholder="ipOrDomain" id="hostAddr" class="mono" placeholder="IP 或網域">
-      </div>
-      <div class="field" style="flex:0.9;" id="hostPortWrap">
-        <label for="hostPort">Port</label>
-        <input id="hostPort" class="mono" type="number" min="1" max="65535" placeholder="3389">
-      </div>
-    </div>
-    <div class="field-row" id="hostRdpResShareRow">
-      <div class="field" style="flex:1;">
-        <label data-i18n="resolution" for="hostResPreset">解析度</label>
-        <select id="hostResPreset"></select>
-      </div>
-      <div class="field" style="flex:1;">
-        <label data-i18n="sharedFolder" for="hostSharePreset">共享資料夾</label>
-        <select id="hostSharePreset"></select>
-      </div>
-    </div>
-    <div class="field-row hidden" id="hostCustomResRow">
-      <div class="field" style="flex:1;">
-        <label data-i18n="width" for="hostCustomW">寬度</label>
-        <input id="hostCustomW" class="mono" type="number" min="640" max="4096" step="2" value="1920">
-      </div>
-      <div class="field" style="flex:1;">
-        <label data-i18n="height" for="hostCustomH">高度</label>
-        <input id="hostCustomH" class="mono" type="number" min="480" max="2160" step="2" value="1080">
-      </div>
-    </div>
-    <div class="field hidden" id="hostSharePathWrap">
-      <label data-i18n="folderPath" for="hostSharePath">資料夾路徑</label>
-      <input data-i18n-placeholder="absolutePathOfA" id="hostSharePath" class="mono" placeholder="本機資料夾絕對路徑">
-    </div>
-    <div class="field-row">
-      <div class="field" style="flex:1;" id="hostUserWrap">
-        <label data-i18n="username" for="hostUser">帳號</label>
-        <input data-i18n-placeholder="userOrDomainUser" id="hostUser" placeholder="使用者或 DOMAIN\user">
-      </div>
-      <div class="field" style="flex:1;">
-        <label data-i18n="password" for="hostPwd" id="hostPwdLabel">密碼</label>
-        <input id="hostPwd" type="password">
-      </div>
-    </div>
-    <div id="hostMistExtras" class="panel-stack">
-      <div class="field-row">
-        <div class="field" style="flex:1"><label for="hostMistId" data-i18n="mistAddress">MistStream ID 或直連位址</label><input id="hostMistId" class="mono" maxlength="255" placeholder="0000 0000"></div>
-        <div class="field" style="flex:1"><label for="hostMistPassword" data-i18n="mistHomePwdSaved">家門密碼</label><input id="hostMistPassword" type="password" autocomplete="off"></div>
-      </div>
-      <div class="field">
-        <label data-i18n="mistUnlockLabel" for="hostMistUnlock">Windows 自動解鎖密碼 / PIN（選填）</label>
-        <input data-i18n-placeholder="mistUnlockPlaceholder" id="hostMistUnlock" type="password" placeholder="連入鎖定畫面時自動輸入解鎖">
-        <p data-i18n="mistUnlockCaption" class="vault-caption">僅加密儲存在本機保管庫，絕不寫入被控端硬碟</p>
-        <label class="gate-dav-check hidden" id="hostClearMistUnlockWrap"><input id="hostClearMistUnlock" type="checkbox"> <span data-i18n="mistClearUnlock">清除已存自動解鎖密碼</span></label>
-      </div>
-    </div>
-    <div class="switch-grid-2col">
-      <div class="switch-row compact">
-        <strong data-i18n="rememberPassword">記住密碼</strong>
-        <button type="button" class="toggle on" id="toggleHostSavePwd" role="switch" aria-checked="true" data-i18n-aria-label="rememberPassword"></button>
-      </div>
-      <div class="switch-row compact">
-        <strong data-i18n="shareClipboard">剪貼簿共用</strong>
-        <button type="button" class="toggle on" id="toggleHostClip" role="switch" aria-checked="true" data-i18n-aria-label="shareClipboard"></button>
-      </div>
-      <div class="switch-row compact" id="hostHookSwitchWrap">
-        <strong data-i18n="captureSystemShortcuts">快捷鍵鎖定</strong>
-        <button type="button" class="toggle on" id="toggleHostHook" role="switch" aria-checked="true" data-i18n-aria-label="captureSystemShortcuts"></button>
-      </div>
-      <div class="switch-row compact" id="hostAudioSwitchWrap">
-        <strong data-i18n="audioRedirection">聲音回傳</strong>
-        <button type="button" class="toggle on" id="toggleHostAudio" role="switch" aria-checked="true" data-i18n-aria-label="audioRedirection"></button>
+    <div class="host-modal-body">
+      <input type="hidden" id="hostId">
+      <div class="host-modal-grid">
+        <div class="host-modal-col">
+          <div class="field-row">
+            <div class="field" style="flex:1;">
+              <label data-i18n="vault" for="hostVault">保管庫</label>
+              <select id="hostVault"></select>
+            </div>
+            <div class="field" style="flex:1;">
+              <label data-i18n="primaryProtocol" for="hostProtocol">主要協定</label>
+              <select id="hostProtocol">
+                <option value="rdp">RDP</option>
+                <option value="mist_stream">MistStream (120fps 4:4:4)</option>
+              </select>
+            </div>
+          </div>
+          <div class="field-row">
+            <div class="field" style="flex:1.4;">
+              <label data-i18n="name" for="hostName">名稱</label>
+              <input data-i18n-placeholder="optional" id="hostName" placeholder="選填">
+            </div>
+            <div class="field" style="flex:1;">
+              <label data-i18n="group" for="hostGroup">群組</label>
+              <select id="hostGroup"></select>
+            </div>
+          </div>
+          <div class="field-row">
+            <div class="field" style="flex:2.2;">
+              <label data-i18n="rdpAddress" for="hostAddr" id="hostAddrLabel">位址</label>
+              <input data-i18n-placeholder="ipOrDomain" id="hostAddr" class="mono" placeholder="IP 或網域">
+            </div>
+            <div class="field" style="flex:0.9;" id="hostPortWrap">
+              <label for="hostPort">Port</label>
+              <input id="hostPort" class="mono" type="number" min="1" max="65535" placeholder="3389">
+            </div>
+          </div>
+          <div class="field-row" id="hostRdpResShareRow">
+            <div class="field" style="flex:1;">
+              <label data-i18n="resolution" for="hostResPreset">解析度</label>
+              <select id="hostResPreset"></select>
+            </div>
+            <div class="field" style="flex:1;">
+              <label data-i18n="sharedFolder" for="hostSharePreset">共享資料夾</label>
+              <select id="hostSharePreset"></select>
+            </div>
+          </div>
+          <div class="field-row hidden" id="hostCustomResRow">
+            <div class="field" style="flex:1;">
+              <label data-i18n="width" for="hostCustomW">寬度</label>
+              <input id="hostCustomW" class="mono" type="number" min="640" max="4096" step="2" value="1920">
+            </div>
+            <div class="field" style="flex:1;">
+              <label data-i18n="height" for="hostCustomH">高度</label>
+              <input id="hostCustomH" class="mono" type="number" min="480" max="2160" step="2" value="1080">
+            </div>
+          </div>
+          <div class="field hidden" id="hostSharePathWrap">
+            <label data-i18n="folderPath" for="hostSharePath">資料夾路徑</label>
+            <input data-i18n-placeholder="absolutePathOfA" id="hostSharePath" class="mono" placeholder="本機資料夾絕對路徑">
+          </div>
+          <div class="field-row">
+            <div class="field" style="flex:1;" id="hostUserWrap">
+              <label data-i18n="username" for="hostUser">帳號</label>
+              <input data-i18n-placeholder="userOrDomainUser" id="hostUser" placeholder="使用者或 DOMAIN\user">
+            </div>
+            <div class="field" style="flex:1;">
+              <label data-i18n="password" for="hostPwd" id="hostPwdLabel">密碼</label>
+              <input id="hostPwd" type="password">
+            </div>
+          </div>
+        </div>
+        <div class="host-modal-col host-modal-col-side">
+          <div id="hostMistExtras" class="panel-stack">
+            <div class="field-row">
+              <div class="field" style="flex:1"><label for="hostMistId" data-i18n="mistAddress">MistStream ID 或直連位址</label><input id="hostMistId" class="mono" maxlength="255" placeholder="0000 0000"></div>
+              <div class="field" style="flex:1"><label for="hostMistPassword" data-i18n="mistHomePwdSaved">家門密碼</label><input id="hostMistPassword" type="password" autocomplete="off"></div>
+            </div>
+            <div class="field">
+              <label data-i18n="mistUnlockLabel" for="hostMistUnlock">Windows 自動解鎖密碼 / PIN（選填）</label>
+              <input data-i18n-placeholder="mistUnlockPlaceholder" id="hostMistUnlock" type="password" placeholder="連入鎖定畫面時自動輸入解鎖">
+              <p data-i18n="mistUnlockCaption" class="vault-caption">僅加密儲存在本機保管庫，絕不寫入被控端硬碟</p>
+              <label class="gate-dav-check hidden" id="hostClearMistUnlockWrap"><input id="hostClearMistUnlock" type="checkbox"> <span data-i18n="mistClearUnlock">清除已存自動解鎖密碼</span></label>
+            </div>
+          </div>
+          <div class="switch-grid-2col">
+            <div class="switch-row compact">
+              <strong data-i18n="rememberPassword">記住密碼</strong>
+              <button type="button" class="toggle on" id="toggleHostSavePwd" role="switch" aria-checked="true" data-i18n-aria-label="rememberPassword"></button>
+            </div>
+            <div class="switch-row compact">
+              <strong data-i18n="shareClipboard">剪貼簿共用</strong>
+              <button type="button" class="toggle on" id="toggleHostClip" role="switch" aria-checked="true" data-i18n-aria-label="shareClipboard"></button>
+            </div>
+            <div class="switch-row compact" id="hostHookSwitchWrap">
+              <strong data-i18n="captureSystemShortcuts">快捷鍵鎖定</strong>
+              <button type="button" class="toggle on" id="toggleHostHook" role="switch" aria-checked="true" data-i18n-aria-label="captureSystemShortcuts"></button>
+            </div>
+            <div class="switch-row compact" id="hostAudioSwitchWrap">
+              <strong data-i18n="audioRedirection">聲音回傳</strong>
+              <button type="button" class="toggle on" id="toggleHostAudio" role="switch" aria-checked="true" data-i18n-aria-label="audioRedirection"></button>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
     <div class="modal-actions">
