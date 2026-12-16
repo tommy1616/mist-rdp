@@ -1394,6 +1394,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_APP_OFFLINE => {
             with_ui_ctx_mut(|ctx| {
                 ctx.connected = false;
+                ctx.shared.clip_active.store(false, Ordering::Release);
                 ctx.held_buttons.fill(false);
                 ctx.mapper.on_blur(ctx.shared.host_now_us());
                 ctx.last_sent_resize = None;
@@ -1404,7 +1405,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let (is_embedded, reveal) = with_ui_ctx_mut(|ctx| {
                 ctx.connected = true;
                 if ctx.embed_owner.is_none() {
-                    ctx.shared.clip_active.store(unsafe { GetForegroundWindow() } == hwnd, Ordering::Release);
+                    ctx.shared.clip_active.store(true, Ordering::Release);
                 }
                 let should_reveal = ctx.reveal_on_connect;
                 ctx.reveal_on_connect = false;
@@ -1737,9 +1738,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_KILLFOCUS => {
             with_ui_ctx_mut(|ctx| {
                 release_mouse_buttons(ctx);
-                if ctx.embed_owner.is_none() {
-                    ctx.shared.clip_active.store(false, Ordering::Release);
-                }
                 let pkts = ctx.mapper.on_blur(ctx.shared.host_now_us());
                 if !pkts.is_empty() {
                     let _ = ctx.shared.out_tx.send(OutEvent::ReliableBatch(pkts));
@@ -2516,7 +2514,7 @@ async fn run_network(
 
         let allow_clip = opts.enable_clip;
         let clip = crate::clip::Clip::new().with_viewer_active(shared.clip_active.clone())
-            .with_foreground_group(hwnd_raw, opts.embed_owner_hwnd).with_file_status(move |ready| unsafe {
+            .with_file_status(move |ready| unsafe {
             let _ = PostMessageW(
                 Some(HWND(hwnd_raw as *mut _)),
                 WM_APP_CLIPBOARD_FILES,

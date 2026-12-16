@@ -1370,7 +1370,7 @@ fn run_viewer_with_cmds(
 
         let online = shared.connected.load(Ordering::Acquire);
         let focused = sample.as_ref().is_some_and(|s| s.active);
-        shared.clip_active.store(focused && online, Ordering::Release);
+        shared.clip_active.store(online, Ordering::Release);
         let allow = focused && online && !view_only;
         if !allow || !accepting_keys {
             // minifb may retain down keys when AppKit routes key-up to another app.

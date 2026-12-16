@@ -150,21 +150,17 @@ struct ClipState {
 pub(super) struct ClipAccess {
     paused: Arc<AtomicBool>,
     viewer_active: Option<Arc<AtomicBool>>,
-    #[cfg(windows)]
-    foreground_group: Option<(isize, Option<isize>)>,
 }
 
 impl ClipAccess {
-    pub fn is_paused(&self) -> bool {
-        #[cfg(windows)]
-        if let Some((viewer, owner)) = self.foreground_group {
-            let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }.0 as isize;
-            if fg == 0 || (fg != viewer && Some(fg) != owner) { return true; }
-        }
+    pub fn is_view_only(&self) -> bool {
         self.paused.load(Ordering::Acquire)
-            || self.viewer_active.as_ref().is_some_and(|flag| !flag.load(Ordering::Acquire))
     }
 
+    pub fn is_paused(&self) -> bool {
+        self.is_view_only()
+            || self.viewer_active.as_ref().is_some_and(|flag| !flag.load(Ordering::Acquire))
+    }
 }
 
 #[derive(Clone)]
@@ -181,6 +177,45 @@ pub struct Clip {
 impl Default for Clip {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SenderGate {
+    /// No clipboard poll or baseline change on this tick.
+    Wait,
+    /// View-Only was just left: re-seed the baseline without sending anything.
+    ReseedAfterViewOnly,
+    /// Sync is allowed; compare the clipboard sequence and send changes.
+    Poll,
+}
+
+/// Decides what `Clip::spawn_sender` should do on one tick.
+///
+/// - View-Only (`paused`) swallows local copies by advancing `last_seq` and sets `was_view_only`.
+/// - Leaving View-Only asks the sender to re-seed `last_seq`/`last_digest` without sending.
+/// - An inactive viewer (another tab, minimized window, another app focused) only pauses polling;
+///   it never overwrites `last_seq`, so changes made while inactive are sent once it returns.
+fn gate_sender_tick(
+    is_view_only: bool,
+    is_paused: bool,
+    was_view_only: &mut bool,
+    last_seq: &mut Option<u32>,
+    cur_seq: Option<u32>,
+) -> SenderGate {
+    if is_view_only {
+        *was_view_only = true;
+        if cur_seq.is_some() {
+            *last_seq = cur_seq;
+        }
+        SenderGate::Wait
+    } else if *was_view_only {
+        *was_view_only = false;
+        SenderGate::ReseedAfterViewOnly
+    } else if is_paused {
+        SenderGate::Wait
+    } else {
+        SenderGate::Poll
     }
 }
 
@@ -203,8 +238,6 @@ impl Clip {
             access: ClipAccess {
                 paused,
                 viewer_active: None,
-                #[cfg(windows)]
-                foreground_group: None,
             },
             #[cfg(windows)]
             file_status: None,
@@ -224,10 +257,8 @@ impl Clip {
         self
     }
 
-    #[cfg(windows)]
-    pub(crate) fn with_foreground_group(mut self, viewer: isize, owner: Option<isize>) -> Self {
-        self.access.foreground_group = Some((viewer, owner));
-        self
+    pub fn is_view_only(&self) -> bool {
+        self.access.is_view_only()
     }
 
     pub fn is_paused(&self) -> bool {
@@ -299,38 +330,47 @@ impl Clip {
                 }
                 eprintln!("[clip] test message sent ({} bytes)", t.len());
             }
-            let mut was_paused = clip.is_paused();
+            let mut was_view_only = clip.is_view_only();
             loop {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 if conn.close_reason().is_some() { return; }
-                if clip.is_paused() {
-                    was_paused = true;
-                    if let Some(cur_seq) = sys::seq() {
-                        clip.state.lock().unwrap().last_seq = Some(cur_seq);
-                    }
-                    continue;
-                }
-                if was_paused {
-                    // Resuming from View-Only: re-seed local baseline without sending anything
-                    // that was copied while View-Only was active.
-                    was_paused = false;
-                    let cur_seq = sys::seq();
-                    let baseline_digest = tokio::task::spawn_blocking(sys::read_local)
-                        .await
-                        .ok()
-                        .flatten()
-                        .and_then(|snap| match snap {
-                            LocalSnap::Text(t) => Some(digest(KIND_TEXT, t.as_bytes())),
-                            LocalSnap::RichText(b) => Some(digest(KIND_RICH_TEXT, &encode_rich_text(&b))),
-                            LocalSnap::ImagePng(p) => Some(digest(KIND_IMAGE_PNG, &p)),
-                            LocalSnap::Files(_) => None,
-                        });
+                let gate = {
                     let mut st = clip.state.lock().unwrap();
-                    st.last_seq = cur_seq;
-                    if let Some(d) = baseline_digest {
-                        st.last_digest = d;
+                    let mut last_seq = st.last_seq;
+                    let gate = gate_sender_tick(
+                        clip.is_view_only(),
+                        clip.is_paused(),
+                        &mut was_view_only,
+                        &mut last_seq,
+                        sys::seq(),
+                    );
+                    st.last_seq = last_seq;
+                    gate
+                };
+                match gate {
+                    SenderGate::Wait => continue,
+                    SenderGate::ReseedAfterViewOnly => {
+                        // Resuming from View-Only: re-seed local baseline without sending anything
+                        // that was copied while View-Only was active.
+                        let cur_seq = sys::seq();
+                        let baseline_digest = tokio::task::spawn_blocking(sys::read_local)
+                            .await
+                            .ok()
+                            .flatten()
+                            .and_then(|snap| match snap {
+                                LocalSnap::Text(t) => Some(digest(KIND_TEXT, t.as_bytes())),
+                                LocalSnap::RichText(b) => Some(digest(KIND_RICH_TEXT, &encode_rich_text(&b))),
+                                LocalSnap::ImagePng(p) => Some(digest(KIND_IMAGE_PNG, &p)),
+                                LocalSnap::Files(_) => None,
+                            });
+                        let mut st = clip.state.lock().unwrap();
+                        st.last_seq = cur_seq;
+                        if let Some(d) = baseline_digest {
+                            st.last_digest = d;
+                        }
+                        continue;
                     }
-                    continue;
+                    SenderGate::Poll => {}
                 }
                 if let Some(cur_seq) = sys::seq() {
                     let unchanged = {
@@ -529,13 +569,96 @@ mod clip_pause_tests {
         let active = Arc::new(AtomicBool::new(false));
         let clip = Clip::new().with_viewer_active(active.clone());
         assert!(clip.is_paused());
+        assert!(!clip.is_view_only());
         active.store(true, Ordering::Release);
         assert!(!clip.is_paused());
         clip.set_paused(true);
         assert!(clip.is_paused());
+        assert!(clip.is_view_only());
         active.store(false, Ordering::Release);
         clip.set_paused(false);
         assert!(clip.is_paused());
+        assert!(!clip.is_view_only());
+    }
+
+    #[test]
+    fn inactive_viewer_preserves_pending_clipboard_sequence_for_resume() {
+        let active = Arc::new(AtomicBool::new(true));
+        let clip = Clip::new().with_viewer_active(active.clone());
+        let mut was_view_only = clip.is_view_only();
+        let mut last_seq = Some(10u32);
+
+        // User minimizes/switches away while not in View-Only; copies files on the desktop.
+        active.store(false, Ordering::Release);
+        for seq in [11u32, 12] {
+            let gate = gate_sender_tick(
+                clip.is_view_only(),
+                clip.is_paused(),
+                &mut was_view_only,
+                &mut last_seq,
+                Some(seq),
+            );
+            assert_eq!(gate, SenderGate::Wait);
+            assert_eq!(last_seq, Some(10), "inactive viewer must not swallow clipboard changes");
+            assert!(!was_view_only);
+        }
+
+        // Viewer returns: the sequence copied while inactive is still pending and polled.
+        active.store(true, Ordering::Release);
+        let gate = gate_sender_tick(
+            clip.is_view_only(),
+            clip.is_paused(),
+            &mut was_view_only,
+            &mut last_seq,
+            Some(12),
+        );
+        assert_eq!(gate, SenderGate::Poll);
+        assert_eq!(last_seq, Some(10));
+    }
+
+    #[test]
+    fn view_only_still_discards_copies_and_reseeds_baseline_on_exit() {
+        let active = Arc::new(AtomicBool::new(true));
+        let clip = Clip::new().with_viewer_active(active.clone());
+        let mut was_view_only = clip.is_view_only();
+        let mut last_seq = Some(10u32);
+
+        clip.set_paused(true);
+        let gate = gate_sender_tick(
+            clip.is_view_only(),
+            clip.is_paused(),
+            &mut was_view_only,
+            &mut last_seq,
+            Some(20),
+        );
+        assert_eq!(gate, SenderGate::Wait);
+        assert!(was_view_only);
+        assert_eq!(last_seq, Some(20), "View-Only copies are advanced past and never sent");
+
+        // Even if the viewer is briefly inactive while leaving View-Only, re-seed is requested once
+        // and the following tick polls again without waiting for any extra clipboard change.
+        active.store(false, Ordering::Release);
+        clip.set_paused(false);
+        let gate = gate_sender_tick(
+            clip.is_view_only(),
+            clip.is_paused(),
+            &mut was_view_only,
+            &mut last_seq,
+            Some(20),
+        );
+        assert_eq!(gate, SenderGate::ReseedAfterViewOnly);
+        assert!(!was_view_only);
+
+        active.store(true, Ordering::Release);
+        let gate = gate_sender_tick(
+            clip.is_view_only(),
+            clip.is_paused(),
+            &mut was_view_only,
+            &mut last_seq,
+            Some(21),
+        );
+        assert_eq!(gate, SenderGate::Poll);
+        assert_eq!(last_seq, Some(20), "copies after leaving View-Only are delivered");
     }
 
     #[tokio::test]

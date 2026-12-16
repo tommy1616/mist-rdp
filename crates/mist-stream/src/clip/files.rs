@@ -628,8 +628,6 @@ fn delayed_fetch_observes_focus_loss_even_with_buffered_data() {
     let access = super::ClipAccess {
         paused: std::sync::Arc::new(AtomicBool::new(false)),
         viewer_active: Some(active.clone()),
-        #[cfg(windows)]
-        foreground_group: None,
     };
     let mut stream = QuicStreamReader {
         access: Some(access), total_size: 2, rx: std::sync::mpsc::channel().1,

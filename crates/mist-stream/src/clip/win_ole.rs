@@ -10,19 +10,26 @@ use std::ffi::c_void;
 use std::io::Write;
 use std::mem::{ManuallyDrop, size_of};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
 use windows::Win32::Foundation::{
-    CLIPBRD_E_CANT_OPEN, DATA_S_SAMEFORMATETC, DV_E_FORMATETC, DV_E_LINDEX, DV_E_TYMED, E_INVALIDARG, E_NOTIMPL,
-    E_POINTER, FILETIME, HANDLE, HGLOBAL, HWND, S_FALSE, S_OK,
+    CLIPBRD_E_CANT_OPEN, CloseHandle, DATA_S_SAMEFORMATETC, DV_E_FORMATETC, DV_E_LINDEX, DV_E_TYMED, E_INVALIDARG,
+    E_NOTIMPL, E_POINTER, FILETIME, HANDLE, HGLOBAL, HLOCAL, HWND, LocalFree, RPC_E_TOO_LATE, S_FALSE, S_OK,
 };
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 use windows::Win32::System::Com::{
-    DVASPECT_CONTENT, FORMATETC, IAdviseSink, IDataObject, IDataObject_Impl, IEnumFORMATETC,
-    IEnumFORMATETC_Impl, IEnumSTATDATA, ISequentialStream_Impl, IStream, IStream_Impl, LOCKTYPE,
-    STATFLAG, STATSTG, STGC, STGM_READ, STGMEDIUM, STGMEDIUM_0, STGTY_STREAM, STREAM_SEEK,
-    STREAM_SEEK_CUR, STREAM_SEEK_END, STREAM_SEEK_SET, TYMED_HGLOBAL, TYMED_ISTREAM,
+    CoInitializeSecurity, DVASPECT_CONTENT, EOAC_NONE, FORMATETC, IAdviseSink, IDataObject, IDataObject_Impl,
+    IEnumFORMATETC, IEnumFORMATETC_Impl, IEnumSTATDATA, ISequentialStream_Impl, IStream, IStream_Impl, LOCKTYPE,
+    RPC_C_AUTHN_LEVEL_CONNECT, RPC_C_IMP_LEVEL_IDENTIFY, STATFLAG, STATSTG, STGC, STGM_READ, STGMEDIUM, STGMEDIUM_0,
+    STGTY_STREAM, STREAM_SEEK, STREAM_SEEK_CUR, STREAM_SEEK_END, STREAM_SEEK_SET, TYMED_HGLOBAL, TYMED_ISTREAM,
+};
+use windows::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows::Win32::Security::{
+    ACL, GetTokenInformation, IsValidSecurityDescriptor, MakeAbsoluteSD, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY,
+    TOKEN_USER, TokenUser,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
@@ -32,7 +39,7 @@ use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, Glo
 use windows::Win32::System::Ole::{
     DROPEFFECT_COPY, OleGetClipboard, OleInitialize, OleSetClipboard, OleUninitialize, ReleaseStgMedium,
 };
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId, OpenProcessToken};
 use windows::Win32::UI::Shell::{
     CFSTR_PREFERREDDROPEFFECT, DragQueryFileW, FD_ATTRIBUTES, FD_FILESIZE, FD_PROGRESSUI, FD_UNICODE, FD_WRITESTIME, FILEDESCRIPTORW,
     FILEGROUPDESCRIPTORW, HDROP,
@@ -41,7 +48,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
     TranslateMessage, WM_APP, WM_QUIT,
 };
-use windows::core::{Ref, implement, w};
+use windows::core::{PCWSTR, PWSTR, Ref, implement, w};
 
 use super::files::{FileFetcher, FileOffer, FileStreamReader, safe_join};
 use super::image::{dib_to_png, png_to_dib};
@@ -932,6 +939,33 @@ mod tests {
     }
 
     #[test]
+    fn host_com_sddl_grants_user_system_admins_and_interactive_users() {
+        let sddl = build_host_com_sddl("S-1-5-18");
+        assert_eq!(
+            sddl,
+            "O:S-1-5-18G:S-1-5-18D:(A;;0x3;;;S-1-5-18)(A;;0x3;;;SY)(A;;0x3;;;BA)(A;;0x3;;;IU)S:(ML;;NW;;;ME)"
+        );
+        for part in ["O:S-1-5-18G:S-1-5-18", "(A;;0x3;;;SY)", "(A;;0x3;;;BA)", "(A;;0x3;;;IU)", "S:(ML;;NW;;;ME)"] {
+            assert!(sddl.contains(part), "SDDL missing {part}: {sddl}");
+        }
+    }
+
+    #[test]
+    fn host_com_sddl_converts_to_a_valid_absolute_security_descriptor() {
+        let sddl = build_host_com_sddl("S-1-5-18");
+        let absolute = build_absolute_sd_from_sddl(&sddl).expect("absolute SD must build");
+        assert!(unsafe { IsValidSecurityDescriptor(absolute.as_psd()) }.as_bool());
+    }
+
+    #[test]
+    fn host_com_sddl_accepts_the_real_account_sid() {
+        let sid = current_process_user_sid().expect("current process SID");
+        let sddl = build_host_com_sddl(&sid);
+        let absolute = build_absolute_sd_from_sddl(&sddl).expect("absolute SD for real user SID");
+        assert!(unsafe { IsValidSecurityDescriptor(absolute.as_psd()) }.as_bool());
+    }
+
+    #[test]
     fn interrupted_paste_is_not_a_successful_short_read() {
         let stream: IStream = LazyFileStream::new(1, 0, 2, Arc::new(Interrupted(false))).into();
         let mut buf = [0u8; 2];
@@ -983,6 +1017,199 @@ mod tests {
             ReleaseStgMedium(&mut medium);
         }
     }
+}
+
+// ---------------- Host COM security (service LocalSystem -> interactive Explorer) ----------------
+
+fn build_host_com_sddl(user_sid: &str) -> String {
+    format!(
+        "O:{user_sid}G:{user_sid}D:(A;;0x3;;;{user_sid})(A;;0x3;;;SY)(A;;0x3;;;BA)(A;;0x3;;;IU)S:(ML;;NW;;;ME)"
+    )
+}
+
+/// Owns the absolute security descriptor and every buffer its sub-pointers reference, so all
+/// memory stays alive and unmoved for as long as `CoInitializeSecurity` may read it.
+struct AbsoluteSd {
+    descriptor: Vec<u64>,
+    _dacl: Vec<u64>,
+    _sacl: Vec<u64>,
+    _owner: Vec<u64>,
+    _group: Vec<u64>,
+}
+
+impl AbsoluteSd {
+    fn as_psd(&self) -> PSECURITY_DESCRIPTOR {
+        PSECURITY_DESCRIPTOR(self.descriptor.as_ptr() as *mut c_void)
+    }
+}
+
+fn aligned_words(bytes: u32) -> usize {
+    ((bytes as usize) + 7) / 8
+}
+
+fn build_absolute_sd_from_sddl(sddl: &str) -> Result<AbsoluteSd> {
+    let wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut relative = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(wide.as_ptr()),
+            SDDL_REVISION_1,
+            &mut relative,
+            None,
+        )
+        .context("ConvertStringSecurityDescriptorToSecurityDescriptorW failed")?;
+    }
+    let result = (|| -> Result<AbsoluteSd> {
+        let mut abs_size = 0u32;
+        let mut dacl_size = 0u32;
+        let mut sacl_size = 0u32;
+        let mut owner_size = 0u32;
+        let mut group_size = 0u32;
+        unsafe {
+            // First call discovers the required sizes for each absolute-SD buffer.
+            let _ = MakeAbsoluteSD(
+                relative,
+                None,
+                &mut abs_size,
+                None,
+                &mut dacl_size,
+                None,
+                &mut sacl_size,
+                None,
+                &mut owner_size,
+                None,
+                &mut group_size,
+            );
+        }
+        if abs_size == 0 {
+            bail!("MakeAbsoluteSD did not report an absolute security descriptor size");
+        }
+        let mut descriptor = vec![0u64; aligned_words(abs_size)];
+        let mut dacl = vec![0u64; aligned_words(dacl_size)];
+        let mut sacl = vec![0u64; aligned_words(sacl_size)];
+        let mut owner = vec![0u64; aligned_words(owner_size)];
+        let mut group = vec![0u64; aligned_words(group_size)];
+
+        let mut abs_cap = abs_size;
+        let mut dacl_cap = dacl_size;
+        let mut sacl_cap = sacl_size;
+        let mut owner_cap = owner_size;
+        let mut group_cap = group_size;
+        let dacl_ptr = (dacl_cap > 0).then(|| dacl.as_mut_ptr().cast::<ACL>());
+        let sacl_ptr = (sacl_cap > 0).then(|| sacl.as_mut_ptr().cast::<ACL>());
+        let owner_ptr = (owner_cap > 0).then(|| PSID(owner.as_mut_ptr().cast()));
+        let group_ptr = (group_cap > 0).then(|| PSID(group.as_mut_ptr().cast()));
+        unsafe {
+            MakeAbsoluteSD(
+                relative,
+                Some(PSECURITY_DESCRIPTOR(descriptor.as_mut_ptr().cast())),
+                &mut abs_cap,
+                dacl_ptr,
+                &mut dacl_cap,
+                sacl_ptr,
+                &mut sacl_cap,
+                owner_ptr,
+                &mut owner_cap,
+                group_ptr,
+                &mut group_cap,
+            )
+            .context("MakeAbsoluteSD failed")?;
+        }
+        let absolute = AbsoluteSd {
+            descriptor,
+            _dacl: dacl,
+            _sacl: sacl,
+            _owner: owner,
+            _group: group,
+        };
+        if !unsafe { IsValidSecurityDescriptor(absolute.as_psd()) }.as_bool() {
+            bail!("IsValidSecurityDescriptor rejected the absolute security descriptor");
+        }
+        Ok(absolute)
+    })();
+    unsafe {
+        // ConvertStringSecurityDescriptorToSecurityDescriptorW allocates with LocalAlloc.
+        LocalFree(Some(HLOCAL(relative.0)));
+    }
+    result
+}
+
+fn current_process_user_sid() -> Result<String> {
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).context("OpenProcessToken failed")?;
+        let sid = (|| -> Result<String> {
+            let mut needed = 0u32;
+            let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+            if needed == 0 {
+                bail!("GetTokenInformation(TokenUser) returned an empty size");
+            }
+            let mut buf = vec![0u64; aligned_words(needed)];
+            GetTokenInformation(
+                token,
+                TokenUser,
+                Some(buf.as_mut_ptr().cast()),
+                needed,
+                &mut needed,
+            )
+            .context("GetTokenInformation(TokenUser) failed")?;
+            let token_user = std::ptr::read_unaligned(buf.as_ptr() as *const TOKEN_USER);
+            let mut raw = PWSTR::null();
+            ConvertSidToStringSidW(token_user.User.Sid, &mut raw).context("ConvertSidToStringSidW failed")?;
+            let text = raw
+                .to_string()
+                .map_err(|_| anyhow!("ConvertSidToStringSidW returned invalid UTF-16"));
+            LocalFree(Some(HLOCAL(raw.0.cast())));
+            text
+        })();
+        let _ = CloseHandle(token);
+        sid
+    }
+}
+
+static HOST_COM_SECURITY: OnceLock<()> = OnceLock::new();
+
+/// Configures COM security on the host process so an interactive Medium-Integrity process
+/// (Explorer) can call the `IDataObject`/`IStream` hosted by the SYSTEM service's clipboard.
+/// Safe to call before any COM/OLE/Media Foundation initialization; later calls are no-ops.
+pub fn init_host_com_security() {
+    let _ = HOST_COM_SECURITY.get_or_init(|| {
+        let user_sid = match current_process_user_sid() {
+            Ok(sid) => sid,
+            Err(e) => {
+                eprintln!("[clip] failed to query current user SID ({e}); falling back to SY for host COM security");
+                "SY".to_string()
+            }
+        };
+        let sddl = build_host_com_sddl(&user_sid);
+        let absolute = match build_absolute_sd_from_sddl(&sddl) {
+            Ok(sd) => sd,
+            Err(e) => {
+                eprintln!("[clip] failed to build host COM security descriptor: {e}");
+                return;
+            }
+        };
+        let res = unsafe {
+            CoInitializeSecurity(
+                Some(absolute.as_psd()),
+                -1,
+                None,
+                None,
+                RPC_C_AUTHN_LEVEL_CONNECT,
+                RPC_C_IMP_LEVEL_IDENTIFY,
+                None,
+                EOAC_NONE,
+                None,
+            )
+        };
+        match res {
+            Ok(()) => eprintln!("[clip] host COM security initialized for user {user_sid}"),
+            Err(e) if e.code() == RPC_E_TOO_LATE => {
+                eprintln!("[clip] host COM security was already initialized (RPC_E_TOO_LATE)");
+            }
+            Err(e) => eprintln!("[clip] CoInitializeSecurity failed: {e}"),
+        }
+    });
 }
 
 // ---------------- Dedicated OLE STA clipboard host thread ----------------

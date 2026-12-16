@@ -3660,7 +3660,9 @@ pub fn run_unified_host_cli(args: &[String]) -> Result<()> {
         return win_service::run_service_dispatcher_mode(fwd, true);
     }
 
-    // `--mist-host-worker` (either service-managed or standalone)
+    // `--mist-host-worker` (either service-managed or standalone): set COM security before any
+    // COM/OLE/Media Foundation initialization in the host process.
+    crate::clip::win_ole::init_host_com_security();
     let service_managed = has("--service-managed");
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -3691,6 +3693,8 @@ pub fn run_legacy_host_cli(args: Vec<String>) -> Result<()> {
         return win_service::run_service_dispatcher(fwd);
     }
 
+    // Legacy standalone host: apply COM security before any COM/OLE/Media Foundation startup.
+    crate::clip::win_ole::init_host_com_security();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
