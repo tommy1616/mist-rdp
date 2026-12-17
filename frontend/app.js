@@ -45,7 +45,8 @@ const state = {
   isFullscreen: false,
   hudPinned: localStorage.getItem('mistrdp.hudPinned') === '1',
   hudHovering: false,
-  hudFocusInside: false
+  hudFocusInside: false,
+  autostartStatus: null
 };
 
 // Complete PS/2 Set-1 scancode map [scancode, extended]
@@ -433,6 +434,7 @@ async function loadWorkspace() {
   await initializeVaults(info.vault_status, profiles);
   state.workspaceLoaded = true;
   if (!state.updateUiReady) { state.updateUiReady = true; initUpdateUi(); }
+  await loadAutostartStatus();
   renderVaultGate();
   if (typeof refreshMistHostStatus === 'function') refreshMistHostStatus(true);
 }
@@ -1415,6 +1417,7 @@ function wireUiEvents() {
       state.activeGroup = null;
       state.inlineUnlockVault = null;
       renderVaultWorkspace();
+      if (el.dataset.nav === 'settings') loadAutostartStatus();
     };
   });
 
@@ -1474,8 +1477,14 @@ function wireUiEvents() {
       document.querySelectorAll('[data-settings-panel]').forEach((panel) => {
         panel.classList.toggle('hidden', panel.dataset.settingsPanel !== selected);
       });
+      if (selected === 'general') loadAutostartStatus();
     };
   });
+  if ($('toggleAutostart')) {
+    $('toggleAutostart').onclick = () => saveAutostartSettings({ enabled: !$('toggleAutostart').classList.contains('on') });
+    $('toggleAutostartMinimized').onclick = () => saveAutostartSettings({ start_minimized: !$('toggleAutostartMinimized').classList.contains('on') });
+    $('toggleCloseToTray').onclick = () => saveAutostartSettings({ close_to_tray: !$('toggleCloseToTray').classList.contains('on') });
+  }
   $('btnAddTab').onclick = () => {
     state.activeNav = 'hosts';
     state.activeVault = null;
@@ -2094,6 +2103,56 @@ window.addEventListener('i18n-changed', () => {
 });
 
 bootstrap().catch(error => notify(String(error),true));
+
+// ---- Autostart & tray (Settings → General) ----
+function renderAutostartStatus(status) {
+  const card = $('autostartCard');
+  if (!card || !status) return;
+  card.classList.toggle('hidden', !status.supported);
+  setSwitchState($('toggleAutostart'), Boolean(status.enabled));
+  setSwitchState($('toggleAutostartMinimized'), Boolean(status.start_minimized));
+  setSwitchState($('toggleCloseToTray'), Boolean(status.close_to_tray));
+  $('autostartNetWarn').classList.toggle('hidden', !status.network_drive_warning);
+}
+function autostartDraftFromUi() {
+  const base = state.autostartStatus || {};
+  return {
+    supported: base.supported ?? true,
+    enabled: $('toggleAutostart').classList.contains('on'),
+    start_minimized: $('toggleAutostartMinimized').classList.contains('on'),
+    close_to_tray: $('toggleCloseToTray').classList.contains('on'),
+    network_drive_warning: Boolean(base.network_drive_warning),
+    launch_path: base.launch_path || ''
+  };
+}
+async function loadAutostartStatus() {
+  if (!invoke || !$('autostartCard')) return;
+  try {
+    const status = await invoke('autostart_status');
+    state.autostartStatus = status;
+    renderAutostartStatus(status);
+  } catch (err) {
+    console.error('autostart_status failed', err);
+  }
+}
+async function saveAutostartSettings(next) {
+  if (!invoke || !$('autostartCard')) return;
+  const previous = state.autostartStatus || autostartDraftFromUi();
+  const draft = { ...autostartDraftFromUi(), ...(next || {}) };
+  renderAutostartStatus(draft);
+  try {
+    const status = await invoke('autostart_set', {
+      enabled: Boolean(draft.enabled),
+      startMinimized: Boolean(draft.start_minimized),
+      closeToTray: Boolean(draft.close_to_tray)
+    });
+    state.autostartStatus = status;
+    renderAutostartStatus(status);
+  } catch (err) {
+    renderAutostartStatus(previous);
+    notify(String(err), true);
+  }
+}
 
 // ---- Self-update (GitHub Releases) ----
 const AUTO_UPDATE_KEY = 'mistrdp.autoUpdateCheck';

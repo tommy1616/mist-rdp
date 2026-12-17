@@ -247,6 +247,13 @@
               <div class="settings-card">
                 <div class="field"><label data-i18n="language" for="settingsLang">語言</label><select id="settingsLang"><option value="zh-TW">繁體中文</option><option value="en">English</option></select></div>
               </div>
+              <div class="settings-card" id="autostartCard">
+                <strong data-i18n="autostartTitle">開機與系統匣</strong>
+                <div class="switch-row"><strong data-i18n="autostartEnable">開機自動啟動</strong><button type="button" class="toggle" id="toggleAutostart" role="switch" aria-checked="false" data-i18n-aria-label="autostartEnable"></button></div>
+                <div class="switch-row"><strong data-i18n="autostartMinimized">開機時隱藏在系統匣啟動</strong><button type="button" class="toggle on" id="toggleAutostartMinimized" role="switch" aria-checked="true" data-i18n-aria-label="autostartMinimized"></button></div>
+                <div class="switch-row"><strong data-i18n="closeToTray">關閉視窗時縮到系統匣常駐</strong><button type="button" class="toggle on" id="toggleCloseToTray" role="switch" aria-checked="true" data-i18n-aria-label="closeToTray"></button></div>
+                <p class="vault-caption hidden" id="autostartNetWarn" data-i18n="autostartNetworkDriveWarn">目前從網路磁碟執行，開機網路尚未掛載時可能無法自動啟動，建議將程式移至本機磁碟</p>
+              </div>
               <div class="settings-card" id="updateCard">
                 <strong data-i18n="appUpdate">軟體更新</strong>
                 <div class="muted" id="updateStatus">—</div>

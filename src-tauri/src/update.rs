@@ -327,7 +327,8 @@ fn apply(app: &AppHandle, downloaded: &Path, _dir: &Path) -> Result<()> {
             tracing::warn!(error = %e, "同步更新本機被控服務失敗，繼續啟動新版 MistRDP");
         }
     }
-    let mut child = match std::process::Command::new(&exe).spawn() {
+    // `--relaunch` tells the single-instance guard this is the freshly updated build taking over.
+    let mut child = match std::process::Command::new(&exe).arg("--relaunch").spawn() {
         Ok(c) => c,
         Err(e) => return Err(restore(format!("無法啟動新版本：{e}"))),
     };

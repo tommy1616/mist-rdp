@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app_security;
+mod autostart;
 mod dib;
 mod keyboard_hook;
 #[cfg(target_os = "macos")]
@@ -9,6 +10,7 @@ mod mist_bridge;
 mod profiles;
 mod rdp;
 mod relays;
+mod single_instance;
 mod sync;
 mod update;
 mod vault;
@@ -27,7 +29,10 @@ use crate::ws_stream::StreamHub;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use tauri::menu::{MenuBuilder, MenuItemBuilder};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, State, Window, WindowEvent};
 use uuid::Uuid;
 
@@ -40,6 +45,27 @@ pub(crate) struct AppState {
     kb_hook: Arc<KeyboardHookState>,
     ws_port: u16,
     ws_token: String,
+    autostart: Mutex<autostart::AutostartManager>,
+    quitting: Arc<AtomicBool>,
+}
+
+#[tauri::command]
+fn autostart_status(state: State<'_, AppState>) -> Result<autostart::AutostartStatus, String> {
+    let manager = state.autostart.lock().map_err(|e| e.to_string())?;
+    Ok(manager.status())
+}
+
+#[tauri::command]
+fn autostart_set(
+    state: State<'_, AppState>,
+    enabled: bool,
+    start_minimized: bool,
+    close_to_tray: bool,
+) -> Result<autostart::AutostartStatus, String> {
+    let mut manager = state.autostart.lock().map_err(|e| e.to_string())?;
+    manager
+        .set(enabled, start_minimized, close_to_tray)
+        .map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
@@ -997,6 +1023,23 @@ fn win_start_drag(window: Window) -> Result<(), String> {
     window.start_dragging().map_err(|e| e.to_string())
 }
 
+/// 在主執行緒把主視窗叫回前景（系統匣點擊、第二個實例喚醒）。
+fn show_main_window_now(app: &tauri::AppHandle) {
+    #[cfg(target_os = "macos")]
+    let _ = app.show();
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+    mist_bridge::sync_embedded_viewers_for_app(app);
+}
+
+fn show_main_window(app: &tauri::AppHandle) {
+    let app_for_main = app.clone();
+    let _ = app.run_on_main_thread(move || show_main_window_now(&app_for_main));
+}
+
 fn runtime_log_path() -> PathBuf {
     #[cfg(target_os = "macos")]
     {
@@ -1117,6 +1160,23 @@ fn main() {
     init_tracing_logger();
     update::cleanup_after_update();
 
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let is_autostart = args.iter().any(|a| a == "--autostart");
+    let is_relaunch = args.iter().any(|a| a == "--relaunch");
+    // 防重複雙開必須在 Tokio／StreamHub／鍵盤 Hook 之前：第二個實例只叫醒主視窗就結束。
+    let instance_guard = Arc::new(match single_instance::acquire_or_notify(
+        &single_instance::default_app_data_dir(),
+        is_relaunch,
+    ) {
+        single_instance::AcquireResult::Primary(guard) => guard,
+        single_instance::AcquireResult::SecondaryNotified => std::process::exit(0),
+    });
+    let quitting = Arc::new(AtomicBool::new(false));
+    let quitting_for_events = quitting.clone();
+    let quitting_for_tray = quitting.clone();
+    let guard_for_setup = instance_guard.clone();
+    let guard_for_exit = instance_guard.clone();
+
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     let rt_handle = rt.handle().clone();
     let hub = rt
@@ -1143,6 +1203,31 @@ fn main() {
     tauri::Builder::default()
         .device_event_filter(tauri::DeviceEventFilter::Always)
         .on_window_event(move |window, event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
+                if window.label() != "main" {
+                    return;
+                }
+                let Some(state) = window.app_handle().try_state::<AppState>() else {
+                    return;
+                };
+                if state.quitting.load(Ordering::SeqCst) {
+                    return;
+                }
+                let close_to_tray = state
+                    .autostart
+                    .lock()
+                    .map(|manager| manager.prefs().close_to_tray)
+                    .unwrap_or(true);
+                if close_to_tray {
+                    // 自訂標題列的 win_close 與系統 X 都走這裡：縮到系統匣，不結束程式。
+                    api.prevent_close();
+                    let _ = window.hide();
+                    mist_bridge::sync_embedded_viewers_for_window(window);
+                } else {
+                    state.quitting.store(true, Ordering::SeqCst);
+                    window.app_handle().exit(0);
+                }
+            }
             WindowEvent::Focused(focused) => {
                 kb_hook_for_events.set_focused(*focused);
                 if !*focused {
@@ -1177,7 +1262,57 @@ fn main() {
                 .unwrap_or_else(|_| std::env::temp_dir().join("MistRDP"));
             let profiles = WebDavProfiles::new(&fallback_dir)?;
             let security = app_security::AppSecurity::load(fallback_dir.join("app-security.json"))?;
+            // 開機與系統匣偏好（本地檔，解鎖前就要能讀）；可攜版換路徑後靜默更新註冊路徑。
+            let autostart = match autostart::AutostartManager::load(&fallback_dir) {
+                Ok(manager) => manager,
+                Err(error) => {
+                    tracing::warn!(%error, "無法讀取開機啟動偏好，已套用預設值");
+                    autostart::AutostartManager::with_defaults(&fallback_dir)
+                }
+            };
+            autostart.refresh_registered_path_if_enabled();
             let vault = VaultManager::new(fallback_dir);
+
+            // 第二個實例送來喚醒請求時，把背景的主視窗叫回前景。
+            {
+                let app_for_wake = app.handle().clone();
+                guard_for_setup.set_on_wake(Arc::new(move || show_main_window(&app_for_wake)));
+            }
+
+            // 系統匣：左鍵或「顯示 MistRDP」叫回視窗；「結束 MistRDP」才是真正退出。
+            {
+                let tray_show = MenuItemBuilder::with_id("tray_show", "顯示 MistRDP").build(app)?;
+                let tray_quit = MenuItemBuilder::with_id("tray_quit", "結束 MistRDP").build(app)?;
+                let tray_menu = MenuBuilder::new(app)
+                    .items(&[&tray_show, &tray_quit])
+                    .build()?;
+                let mut tray = TrayIconBuilder::with_id("mistrdp-tray")
+                    .tooltip("MistRDP")
+                    .menu(&tray_menu)
+                    .show_menu_on_left_click(false)
+                    .on_menu_event(move |app_handle, event| match event.id.as_ref() {
+                        "tray_show" => show_main_window(app_handle),
+                        "tray_quit" => {
+                            quitting_for_tray.store(true, Ordering::SeqCst);
+                            app_handle.exit(0);
+                        }
+                        _ => {}
+                    })
+                    .on_tray_icon_event(|tray_icon, event| {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = event
+                        {
+                            show_main_window(tray_icon.app_handle());
+                        }
+                    });
+                if let Some(icon) = app.default_window_icon().cloned() {
+                    tray = tray.icon(icon);
+                }
+                tray.build(app)?;
+            }
 
             #[cfg(windows)]
             if let Some(win) = app.get_webview_window("main") {
@@ -1239,6 +1374,7 @@ fn main() {
 
             std::mem::forget(rt);
 
+            let start_minimized = autostart.prefs().start_minimized;
             app.manage(AppState {
                 security: Mutex::new(security),
                 vault: Mutex::new(vault),
@@ -1248,8 +1384,14 @@ fn main() {
                 kb_hook,
                 ws_port,
                 ws_token,
+                autostart: Mutex::new(autostart),
+                quitting: quitting_for_events,
             });
             relays::initialize(app.handle().clone());
+            // 開機帶 --autostart 且偏好隱藏啟動時留在系統匣（不閃視窗）；其他情況立刻顯示。
+            if !(is_autostart && start_minimized) {
+                show_main_window_now(app.handle());
+            }
             Ok(())
         })
         .invoke_handler({
@@ -1260,6 +1402,8 @@ fn main() {
             app_lock,
             app_unlock,
             get_bootstrap_info,
+            autostart_status,
+            autostart_set,
             update_check,
             update_install,
             get_default_share_folders,
@@ -1342,9 +1486,21 @@ fn main() {
         })
         .build(tauri::generate_context!())
         .expect("error while building MistRDP")
-        .run(|_app, event| {
+        .run(move |app, event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen {
+                has_visible_windows: false,
+                ..
+            } = event
+            {
+                show_main_window_now(app);
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = app;
             if let tauri::RunEvent::Exit = event {
                 mist_bridge::cleanup_active_viewers();
+                // 只有還是自己寫入的 instance.json 才會被刪除（更新接管後的新實例不受影響）。
+                guard_for_exit.cleanup();
             }
         });
 }
