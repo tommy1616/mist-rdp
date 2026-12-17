@@ -1,0 +1,70 @@
+;
+; MistVdd.inf — MistStream Virtual Display Driver (UMDF 2.27 + IddCx 1.4)
+; License: MIT
+;
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = Display
+ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
+ClassVer    = 2.0
+Provider    = %ManufacturerName%
+CatalogFile = MistVdd.cat
+DriverVer   = 12/17/2026,1.0.6.0
+PnpLockdown = 1
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTamd64.10.0...18362
+
+[Standard.NTamd64.10.0...18362]
+%DeviceName% = MistVdd_Install, Root\MistVdd
+
+[SourceDisksFiles]
+MistVdd.dll = 1
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[DestinationDirs]
+UMDriverCopy = 13
+
+[UMDriverCopy]
+MistVdd.dll,,,0x100
+
+; =================== MistVdd Device ===================
+
+[MistVdd_Install.NT]
+CopyFiles = UMDriverCopy
+Include   = wudfrd.inf
+Needs     = WUDFRD.NT
+
+[MistVdd_Install.NT.HW]
+AddReg  = MistVdd_HW_AddReg
+Include = wudfrd.inf
+Needs   = WUDFRD.NT.HW
+
+[MistVdd_HW_AddReg]
+HKR,,"UpperFilters",0x00010008,"IndirectKmd"
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;WD)"
+HKR,"WUDF","DeviceGroupId",0x00000000,"MistVddGroup"
+
+[MistVdd_Install.NT.Services]
+Include = wudfrd.inf
+Needs   = WUDFRD.NT.Services
+
+[MistVdd_Install.NT.Wdf]
+UmdfService                = MistVdd,MistVdd_Service_Install
+UmdfServiceOrder           = MistVdd
+UmdfKernelModeClientPolicy = AllowKernelModeClients
+UmdfHostProcessSharing     = ProcessSharingDisabled
+UmdfImpersonationLevel     = Identification
+
+[MistVdd_Service_Install]
+UmdfLibraryVersion = 2.27.0
+ServiceBinary      = %13%\MistVdd.dll
+UmdfExtensions     = IddCx0104
+
+[Strings]
+ManufacturerName = "MistStream"
+DiskName         = "MistStream Virtual Display Driver Installation Disk"
+DeviceName       = "MistStream Virtual Display Adapter"

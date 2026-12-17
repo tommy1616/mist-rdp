@@ -18,6 +18,7 @@ const mistState = {
   relayProbe: null,
   relayUpdates: 0,
   hostRefresh: 0,
+  vddAutoUpgradeAttempted: false,
   activeAuth: null,
 };
 
@@ -828,6 +829,31 @@ function renderMistHostCard() {
     pwdTag.classList.toggle('accent', Boolean(st.has_password));
   }
 
+  const vddTag = $('mistHostVddTag');
+  const btnVdd = $('btnMistVddInstall');
+  const bundledVdd = st.vdd_bundled_version || '';
+  if (vddTag) {
+    vddTag.classList.remove('hidden');
+    if (st.vdd_device_disabled) {
+      vddTag.textContent = tr('mistVddStatusDisabled');
+      vddTag.classList.remove('accent');
+    } else if (st.vdd_needs_upgrade) {
+      vddTag.textContent = tr('mistVddStatusNeedsUpgrade', { version: bundledVdd });
+      vddTag.classList.remove('accent');
+    } else if (st.vdd_installed) {
+      vddTag.textContent = tr('mistVddStatusOk', { version: st.vdd_version || bundledVdd });
+      vddTag.classList.add('accent');
+    } else {
+      vddTag.textContent = tr('mistVddStatusNotInstalled');
+      vddTag.classList.remove('accent');
+    }
+  }
+  if (btnVdd) {
+    const showVddBtn = Boolean(!st.vdd_device_disabled && (st.vdd_needs_upgrade || !st.vdd_installed));
+    btnVdd.classList.toggle('hidden', !showVddBtn);
+    btnVdd.textContent = st.vdd_needs_upgrade ? tr('mistVddUpgrade') : tr('mistVddInstall');
+  }
+
   const viewerBanner = $('mistActiveViewerBanner');
   if (viewerBanner) {
     if (st.active_viewer) {
@@ -843,9 +869,43 @@ function renderMistHostCard() {
     }
   }
 
-  for (const id of ['btnMistSvcInstall', 'btnMistSvcStart', 'btnMistSvcStop', 'mistHostPolicy', 'btnMistHostSettings']) {
+  for (const id of ['btnMistSvcInstall', 'btnMistSvcStart', 'btnMistSvcStop', 'btnMistVddInstall', 'mistHostPolicy', 'btnMistHostSettings']) {
     const el = $(id);
     if (el) el.disabled = mistState.hostBusy;
+  }
+}
+
+function maybeAutoUpgradeMistVdd(status) {
+  if (!status?.supported || !status.vdd_needs_upgrade || !status.window_visible) return;
+  if (mistState.vddAutoUpgradeAttempted || mistState.hostBusy || appGate.locked || state.gateVisible) return;
+  mistState.vddAutoUpgradeAttempted = true;
+  runMistVddInstall(true);
+}
+
+async function runMistVddInstall(isAuto = false) {
+  if (!invoke || mistState.hostBusy) return;
+  const targetVersion = mistState.hostStatus?.vdd_bundled_version || '';
+  if (isAuto && targetVersion) {
+    notify(tr('mistVddAutoUpgrading', { version: targetVersion }));
+  }
+  mistState.hostRefresh += 1;
+  mistState.hostBusy = true;
+  renderMistHostCard();
+  try {
+    mistState.hostStatus = await invoke('mist_vdd_install');
+    renderMistHostCard();
+    const st = mistState.hostStatus;
+    if (st?.vdd_installed && !st?.vdd_needs_upgrade) {
+      const installedVer = st.vdd_version || st.vdd_bundled_version || targetVersion;
+      notify(tr('mistVddInstalled', { version: installedVer }));
+    } else {
+      notify(tr('mistVddInstallPending'), true);
+    }
+  } catch (err) {
+    notify(String(err), true);
+  } finally {
+    mistState.hostBusy = false;
+    renderMistHostCard();
   }
 }
 
@@ -857,6 +917,7 @@ async function refreshMistHostStatus(silent = true) {
     if (generation === mistState.hostRefresh) {
       mistState.hostStatus = status;
       renderMistHostCard();
+      maybeAutoUpgradeMistVdd(status);
     }
   } catch (err) {
     if (!silent) notify(String(err), true);
@@ -1019,7 +1080,17 @@ function wireMistUi() {
   $('btnMistSvcInstall')?.addEventListener('click', () => runMistHostAction('install'));
   $('btnMistSvcStart')?.addEventListener('click', () => runMistHostAction('start'));
   $('btnMistSvcStop')?.addEventListener('click', () => runMistHostAction('stop'));
+  $('btnMistVddInstall')?.addEventListener('click', () => runMistVddInstall(false));
   $('btnMistHostSettings')?.addEventListener('click', openMistHostSettingsDialog);
+  const recheckVddOnShow = () => {
+    if (!mistState.vddAutoUpgradeAttempted && state.platform === 'windows') {
+      refreshMistHostStatus(true);
+    }
+  };
+  window.addEventListener('focus', recheckVddOnShow);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') recheckVddOnShow();
+  });
 
   const dlg = $('mistHostDialog');
   if (dlg) {

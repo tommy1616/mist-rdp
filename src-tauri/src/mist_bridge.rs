@@ -402,6 +402,19 @@ pub fn try_dispatch_cli() -> Option<i32> {
             });
         }
 
+        if has("--mist-vdd-install") {
+            clear_elevated_action_error();
+            return Some(match mist_stream::vdd::install_bundled_driver() {
+                Ok(_) => 0,
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    write_elevated_action_error(&msg);
+                    eprintln!("[mist-vdd-install] {msg}");
+                    1
+                }
+            });
+        }
+
         if has("--mist-host-regen-id") {
             clear_elevated_action_error();
             return Some(match regenerate_device_id_direct() {
@@ -467,6 +480,12 @@ pub struct MistHostStatusDto {
     pub lan_addresses: Vec<std::net::SocketAddr>,
     pub id_in_use: bool,
     pub vdd_installed: bool,
+    pub vdd_device_present: bool,
+    pub vdd_device_disabled: bool,
+    pub vdd_version: Option<String>,
+    pub vdd_bundled_version: String,
+    pub vdd_needs_upgrade: bool,
+    pub window_visible: bool,
     pub status_fresh: bool,
     pub active_viewer: Option<ActiveViewerInfo>,
 }
@@ -543,16 +562,17 @@ fn collect_host_status() -> MistHostStatusDto {
         .filter(|_| status_fresh)
         .map(|st| (st.lan_listening, st.lan_addresses.clone()))
         .unwrap_or_default();
-    let (relay_online, id_in_use, active_viewer, vdd_installed, runtime_id, service_version) = match runtime {
+    let vdd_probe = mist_stream::vdd::probe_driver();
+    let vdd_installed = vdd_probe.interface_active;
+    let (relay_online, id_in_use, active_viewer, runtime_id, service_version) = match runtime {
         Some(st) if status_fresh => (
             st.relay_online,
             st.id_in_use,
             st.active_viewer,
-            st.vdd_installed,
             Some(st.device_id),
             st.host_version,
         ),
-        _ => (false, false, None, mist_stream::vdd::is_installed(), None, None),
+        _ => (false, false, None, None, None),
     };
 
     let device_id = if !cfg.device_id.is_empty() {
@@ -614,6 +634,12 @@ fn collect_host_status() -> MistHostStatusDto {
         lan_addresses,
         id_in_use,
         vdd_installed,
+        vdd_device_present: vdd_probe.device_present,
+        vdd_device_disabled: vdd_probe.device_disabled,
+        vdd_version: vdd_probe.installed_version,
+        vdd_bundled_version: vdd_probe.bundled_version.to_string(),
+        vdd_needs_upgrade: vdd_probe.needs_upgrade,
+        window_visible: false,
         status_fresh,
         active_viewer,
     }
@@ -645,6 +671,12 @@ fn collect_host_status() -> MistHostStatusDto {
         lan_addresses: Vec::new(),
         id_in_use: false,
         vdd_installed: false,
+        vdd_device_present: false,
+        vdd_device_disabled: false,
+        vdd_version: None,
+        vdd_bundled_version: String::new(),
+        vdd_needs_upgrade: false,
+        window_visible: false,
         status_fresh: false,
         active_viewer: None,
     }
@@ -726,9 +758,18 @@ pub(crate) fn private_pending_config_path() -> Result<std::path::PathBuf, String
     Ok(dir.join(format!("pending-cfg-{}.json", Uuid::new_v4())))
 }
 
+fn collect_host_status_for_app(app: &AppHandle) -> MistHostStatusDto {
+    let mut dto = collect_host_status();
+    dto.window_visible = app
+        .get_webview_window("main")
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(false);
+    dto
+}
+
 #[tauri::command]
-pub fn mist_host_status() -> Result<MistHostStatusDto, String> {
-    Ok(collect_host_status())
+pub fn mist_host_status(app: AppHandle) -> Result<MistHostStatusDto, String> {
+    Ok(collect_host_status_for_app(&app))
 }
 
 #[tauri::command]
@@ -839,16 +880,16 @@ pub(crate) fn run_elevated_exe(exe: &std::path::Path, param: &str) -> Result<(),
         let _ = CloseHandle(sei.hProcess);
 
         if wait != WAIT_OBJECT_0 {
-            return Err("等候被控服務操作逾時".into());
+            return Err("等候系統管理員操作逾時".into());
         }
         if exit_code != 0 {
             if let Ok(detail) = std::fs::read_to_string(&err_file) {
                 let d = detail.trim();
                 if !d.is_empty() {
-                    return Err(format!("被控服務操作失敗：{d}"));
+                    return Err(format!("系統管理員操作失敗：{d}"));
                 }
             }
-            return Err(format!("被控服務操作失敗（結束碼 {exit_code}）"));
+            return Err(format!("系統管理員操作失敗（結束碼 {exit_code}）"));
         }
     }
     Ok(())
@@ -894,6 +935,25 @@ pub async fn mist_host_regenerate_id() -> Result<MistHostStatusDto, String> {
 
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         Ok(collect_host_status())
+    }
+}
+
+#[tauri::command]
+pub async fn mist_vdd_install(app: AppHandle) -> Result<MistHostStatusDto, String> {
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        return Err("MistVDD 虛擬顯示卡驅動僅支援 Windows".into());
+    }
+
+    #[cfg(windows)]
+    {
+        tokio::task::spawn_blocking(move || run_elevated_self("--mist-vdd-install"))
+            .await
+            .map_err(|e| format!("MistVDD 安裝背景任務異常：{e}"))??;
+
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        Ok(collect_host_status_for_app(&app))
     }
 }
 

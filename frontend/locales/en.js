@@ -333,5 +333,14 @@ window.I18N['en'] = {
   "relayListEmpty": "No relays configured. Connect directly over LAN.",
   "mistPrivacyDisplayUnavailable": "MistVDD could not isolate the physical displays. The connection was stopped",
   "mistPrivacyNeedsVdd": "Enable MistVDD to turn off the physical displays",
+  "mistVddInstall": "Install MistVDD",
+  "mistVddUpgrade": "Upgrade MistVDD",
+  "mistVddStatusOk": "MistVDD v{version}",
+  "mistVddStatusNeedsUpgrade": "MistVDD update v{version}",
+  "mistVddStatusNotInstalled": "MistVDD not installed",
+  "mistVddStatusDisabled": "MistVDD disabled in Device Manager",
+  "mistVddAutoUpgrading": "Outdated MistVDD detected. Requesting administrator access to upgrade to v{version}…",
+  "mistVddInstalled": "MistVDD driver ready (v{version})",
+  "mistVddInstallPending": "MistVDD driver installed. Restart Windows or check Device Manager to finish activating it",
   "noRecentSessions": "No recent connections"
 };

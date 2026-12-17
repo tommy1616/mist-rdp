@@ -1460,6 +1460,7 @@ fn main() {
             mist_bridge::mist_host_save_config,
             mist_bridge::mist_host_regenerate_id,
             mist_bridge::mist_host_service_action,
+            mist_bridge::mist_vdd_install,
             mist_bridge::mist_connect,
             mist_bridge::mist_auth_submit_password,
             mist_bridge::mist_auth_cancel,

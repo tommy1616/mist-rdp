@@ -333,5 +333,14 @@ window.I18N['zh-TW'] = {
   "relayListEmpty": "沒有中繼，連線會走直連",
   "mistPrivacyDisplayUnavailable": "MistVDD 無法隔離實體螢幕，連線已停止",
   "mistPrivacyNeedsVdd": "關閉實體螢幕需要啟用 MistVDD",
+  "mistVddInstall": "安裝 MistVDD",
+  "mistVddUpgrade": "升級 MistVDD",
+  "mistVddStatusOk": "MistVDD v{version}",
+  "mistVddStatusNeedsUpgrade": "MistVDD 需升級至 v{version}",
+  "mistVddStatusNotInstalled": "未安裝 MistVDD",
+  "mistVddStatusDisabled": "MistVDD 已在裝置管理員停用",
+  "mistVddAutoUpgrading": "偵測到舊版 MistVDD，正在請求系統管理員權限升級至 v{version}…",
+  "mistVddInstalled": "MistVDD 驅動已就緒（v{version}）",
+  "mistVddInstallPending": "MistVDD 驅動已寫入，請重新啟動電腦或檢查裝置管理員狀態",
   "noRecentSessions": "尚無最近連線紀錄"
 };

@@ -21,6 +21,7 @@ pub struct Capture {
     pub width: u32,
     pub height: u32,
     pub adapter_name: String,
+    pub adapter_luid: (u32, i32),
     pub output_name: String,
     /// Virtual desktop coordinates `(left, top, right, bottom)` of the captured monitor.
     pub desktop_rect: (i32, i32, i32, i32),
@@ -62,6 +63,94 @@ pub fn create_bgra_texture(device: &ID3D11Device, width: u32, height: u32) -> Re
         device.CreateTexture2D(&desc, None, Some(&mut t))?;
         t.context("texture")
     }
+}
+
+/// Create a CPU-readable staging BGRA32 D3D11 texture for cross-GPU frame transfer (e.g. iGPU -> dGPU NVENC).
+pub fn create_staging_bgra_texture(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+) -> Result<ID3D11Texture2D> {
+    unsafe {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut t = None;
+        device.CreateTexture2D(&desc, None, Some(&mut t))?;
+        t.context("staging bgra texture")
+    }
+}
+
+pub struct NvidiaEncodeDevice {
+    pub device: ID3D11Device,
+    pub ctx: ID3D11DeviceContext,
+    pub adapter_name: String,
+    pub adapter_luid: (u32, i32),
+}
+
+/// Locate the highest-VRAM hardware NVIDIA GPU (VendorId 0x10DE) and create a D3D11 device on it
+/// so NVENC can encode frames captured from another adapter (such as an iGPU on hybrid laptops).
+pub fn create_nvidia_encode_device() -> Result<Option<NvidiaEncodeDevice>> {
+    unsafe {
+        let f: IDXGIFactory1 = CreateDXGIFactory1()?;
+        let mut best: Option<(IDXGIAdapter1, String, (u32, i32), usize)> = None;
+        let mut i = 0;
+        while let Ok(a) = f.EnumAdapters1(i) {
+            i += 1;
+            let Ok(desc) = a.GetDesc1() else {
+                continue;
+            };
+            if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                continue;
+            }
+            if desc.VendorId != 0x10DE {
+                continue;
+            }
+            let vram = desc.DedicatedVideoMemory;
+            let luid = (desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart);
+            let replace = best.as_ref().is_none_or(|(_, _, _, prev_vram)| vram > *prev_vram);
+            if replace {
+                best = Some((a, wide(&desc.Description), luid, vram));
+            }
+        }
+        let Some((adapter, adapter_name, adapter_luid, _)) = best else {
+            return Ok(None);
+        };
+        let mut device = None;
+        let mut ctx = None;
+        D3D11CreateDevice(
+            &adapter,
+            D3D_DRIVER_TYPE_UNKNOWN,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            Some(&[D3D_FEATURE_LEVEL_11_0]),
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut ctx),
+        )?;
+        let device = device.context("no nvidia d3d11 device")?;
+        let ctx = ctx.context("no nvidia d3d11 ctx")?;
+        Ok(Some(NvidiaEncodeDevice {
+            device,
+            ctx,
+            adapter_name,
+            adapter_luid,
+        }))
+    }
+}
+
+pub(crate) fn rect_contains_origin(rect: (i32, i32, i32, i32)) -> bool {
+    rect.0 <= 0 && rect.2 > 0 && rect.1 <= 0 && rect.3 > 0
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -153,12 +242,15 @@ impl Capture {
     pub fn new_for_device(device_name: Option<&str>, adapter_hint: Option<&str>) -> Result<Self> {
         unsafe {
             let f: IDXGIFactory1 = CreateDXGIFactory1()?;
-            let mut chosen: Option<(IDXGIAdapter1, String, IDXGIOutput, String, (i32, i32, i32, i32))> = None;
+            let mut chosen: Option<(IDXGIAdapter1, String, (u32, i32), IDXGIOutput, String, (i32, i32, i32, i32))> = None;
+            let mut fallback: Option<(IDXGIAdapter1, String, (u32, i32), IDXGIOutput, String, (i32, i32, i32, i32))> = None;
 
             let mut i = 0;
             'adapters: while let Ok(a) = f.EnumAdapters1(i) {
                 i += 1;
-                let adapter_name = wide(&a.GetDesc1()?.Description);
+                let adesc = a.GetDesc1()?;
+                let adapter_name = wide(&adesc.Description);
+                let adapter_luid = (adesc.AdapterLuid.LowPart, adesc.AdapterLuid.HighPart);
                 if device_name.is_none()
                     && !adapter_hint.map_or(true, |h| adapter_name.to_lowercase().contains(&h.to_lowercase()))
                 {
@@ -178,17 +270,19 @@ impl Capture {
 
                     if let Some(want) = device_name {
                         if out_name.eq_ignore_ascii_case(want) {
-                            chosen = Some((a, adapter_name, output, out_name, rect));
+                            chosen = Some((a, adapter_name, adapter_luid, output, out_name, rect));
                             break 'adapters;
                         }
-                    } else {
-                        chosen = Some((a, adapter_name, output, out_name, rect));
+                    } else if rect_contains_origin(rect) {
+                        chosen = Some((a, adapter_name, adapter_luid, output, out_name, rect));
                         break 'adapters;
+                    } else if fallback.is_none() {
+                        fallback = Some((a.clone(), adapter_name.clone(), adapter_luid, output, out_name, rect));
                     }
                 }
             }
 
-            let (adapter, adapter_name, output, output_name, desktop_rect) = match chosen {
+            let (adapter, adapter_name, adapter_luid, output, output_name, desktop_rect) = match chosen.or(fallback) {
                 Some(c) => c,
                 None => {
                     if let Some(want) = device_name {
@@ -226,6 +320,7 @@ impl Capture {
                 width: desc.ModeDesc.Width,
                 height: desc.ModeDesc.Height,
                 adapter_name,
+                adapter_luid,
                 output_name,
                 desktop_rect,
             })
@@ -489,5 +584,19 @@ impl Synthetic {
         unsafe {
             self.ctx.UpdateSubresource(&self.tex, 0, None, self.buf.as_ptr() as *const _, self.width * 4, 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rect_contains_origin_matches_primary_only() {
+        assert!(rect_contains_origin((0, 0, 1920, 1080)));
+        assert!(rect_contains_origin((-100, -100, 1820, 980)));
+        assert!(!rect_contains_origin((1920, 0, 3840, 1080)));
+        assert!(!rect_contains_origin((-1920, 0, 0, 1080)));
+        assert!(!rect_contains_origin((0, 1080, 1920, 2160)));
     }
 }

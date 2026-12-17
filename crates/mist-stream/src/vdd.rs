@@ -14,13 +14,21 @@
 
 use anyhow::{Context, Result, bail};
 use std::ffi::c_void;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
-    DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA,
-    SP_DEVICE_INTERFACE_DETAIL_DATA_W, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces,
-    SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
+    CM_DEVNODE_STATUS_FLAGS, CM_Get_DevNode_Status, CM_PROB, CM_PROB_DISABLED, CR_SUCCESS,
+    DICD_GENERATE_ID, DICS_FLAG_GLOBAL, DIF_REGISTERDEVICE, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT,
+    DIREG_DRV, DN_HAS_PROBLEM, SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
+    SP_DEVINFO_DATA, SPDRP_CONFIGFLAGS, SPDRP_HARDWAREID, SetupDiCallClassInstaller,
+    SetupDiCreateDeviceInfoList, SetupDiCreateDeviceInfoW, SetupDiDestroyDeviceInfoList,
+    SetupDiEnumDeviceInfo, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW,
+    SetupDiGetDeviceInterfaceDetailW, SetupDiGetDeviceRegistryPropertyW, SetupDiGetINFClassW,
+    SetupDiOpenDevRegKey, SetupDiSetDeviceRegistryPropertyW,
 };
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
@@ -30,7 +38,11 @@ use windows::Win32::Devices::Display::{
     SDC_USE_DATABASE_CURRENT, SDC_USE_SUPPLIED_DISPLAY_CONFIG, SetDisplayConfig,
 };
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE, POINTL, WIN32_ERROR,
+    CloseHandle, ERROR_SUCCESS, FreeLibrary, GetLastError, HANDLE, HMODULE, HWND,
+    INVALID_HANDLE_VALUE, POINTL, WIN32_ERROR,
+};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
 };
 use windows::Win32::Graphics::Gdi::{
     CDS_NORESET, CDS_SET_PRIMARY, CDS_TYPE, ChangeDisplaySettingsExW, DEVMODEW,
@@ -42,9 +54,27 @@ use windows::Win32::Storage::FileSystem::{
     FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::IO::DeviceIoControl;
-use windows::core::{GUID, PCWSTR};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
+use windows::Win32::System::Registry::{KEY_READ, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegQueryValueExW};
+use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+use windows::core::{BOOL, GUID, PCSTR, PCWSTR, w};
 
 use crate::host_log::{herr, hlog};
+
+pub const BUNDLED_VDD_VERSION: &str = "1.0.6.0";
+
+const EMBEDDED_VDD_DLL: &[u8] = include_bytes!("../assets/mist-vdd/MistVdd.dll");
+const EMBEDDED_VDD_INF: &[u8] = include_bytes!("../assets/mist-vdd/MistVdd.inf");
+const EMBEDDED_VDD_CAT: &[u8] = include_bytes!("../assets/mist-vdd/MistVdd.cat");
+const EMBEDDED_VDD_CER: &[u8] = include_bytes!("../assets/mist-vdd/MistVdd.cer");
+
+const GUID_DEVCLASS_DISPLAY: GUID =
+    GUID::from_u128(0x4d36e968_e325_11ce_bfc1_08002be10318);
+const MIST_VDD_HARDWARE_ID: &str = "Root\\MistVdd";
+const INSTALLFLAG_FORCE: u32 = 0x0000_0001;
+const CONFIGFLAG_DISABLED: u32 = 0x0000_0001;
 
 const DISPLAYCONFIG_PATH_ACTIVE: u32 = 0x0000_0001;
 const DISPLAYCONFIG_PATH_MODE_IDX_INVALID: u32 = 0xFFFF_FFFF;
@@ -71,6 +101,7 @@ pub const IOCTL_MIST_VDD_REMOVE_ALL: u32 =
 
 pub const MIST_VDD_ABI_VERSION: u32 = 1;
 pub const MIST_VDD_FLAG_ENABLE: u32 = 1 << 0;
+pub const MIST_VDD_FLAG_SET_RENDER_ADAPTER: u32 = 1 << 1;
 
 #[repr(C, packed)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -80,7 +111,7 @@ pub struct MistVddDisplayReq {
     pub refresh_hz: u32,
     pub flags: u32,
     pub reserved0: u32,
-    pub reserved1: u32,
+    pub reserved1: i32,
 }
 
 #[repr(C, packed)]
@@ -194,6 +225,503 @@ pub fn is_installed() -> bool {
     find_device_path().is_some()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VddDriverProbe {
+    pub device_present: bool,
+    pub device_disabled: bool,
+    pub interface_active: bool,
+    pub installed_version: Option<String>,
+    pub bundled_version: &'static str,
+    pub needs_upgrade: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VddInstallOutcome {
+    pub installed_version: Option<String>,
+    pub interface_active: bool,
+    pub reboot_required: bool,
+}
+
+pub fn parse_driver_version(version: &str) -> Option<[u32; 4]> {
+    let trimmed = version.trim().trim_start_matches(['v', 'V']);
+    let mut parts = [0u32; 4];
+    let mut count = 0usize;
+    for seg in trimmed.split('.') {
+        if count >= 4 || seg.is_empty() {
+            return None;
+        }
+        parts[count] = seg.parse::<u32>().ok()?;
+        count += 1;
+    }
+    if count == 0 {
+        return None;
+    }
+    Some(parts)
+}
+
+pub fn is_version_older(installed: &str, target: &str) -> bool {
+    match (parse_driver_version(installed), parse_driver_version(target)) {
+        (Some(cur), Some(want)) => cur < want,
+        (None, Some(_)) => true,
+        _ => false,
+    }
+}
+
+pub fn parse_inf_driver_version(inf_text: &str) -> Option<String> {
+    for line in inf_text.lines() {
+        let code = line.split(';').next().unwrap_or("").trim();
+        let Some((lhs, rhs)) = code.split_once('=') else {
+            continue;
+        };
+        if lhs.trim().eq_ignore_ascii_case("DriverVer") {
+            let ver = rhs.split(',').nth(1)?.trim();
+            if parse_driver_version(ver).is_some() {
+                return Some(ver.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn compute_needs_upgrade(
+    device_present: bool,
+    device_disabled: bool,
+    interface_active: bool,
+    installed_version: Option<&str>,
+    bundled_version: &str,
+) -> bool {
+    if !device_present || device_disabled {
+        return false;
+    }
+    if !interface_active {
+        return true;
+    }
+    match installed_version {
+        Some(v) => is_version_older(v, bundled_version),
+        None => true,
+    }
+}
+
+fn is_device_disabled(
+    dev_info: windows::Win32::Devices::DeviceAndDriverInstallation::HDEVINFO,
+    dev_data: &SP_DEVINFO_DATA,
+) -> bool {
+    unsafe {
+        let mut status = CM_DEVNODE_STATUS_FLAGS(0);
+        let mut problem = CM_PROB(0);
+        if CM_Get_DevNode_Status(&mut status, &mut problem, dev_data.DevInst, 0) == CR_SUCCESS
+            && (status.0 & DN_HAS_PROBLEM.0) != 0
+            && problem == CM_PROB_DISABLED
+        {
+            return true;
+        }
+        let mut flags = 0u32;
+        let bytes = std::slice::from_raw_parts_mut(
+            &mut flags as *mut u32 as *mut u8,
+            std::mem::size_of::<u32>(),
+        );
+        if SetupDiGetDeviceRegistryPropertyW(
+            dev_info,
+            dev_data,
+            SPDRP_CONFIGFLAGS,
+            None,
+            Some(bytes),
+            None,
+        )
+        .is_ok()
+            && (flags & CONFIGFLAG_DISABLED) != 0
+        {
+            return true;
+        }
+        false
+    }
+}
+
+fn device_has_mist_vdd_hwid(
+    dev_info: windows::Win32::Devices::DeviceAndDriverInstallation::HDEVINFO,
+    dev_data: &SP_DEVINFO_DATA,
+) -> bool {
+    let mut buf = vec![0u16; 512];
+    let byte_len = (buf.len() * std::mem::size_of::<u16>()) as u32;
+    let ok = unsafe {
+        SetupDiGetDeviceRegistryPropertyW(
+            dev_info,
+            dev_data,
+            SPDRP_HARDWAREID,
+            None,
+            Some(std::slice::from_raw_parts_mut(
+                buf.as_mut_ptr() as *mut u8,
+                byte_len as usize,
+            )),
+            None,
+        )
+        .is_ok()
+    };
+    if !ok {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < buf.len() && buf[i] != 0 {
+        let start = i;
+        while i < buf.len() && buf[i] != 0 {
+            i += 1;
+        }
+        let s = String::from_utf16_lossy(&buf[start..i]);
+        if s.eq_ignore_ascii_case(MIST_VDD_HARDWARE_ID) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn read_device_driver_version(
+    dev_info: windows::Win32::Devices::DeviceAndDriverInstallation::HDEVINFO,
+    dev_data: &SP_DEVINFO_DATA,
+) -> Option<String> {
+    unsafe {
+        let hkey = SetupDiOpenDevRegKey(
+            dev_info,
+            dev_data,
+            DICS_FLAG_GLOBAL.0,
+            0,
+            DIREG_DRV,
+            KEY_READ.0,
+        )
+        .ok()?;
+        if hkey.is_invalid() {
+            return None;
+        }
+        let mut reg_type = REG_VALUE_TYPE(0);
+        let mut buf = [0u16; 128];
+        let mut cb = (buf.len() * std::mem::size_of::<u16>()) as u32;
+        let rc = RegQueryValueExW(
+            hkey,
+            w!("DriverVersion"),
+            None,
+            Some(&mut reg_type),
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut cb),
+        );
+        let _ = RegCloseKey(hkey);
+        if rc != ERROR_SUCCESS || reg_type != REG_SZ || cb < 2 {
+            return None;
+        }
+        let units = (cb as usize / 2).min(buf.len());
+        let len = buf[..units]
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(units);
+        let s = String::from_utf16_lossy(&buf[..len]).trim().to_string();
+        if s.is_empty() { None } else { Some(s) }
+    }
+}
+
+/// Probe the local Windows PnP display class for `Root\MistVdd`, its installed driver version,
+/// whether its UMDF device interface is online, and whether an upgrade to the bundled driver is needed.
+pub fn probe_driver() -> VddDriverProbe {
+    let interface_active = is_installed();
+    let mut device_present = false;
+    let mut all_present_disabled = true;
+    let mut lowest_version: Option<String> = None;
+    let mut missing_version = false;
+
+    unsafe {
+        if let Ok(dev_info) = SetupDiGetClassDevsW(
+            Some(&GUID_DEVCLASS_DISPLAY),
+            PCWSTR::null(),
+            None,
+            DIGCF_PRESENT,
+        ) {
+            if !dev_info.is_invalid() {
+                let mut dev_data = SP_DEVINFO_DATA {
+                    cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32,
+                    ..Default::default()
+                };
+                let mut idx = 0u32;
+                while SetupDiEnumDeviceInfo(dev_info, idx, &mut dev_data).is_ok() {
+                    idx += 1;
+                    if !device_has_mist_vdd_hwid(dev_info, &dev_data) {
+                        continue;
+                    }
+                    device_present = true;
+                    let disabled = is_device_disabled(dev_info, &dev_data);
+                    if !disabled {
+                        all_present_disabled = false;
+                    }
+                    if let Some(ver) = read_device_driver_version(dev_info, &dev_data) {
+                        let replace = match lowest_version.as_deref() {
+                            None => true,
+                            Some(prev) => is_version_older(&ver, prev),
+                        };
+                        if replace {
+                            lowest_version = Some(ver);
+                        }
+                    } else if !disabled {
+                        missing_version = true;
+                    }
+                }
+                let _ = SetupDiDestroyDeviceInfoList(dev_info);
+            }
+        }
+    }
+
+    if interface_active {
+        device_present = true;
+        all_present_disabled = false;
+    }
+
+    let device_disabled = device_present && all_present_disabled;
+    let effective_version = if missing_version {
+        None
+    } else {
+        lowest_version.as_deref()
+    };
+
+    let needs_upgrade = compute_needs_upgrade(
+        device_present,
+        device_disabled,
+        interface_active,
+        effective_version,
+        BUNDLED_VDD_VERSION,
+    );
+
+    VddDriverProbe {
+        device_present,
+        device_disabled,
+        interface_active,
+        installed_version: lowest_version,
+        bundled_version: BUNDLED_VDD_VERSION,
+        needs_upgrade,
+    }
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct LibGuard(HMODULE);
+
+impl Drop for LibGuard {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.0.is_invalid() {
+                let _ = FreeLibrary(self.0);
+            }
+        }
+    }
+}
+
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn system32_exe(name: &str) -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32").join(name)
+}
+
+fn trust_vdd_certificate(cer_path: &Path) -> Result<()> {
+    let certutil = system32_exe("certutil.exe");
+    for store in ["Root", "TrustedPublisher"] {
+        let output = Command::new(&certutil)
+            .args(["-addstore", "-f", store])
+            .arg(cer_path)
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .output()
+            .with_context(|| format!("無法執行 {} 匯入 MistVDD 憑證至 {store}", certutil.display()))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            bail!(
+                "匯入 MistVDD 憑證至 {store} 失敗（exit {:?}）：{} {}",
+                output.status.code(),
+                stdout.trim(),
+                stderr.trim()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn ensure_root_vdd_device_node(inf_wide: &[u16]) -> Result<()> {
+    if probe_driver().device_present {
+        return Ok(());
+    }
+    unsafe {
+        let mut class_guid = GUID_DEVCLASS_DISPLAY;
+        let mut class_name = [0u16; 64];
+        for (dst, src) in class_name
+            .iter_mut()
+            .zip("Display".encode_utf16().chain(std::iter::once(0)))
+        {
+            *dst = src;
+        }
+        let _ = SetupDiGetINFClassW(
+            PCWSTR(inf_wide.as_ptr()),
+            &mut class_guid,
+            &mut class_name,
+            None,
+        );
+
+        let dev_info = SetupDiCreateDeviceInfoList(Some(&class_guid), None)
+            .context("SetupDiCreateDeviceInfoList 失敗")?;
+        if dev_info.is_invalid() {
+            bail!("SetupDiCreateDeviceInfoList 回傳無效控制代碼");
+        }
+
+        let res = (|| -> Result<()> {
+            let mut dev_data = SP_DEVINFO_DATA {
+                cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32,
+                ..Default::default()
+            };
+            SetupDiCreateDeviceInfoW(
+                dev_info,
+                PCWSTR(class_name.as_ptr()),
+                &class_guid,
+                w!("MistStream Virtual Display Adapter"),
+                None,
+                DICD_GENERATE_ID,
+                Some(&mut dev_data),
+            )
+            .context("SetupDiCreateDeviceInfoW 失敗")?;
+
+            // Double-null-terminated REG_MULTI_SZ hardware ID ("Root\MistVdd\0\0")
+            let mut hwid_wide: Vec<u16> = MIST_VDD_HARDWARE_ID.encode_utf16().collect();
+            hwid_wide.push(0);
+            hwid_wide.push(0);
+            let hwid_bytes = std::slice::from_raw_parts(
+                hwid_wide.as_ptr() as *const u8,
+                hwid_wide.len() * std::mem::size_of::<u16>(),
+            );
+            SetupDiSetDeviceRegistryPropertyW(
+                dev_info,
+                &mut dev_data,
+                SPDRP_HARDWAREID,
+                Some(hwid_bytes),
+            )
+            .context("SetupDiSetDeviceRegistryPropertyW(HARDWAREID) 失敗")?;
+
+            SetupDiCallClassInstaller(DIF_REGISTERDEVICE, dev_info, Some(&mut dev_data))
+                .context("SetupDiCallClassInstaller(DIF_REGISTERDEVICE) 失敗")?;
+            Ok(())
+        })();
+
+        let _ = SetupDiDestroyDeviceInfoList(dev_info);
+        res
+    }
+}
+
+type UpdateDriverFn = unsafe extern "system" fn(
+    hwnd_parent: HWND,
+    hardware_id: PCWSTR,
+    full_inf_path: PCWSTR,
+    install_flags: u32,
+    b_reboot_required: *mut BOOL,
+) -> BOOL;
+
+fn update_driver_for_pnp(inf_wide: &[u16]) -> Result<bool> {
+    unsafe {
+        let lib = LoadLibraryExW(w!("newdev.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
+            .context("載入 System32\\newdev.dll 失敗")?;
+        let _lib_guard = LibGuard(lib);
+        let sym = GetProcAddress(lib, PCSTR(b"UpdateDriverForPlugAndPlayDevicesW\0".as_ptr()))
+            .context("找不到 UpdateDriverForPlugAndPlayDevicesW")?;
+        let update_fn: UpdateDriverFn = std::mem::transmute(sym);
+
+        let hwid = to_wide_null(MIST_VDD_HARDWARE_ID);
+        let mut reboot_required = BOOL(0);
+        let ok = update_fn(
+            HWND::default(),
+            PCWSTR(hwid.as_ptr()),
+            PCWSTR(inf_wide.as_ptr()),
+            INSTALLFLAG_FORCE,
+            &mut reboot_required,
+        );
+        if !ok.as_bool() {
+            let err = GetLastError();
+            bail!("UpdateDriverForPlugAndPlayDevicesW 失敗（錯誤碼 0x{:08X}）", err.0);
+        }
+        Ok(reboot_required.as_bool())
+    }
+}
+
+/// Install or upgrade the bundled MistVDD driver (must be called from an elevated process).
+pub fn install_bundled_driver() -> Result<VddInstallOutcome> {
+    // Stage under admin/SYSTEM-only ProgramData\MistStream rather than user-writable %TEMP%
+    // so an unprivileged process cannot swap MistVdd.cer or MistVdd.dll (TOCTOU LPE).
+    let base_dir = crate::host_config::data_dir();
+    crate::host_config::ensure_data_dir_secure(&base_dir);
+    let stage_dir = base_dir.join(format!(
+        "vdd-stage-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    ));
+    if let Ok(meta) = std::fs::symlink_metadata(&stage_dir) {
+        if meta.file_type().is_symlink() {
+            bail!("拒絕使用符號連結作為 MistVDD 暫存安裝目錄");
+        }
+        let _ = std::fs::remove_dir_all(&stage_dir);
+    }
+    std::fs::create_dir(&stage_dir).context("建立受保護的 MistVDD 暫存安裝目錄失敗")?;
+    let meta = std::fs::symlink_metadata(&stage_dir).context("無法驗證 MistVDD 暫存安裝目錄")?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        bail!("MistVDD 暫存安裝目錄類型異常");
+    }
+    let _cleanup = TempDirGuard(stage_dir.clone());
+
+    let dll_path = stage_dir.join("MistVdd.dll");
+    let inf_path = stage_dir.join("MistVdd.inf");
+    let cat_path = stage_dir.join("MistVdd.cat");
+    let cer_path = stage_dir.join("MistVdd.cer");
+
+    std::fs::write(&dll_path, EMBEDDED_VDD_DLL).context("寫入 MistVdd.dll 失敗")?;
+    std::fs::write(&inf_path, EMBEDDED_VDD_INF).context("寫入 MistVdd.inf 失敗")?;
+    std::fs::write(&cat_path, EMBEDDED_VDD_CAT).context("寫入 MistVdd.cat 失敗")?;
+    std::fs::write(&cer_path, EMBEDDED_VDD_CER).context("寫入 MistVdd.cer 失敗")?;
+
+    trust_vdd_certificate(&cer_path)?;
+
+    let full_inf = std::fs::canonicalize(&inf_path).unwrap_or(inf_path);
+    // Strip extended \\?\ prefix because SetupAPI/INF APIs reject it on some Windows builds.
+    let full_inf_str = full_inf.to_string_lossy();
+    let clean_inf_str = full_inf_str.strip_prefix(r"\\?\").unwrap_or(&full_inf_str);
+    let inf_wide = to_wide_null(clean_inf_str);
+
+    ensure_root_vdd_device_node(&inf_wide)?;
+    let reboot_required = update_driver_for_pnp(&inf_wide)?;
+
+    let mut final_probe = probe_driver();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while (!final_probe.interface_active || final_probe.needs_upgrade) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(150));
+        final_probe = probe_driver();
+    }
+
+    hlog!(
+        "MistVDD bundled driver install finished: version={:?}, active={}, reboot_required={}",
+        final_probe.installed_version,
+        final_probe.interface_active,
+        reboot_required
+    );
+
+    Ok(VddInstallOutcome {
+        installed_version: final_probe.installed_version,
+        interface_active: final_probe.interface_active,
+        reboot_required,
+    })
+}
+
 struct VddHandle(HANDLE);
 
 unsafe impl Send for VddHandle {}
@@ -238,16 +766,30 @@ impl VddHandle {
         Ok(status)
     }
 
-    fn set_display(&self, width: u32, height: u32, refresh_hz: u32) -> Result<MistVddStatus> {
+    fn set_display(
+        &self,
+        width: u32,
+        height: u32,
+        refresh_hz: u32,
+        preferred_render_luid: Option<(u32, i32)>,
+    ) -> Result<MistVddStatus> {
         let (w, h) = clamp_vdd_dims(width, height);
         let hz = refresh_hz.clamp(30, 240);
+        let (flags, reserved0, reserved1) = match preferred_render_luid {
+            Some((low, high)) => (
+                MIST_VDD_FLAG_ENABLE | MIST_VDD_FLAG_SET_RENDER_ADAPTER,
+                low,
+                high,
+            ),
+            None => (MIST_VDD_FLAG_ENABLE, 0, 0),
+        };
         let req = MistVddDisplayReq {
             width: w,
             height: h,
             refresh_hz: hz,
-            flags: MIST_VDD_FLAG_ENABLE,
-            reserved0: 0,
-            reserved1: 0,
+            flags,
+            reserved0,
+            reserved1,
         };
         let mut status = MistVddStatus::default();
         let mut bytes = 0u32;
@@ -563,16 +1105,63 @@ fn ensure_display_mode(device_name: &str, width: u32, height: u32, refresh_hz: u
     }
 }
 
+/// Detect the hardware GPU LUID currently driving the interactive desktop's primary display.
+/// Runs in the interactive Console Session (Session 1+), where `IDXGIAdapter::EnumOutputs` works:
+/// - Desktop with monitor on dGPU -> returns dGPU LUID (zero-copy NVENC)
+/// - Hybrid laptop with built-in screen on iGPU -> returns iGPU LUID (prevents WPF/D3D9Ex blanking)
+/// - Headless host (no attached displays) -> returns `None` so MistVDD uses OS/DWM default `{0, 0}`
+fn pick_primary_display_render_luid() -> Option<(u32, i32)> {
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let mut fallback_attached: Option<(u32, i32)> = None;
+        let mut i = 0u32;
+        while let Ok(adapter) = factory.EnumAdapters1(i) {
+            i += 1;
+            let Ok(desc) = adapter.GetDesc1() else {
+                continue;
+            };
+            if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                continue;
+            }
+            if desc.VendorId == 0x1414 && desc.DeviceId == 0x008c {
+                continue;
+            }
+            let luid = (desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart);
+            let mut j = 0u32;
+            while let Ok(output) = adapter.EnumOutputs(j) {
+                j += 1;
+                let Ok(odesc) = output.GetDesc() else {
+                    continue;
+                };
+                if !odesc.AttachedToDesktop.as_bool() {
+                    continue;
+                }
+                let r = odesc.DesktopCoordinates;
+                if crate::capture::rect_contains_origin((r.left, r.top, r.right, r.bottom)) {
+                    return Some(luid);
+                }
+                if fallback_attached.is_none() {
+                    fallback_attached = Some(luid);
+                }
+            }
+        }
+        fallback_attached
+    }
+}
+
 /// Live MistVDD streaming session with automatic 1-second watchdog keepalive and clean teardown.
 pub struct VddSession {
     handle: Arc<Mutex<VddHandle>>,
     stop_signal: Arc<(Mutex<bool>, Condvar)>,
     skip_topology_restore: Arc<AtomicBool>,
+    preferred_render_luid: Option<(u32, i32)>,
     watchdog: Option<std::thread::JoinHandle<()>>,
 }
 
 impl VddSession {
     pub fn open() -> Result<Self> {
+        // Capture primary physical display GPU LUID before any virtual monitor arrives.
+        let preferred_render_luid = pick_primary_display_render_luid();
         let h = VddHandle::open()?;
         let st = h.ping()?;
         let ver = st.version;
@@ -612,6 +1201,7 @@ impl VddSession {
             handle,
             stop_signal,
             skip_topology_restore,
+            preferred_render_luid,
             watchdog: Some(watchdog),
         })
     }
@@ -646,7 +1236,7 @@ impl VddSession {
         let hz = refresh_hz.clamp(30, 240);
         let st = {
             let guard = self.handle.lock().unwrap();
-            guard.set_display(w, h, hz)?
+            guard.set_display(w, h, hz, self.preferred_render_luid)?
         };
         let active = st.active;
         let luid_low = st.os_adapter_luid_low;
@@ -814,5 +1404,42 @@ mod tests {
         assert_eq!(clamp_vdd_dims(100, 100), (640, 480));
         assert_eq!(clamp_vdd_dims(1367, 769), (1366, 768));
         assert_eq!(clamp_vdd_dims(5000, 3000), (3840, 2160));
+    }
+
+    #[test]
+    fn bundled_vdd_assets_match_version() {
+        assert!(!EMBEDDED_VDD_DLL.is_empty());
+        assert!(!EMBEDDED_VDD_CAT.is_empty());
+        assert!(!EMBEDDED_VDD_CER.is_empty());
+        let inf = std::str::from_utf8(EMBEDDED_VDD_INF).expect("MistVdd.inf must be UTF-8");
+        assert_eq!(
+            parse_inf_driver_version(inf).as_deref(),
+            Some(BUNDLED_VDD_VERSION)
+        );
+    }
+
+    #[test]
+    fn driver_version_parsing_and_comparison() {
+        assert_eq!(parse_driver_version("1.0.6.0"), Some([1, 0, 6, 0]));
+        assert_eq!(parse_driver_version("v1.0.6"), Some([1, 0, 6, 0]));
+        assert_eq!(parse_driver_version("bad"), None);
+        assert!(is_version_older("1.0.2.0", "1.0.6.0"));
+        assert!(is_version_older("1.0.5.0", "1.0.6.0"));
+        assert!(!is_version_older("1.0.6.0", "1.0.6.0"));
+        assert!(!is_version_older("1.0.10.0", "1.0.6.0"));
+        assert!(is_version_older("invalid", "1.0.6.0"));
+    }
+
+    #[test]
+    fn compute_needs_upgrade_covers_all_states() {
+        assert!(!compute_needs_upgrade(false, false, false, None, "1.0.6.0"));
+        assert!(!compute_needs_upgrade(true, true, false, Some("1.0.2.0"), "1.0.6.0"));
+        assert!(!compute_needs_upgrade(true, true, false, None, "1.0.6.0"));
+        assert!(compute_needs_upgrade(true, false, false, Some("1.0.6.0"), "1.0.6.0"));
+        assert!(compute_needs_upgrade(true, false, false, Some("1.0.2.0"), "1.0.6.0"));
+        assert!(compute_needs_upgrade(true, false, true, Some("1.0.5.0"), "1.0.6.0"));
+        assert!(compute_needs_upgrade(true, false, true, None, "1.0.6.0"));
+        assert!(!compute_needs_upgrade(true, false, true, Some("1.0.6.0"), "1.0.6.0"));
+        assert!(!compute_needs_upgrade(true, false, true, Some("1.0.7.0"), "1.0.6.0"));
     }
 }

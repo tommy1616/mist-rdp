@@ -537,6 +537,168 @@ impl NvencBackend {
     }
 }
 
+struct CrossAdapterBridge {
+    cap_staging: ID3D11Texture2D,
+    enc_device: ID3D11Device,
+    enc_ctx: ID3D11DeviceContext,
+}
+
+struct NvencPipeline {
+    backend: NvencBackend,
+    bridge: Option<CrossAdapterBridge>,
+}
+
+impl NvencPipeline {
+    fn try_new(
+        cap: &Capture,
+        kbps: u32,
+        fps: u32,
+        vbv_frames: f32,
+        prefer_444: bool,
+    ) -> Result<Option<(Self, String)>> {
+        if cap.adapter_name.to_lowercase().contains("nvidia") {
+            let (backend, label) = NvencBackend::try_new(
+                &cap.device,
+                cap.width,
+                cap.height,
+                kbps,
+                fps,
+                vbv_frames,
+                prefer_444,
+            )?;
+            return Ok(Some((
+                Self {
+                    backend,
+                    bridge: None,
+                },
+                label.to_string(),
+            )));
+        }
+
+        let Some(nv) = create_nvidia_encode_device()? else {
+            return Ok(None);
+        };
+        if nv.adapter_luid == cap.adapter_luid {
+            let (backend, label) = NvencBackend::try_new(
+                &cap.device,
+                cap.width,
+                cap.height,
+                kbps,
+                fps,
+                vbv_frames,
+                prefer_444,
+            )?;
+            return Ok(Some((
+                Self {
+                    backend,
+                    bridge: None,
+                },
+                label.to_string(),
+            )));
+        }
+
+        let cap_staging = create_staging_bgra_texture(&cap.device, cap.width, cap.height)?;
+        let (backend, label) = NvencBackend::try_new(
+            &nv.device,
+            cap.width,
+            cap.height,
+            kbps,
+            fps,
+            vbv_frames,
+            prefer_444,
+        )?;
+        let full_label = format!("{label} [cross-GPU: {} -> {}]", cap.adapter_name, nv.adapter_name);
+        Ok(Some((
+            Self {
+                backend,
+                bridge: Some(CrossAdapterBridge {
+                    cap_staging,
+                    enc_device: nv.device,
+                    enc_ctx: nv.ctx,
+                }),
+            },
+            full_label,
+        )))
+    }
+
+    fn upload_frame(
+        &self,
+        cap_ctx: &ID3D11DeviceContext,
+        src_tex: &ID3D11Texture2D,
+    ) -> Result<()> {
+        match &self.bridge {
+            None => {
+                unsafe {
+                    cap_ctx.CopyResource(self.backend.input_texture(), src_tex);
+                }
+                Ok(())
+            }
+            Some(bridge) => unsafe {
+                cap_ctx.CopyResource(&bridge.cap_staging, src_tex);
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                cap_ctx
+                    .Map(&bridge.cap_staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                    .context("map cross-GPU staging texture")?;
+                bridge.enc_ctx.UpdateSubresource(
+                    self.backend.input_texture(),
+                    0,
+                    None,
+                    mapped.pData,
+                    mapped.RowPitch,
+                    0,
+                );
+                cap_ctx.Unmap(&bridge.cap_staging, 0);
+                Ok(())
+            },
+        }
+    }
+
+    fn reconfigure_quality(
+        &mut self,
+        cap_device: &ID3D11Device,
+        w: u32,
+        h: u32,
+        kbps: u32,
+        fps: u32,
+        vbv_frames: f32,
+        want_444: bool,
+    ) -> Result<&'static str> {
+        let dev = self
+            .bridge
+            .as_ref()
+            .map(|b| &b.enc_device)
+            .unwrap_or(cap_device);
+        self.backend
+            .reconfigure_quality(dev, w, h, kbps, fps, vbv_frames, want_444)
+    }
+
+    fn encode_packet(
+        &mut self,
+        cap_ctx: &ID3D11DeviceContext,
+        n: u64,
+        t_cap: u64,
+        force_key: bool,
+    ) -> Result<Vec<u8>> {
+        let ctx = self.bridge.as_ref().map(|b| &b.enc_ctx).unwrap_or(cap_ctx);
+        self.backend.encode_packet(ctx, n, t_cap, force_key)
+    }
+}
+
+fn should_open_vdd_session(
+    no_vdd: bool,
+    vdd_installed: bool,
+    monitor_off: Option<bool>,
+    physical_monitor_count: usize,
+) -> bool {
+    if no_vdd || !vdd_installed {
+        return false;
+    }
+    if monitor_off == Some(false) && physical_monitor_count > 0 {
+        return false;
+    }
+    true
+}
+
 fn new_sw_encoder(kbps: u32, fps: u32) -> Result<SwEncoder> {
     let cfg = EncoderConfig::new()
         .bitrate(BitRate::from_bps(kbps.saturating_mul(1000)))
@@ -608,9 +770,15 @@ fn run_capture_encode_loop(
             disp.desktop_gen.fetch_add(1, Ordering::AcqRel);
         }
 
+        let initial_monitors = list_monitors().len();
         let mut vdd_session: Option<VddSession> = if let Some(existing) = preopened_vdd {
             Some(existing)
-        } else if !cfg.no_vdd && vdd::is_installed() {
+        } else if should_open_vdd_session(
+            cfg.no_vdd,
+            vdd::is_installed(),
+            cfg.monitor_off,
+            initial_monitors,
+        ) {
             if !win_desktop::can_safely_use_vdd() {
                 hlog!("MistVDD skipped: non-console session or active RDP session detected");
                 None
@@ -740,7 +908,7 @@ fn run_capture_encode_loop(
 
             let want_dev_owned: Option<String> = if let Some(ed) = explicit_dev {
                 Some(ed)
-            } else if requires_isolation || (cfg.monitor_off.is_none() && vdd_dxgi_miss < 6) {
+            } else if requires_isolation || vdd_dxgi_miss < 6 {
                 vdd_device_name.clone()
             } else {
                 None
@@ -795,19 +963,15 @@ fn run_capture_encode_loop(
                         active_desktop_name,
                         cap.desktop_rect
                     );
-                    let can_nvenc =
-                        !cfg.force_sw && cap.adapter_name.to_lowercase().contains("nvidia");
-                    let nvenc = if can_nvenc {
-                        match NvencBackend::try_new(
-                            &cap.device,
-                            cap.width,
-                            cap.height,
+                    let nvenc = if !cfg.force_sw {
+                        match NvencPipeline::try_new(
+                            &cap,
                             eff_kbps,
                             eff_fps,
                             eff_vbv,
                             eff_444,
                         ) {
-                            Ok((backend, label)) => {
+                            Ok(Some((pipeline, label))) => {
                                 hlog!(
                                     "encoder: NVENC {label} ({}x{}, {} kbps, {} fps, preset={}, keyint={}s)",
                                     cap.width,
@@ -817,8 +981,9 @@ fn run_capture_encode_loop(
                                     preset,
                                     cfg.keyint_secs
                                 );
-                                Some(backend)
+                                Some(pipeline)
                             }
+                            Ok(None) => None,
                             Err(e) => {
                                 herr!("NVENC unavailable ({e}), falling back to OpenH264 software encoder");
                                 None
@@ -909,14 +1074,23 @@ fn run_capture_encode_loop(
                             match cap.next_frame(wait_ms) {
                                 Ok(Some(f)) => {
                                     disp.update_dxgi_pointer(f.mouse_update_qpc, f.hw_pointer_visible);
+                                    let mut upload_err = None;
                                     if f.present_qpc != 0 || !have_frame {
-                                        unsafe {
-                                            cap.ctx.CopyResource(backend.input_texture(), &f.tex);
+                                        match backend.upload_frame(&cap.ctx, &f.tex) {
+                                            Ok(()) => {
+                                                have_frame = true;
+                                                dirty = true;
+                                            }
+                                            Err(e) => {
+                                                upload_err = Some(e);
+                                            }
                                         }
-                                        have_frame = true;
-                                        dirty = true;
                                     }
                                     cap.release_frame();
+                                    if let Some(e) = upload_err {
+                                        herr!("frame upload failed ({e}), re-acquiring capture/encoder...");
+                                        break;
+                                    }
                                 }
                                 Ok(None) => {}
                                 Err(e) => {
@@ -3443,6 +3617,7 @@ async fn run_v2_host_loop(service_managed: bool) -> Result<()> {
                         if !secret.is_empty() && win_unlock::is_workstation_locked() {
                             hlog!("host is locked -> engaging MistVDD dark screen & attempting auto-unlock");
                             let _ = host_config::write_auth_msg(&mut viewer.auth_send, &AuthEvent::Unlocking).await;
+                            let had_physical_monitors = !list_monitors().is_empty();
                             if preopened_vdd.is_none()
                                 && hc.enable_vdd
                                 && vdd::is_installed()
@@ -3463,7 +3638,7 @@ async fn run_v2_host_loop(service_managed: bool) -> Result<()> {
                             .await
                             .unwrap_or(win_unlock::UnlockOutcome::StillLocked);
                             hlog!("auto-unlock result: {unlock_res:?}");
-                            if hc.monitor_off == Some(false) {
+                            if hc.monitor_off == Some(false) && had_physical_monitors {
                                 drop(preopened_vdd.take());
                             }
                         } else {
@@ -3644,7 +3819,13 @@ pub fn run_unified_host_cli(args: &[String]) -> Result<()> {
 
     if has("--mist-host-install") {
         let fwd = win_service::extract_forwarded_args(args);
-        return win_service::install_unified_mistrdp_service(&fwd, !has("--no-start"));
+        win_service::install_unified_mistrdp_service(&fwd, !has("--no-start"))?;
+        if vdd::probe_driver().needs_upgrade {
+            if let Err(e) = vdd::install_bundled_driver() {
+                herr!("bundled MistVDD upgrade during host install failed (non-fatal): {e:#}");
+            }
+        }
+        return Ok(());
     }
     if has("--mist-host-uninstall") {
         return win_service::uninstall_service();
@@ -3980,5 +4161,16 @@ mod tests {
             AuthPrecheck::Denied { code, .. } => assert_eq!(code, "rate_limited"),
             other => panic!("expected rate_limited during lockout, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn should_open_vdd_session_respects_monitor_off_and_headless() {
+        assert!(!should_open_vdd_session(true, true, Some(true), 0));
+        assert!(!should_open_vdd_session(false, false, Some(true), 0));
+        assert!(!should_open_vdd_session(false, true, Some(false), 1));
+        assert!(!should_open_vdd_session(false, true, Some(false), 2));
+        assert!(should_open_vdd_session(false, true, Some(false), 0));
+        assert!(should_open_vdd_session(false, true, Some(true), 1));
+        assert!(should_open_vdd_session(false, true, None, 1));
     }
 }
