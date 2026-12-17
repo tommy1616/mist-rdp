@@ -250,10 +250,15 @@ pub async fn install(app: AppHandle) -> Result<()> {
     }
     let dir = work_dir()?;
     let download = dir.join(&asset.name);
-    let result = async {
+    let result: Result<()> = async {
         download_verified(&app, &asset, &expected, overridden, &download).await?;
         let _ = app.emit("update-progress", serde_json::json!({ "stage": "applying" }));
-        apply(&download, &dir)
+        let app_for_apply = app.clone();
+        let downloaded = download.clone();
+        let dir_for_apply = dir.clone();
+        tokio::task::spawn_blocking(move || apply(&app_for_apply, &downloaded, &dir_for_apply))
+            .await
+            .map_err(|e| anyhow!("更新背景任務異常：{e}"))?
     }
     .await;
     if let Err(e) = result {
@@ -281,8 +286,22 @@ pub fn cleanup_after_update() {
     }
 }
 
+/// Decide how the freshly installed MistRDP.exe should refresh the Windows host service:
+/// nothing when no service is installed; restart-install when it is running; install without
+/// starting when it is installed but stopped.
+#[cfg(any(windows, test))]
+fn host_service_upgrade_flag(installed: bool, running: bool) -> Option<&'static str> {
+    if !installed {
+        None
+    } else if running {
+        Some("--mist-host-install")
+    } else {
+        Some("--mist-host-install --no-start")
+    }
+}
+
 #[cfg(windows)]
-fn apply(downloaded: &Path, _dir: &Path) -> Result<()> {
+fn apply(app: &AppHandle, downloaded: &Path, _dir: &Path) -> Result<()> {
     let exe = std::env::current_exe().context("找不到目前的程式路徑")?;
     let old = old_exe_path(&exe);
     let _ = std::fs::remove_file(&old);
@@ -298,6 +317,16 @@ fn apply(downloaded: &Path, _dir: &Path) -> Result<()> {
         let _ = std::fs::rename(&old, &exe);
         anyhow!("{why}，已還原舊版")
     };
+    let svc = mist_stream::win_service::query_service_status();
+    if let Some(flag) = host_service_upgrade_flag(svc.installed, svc.running) {
+        let _ = app.emit(
+            "update-progress",
+            serde_json::json!({ "stage": "upgrading_service" }),
+        );
+        if let Err(e) = crate::mist_bridge::run_elevated_exe(&exe, flag) {
+            tracing::warn!(error = %e, "同步更新本機被控服務失敗，繼續啟動新版 MistRDP");
+        }
+    }
     let mut child = match std::process::Command::new(&exe).spawn() {
         Ok(c) => c,
         Err(e) => return Err(restore(format!("無法啟動新版本：{e}"))),
@@ -314,7 +343,7 @@ fn apply(downloaded: &Path, _dir: &Path) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn apply(downloaded: &Path, dir: &Path) -> Result<()> {
+fn apply(_app: &AppHandle, downloaded: &Path, dir: &Path) -> Result<()> {
     use std::process::{Command, Stdio};
     let exe = std::env::current_exe().context("找不到目前的程式路徑")?;
     let app_dir = exe
@@ -388,13 +417,27 @@ rm -rf "$(dirname "$(dirname "$NEW")")"
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn apply(_downloaded: &Path, _dir: &Path) -> Result<()> {
+fn apply(_app: &AppHandle, _downloaded: &Path, _dir: &Path) -> Result<()> {
     bail!("這個平台尚不支援自動更新")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_service_upgrade_flag_covers_all_service_states() {
+        assert_eq!(host_service_upgrade_flag(false, false), None);
+        assert_eq!(host_service_upgrade_flag(false, true), None);
+        assert_eq!(
+            host_service_upgrade_flag(true, true),
+            Some("--mist-host-install")
+        );
+        assert_eq!(
+            host_service_upgrade_flag(true, false),
+            Some("--mist-host-install --no-start")
+        );
+    }
 
     #[test]
     fn compares_numerically() {

@@ -9,7 +9,8 @@ use ironrdp_graphics::image_processing::PixelFormat;
 use ironrdp_pdu::gcc::{ConnectionType, KeyboardType};
 use ironrdp_pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags, SynchronizeFlags};
 use ironrdp_pdu::input::mouse::PointerFlags;
-use ironrdp_pdu::input::MousePdu;
+use ironrdp_pdu::input::mouse_x::PointerXFlags;
+use ironrdp_pdu::input::{MousePdu, MouseXPdu};
 use ironrdp_pdu::rdp::capability_sets::{
     client_codecs_capabilities, BitmapCodecs, InputFlags, MajorPlatformType, RailSupportLevel,
 };
@@ -600,6 +601,102 @@ pub fn supports_fastpath_input(flags: InputFlags) -> bool {
     flags.intersects(InputFlags::FASTPATH_INPUT | InputFlags::FASTPATH_INPUT_2)
 }
 
+/// Build a single Fast-Path mouse event for left/middle/right buttons, X buttons (back/forward),
+/// pointer movement, or vertical/horizontal wheel input. Unknown buttons return `None` so they
+/// are never mis-delivered as a left click.
+fn build_mouse_fastpath_event(
+    x: u16,
+    y: u16,
+    button: u8,
+    action: &str,
+    wheel_delta: i16,
+) -> Option<FastPathInputEvent> {
+    match action {
+        "move" => Some(FastPathInputEvent::MouseEvent(MousePdu {
+            flags: PointerFlags::MOVE,
+            number_of_wheel_rotation_units: 0,
+            x_position: x,
+            y_position: y,
+        })),
+        "down" | "up" => {
+            let down = action == "down";
+            let mouse_flags = match button {
+                0 => Some(PointerFlags::LEFT_BUTTON),
+                1 => Some(PointerFlags::MIDDLE_BUTTON_OR_WHEEL),
+                2 => Some(PointerFlags::RIGHT_BUTTON),
+                _ => None,
+            };
+            if let Some(mut flags) = mouse_flags {
+                if down {
+                    flags |= PointerFlags::DOWN;
+                }
+                return Some(FastPathInputEvent::MouseEvent(MousePdu {
+                    flags,
+                    number_of_wheel_rotation_units: 0,
+                    x_position: x,
+                    y_position: y,
+                }));
+            }
+            let x_flags = match button {
+                3 => Some(if down {
+                    PointerXFlags::DOWN | PointerXFlags::BUTTON1
+                } else {
+                    PointerXFlags::BUTTON1
+                }),
+                4 => Some(if down {
+                    PointerXFlags::DOWN | PointerXFlags::BUTTON2
+                } else {
+                    PointerXFlags::BUTTON2
+                }),
+                _ => None,
+            };
+            x_flags.map(|flags| {
+                FastPathInputEvent::MouseEventEx(MouseXPdu {
+                    flags,
+                    x_position: x,
+                    y_position: y,
+                })
+            })
+        }
+        "wheel" | "hwheel" => {
+            let clamped = wheel_delta.clamp(-255, 255);
+            if clamped == 0 {
+                return None;
+            }
+            let mut flags = if action == "wheel" {
+                PointerFlags::VERTICAL_WHEEL
+            } else {
+                PointerFlags::HORIZONTAL_WHEEL
+            };
+            if clamped < 0 {
+                flags |= PointerFlags::WHEEL_NEGATIVE;
+            }
+            Some(FastPathInputEvent::MouseEvent(MousePdu {
+                flags,
+                number_of_wheel_rotation_units: clamped,
+                x_position: x,
+                y_position: y,
+            }))
+        }
+        _ => None,
+    }
+}
+
+/// Drop X-button (`MouseEventEx`) events when the server did not advertise `MOUSEX` support,
+/// so older servers never receive a Fast-Path input type they cannot decode.
+fn filter_supported_fastpath_events(
+    events: Vec<FastPathInputEvent>,
+    input_flags: InputFlags,
+) -> Vec<FastPathInputEvent> {
+    if input_flags.contains(InputFlags::MOUSEX) {
+        return events;
+    }
+    events
+        .into_iter()
+        .filter(|ev| !matches!(ev, FastPathInputEvent::MouseEventEx(..)))
+        .collect()
+}
+
 /// Build RDP Fast-Path lock-key synchronize flags from local Caps/Num/Scroll Lock states.
 pub fn build_sync_flags(scroll: bool, num: bool, caps: bool) -> SynchronizeFlags {
     let mut flags = SynchronizeFlags::empty();
@@ -1188,58 +1285,10 @@ impl RdpManager {
         action: &str,
         wheel_delta: i16,
     ) {
-        let mut flags = PointerFlags::empty();
-        let mut wheel_units: i16 = 0;
-
-        match action {
-            "move" => flags |= PointerFlags::MOVE,
-            "down" => {
-                flags |= PointerFlags::DOWN;
-                match button {
-                    0 => flags |= PointerFlags::LEFT_BUTTON,
-                    1 => flags |= PointerFlags::MIDDLE_BUTTON_OR_WHEEL,
-                    2 => flags |= PointerFlags::RIGHT_BUTTON,
-                    _ => flags |= PointerFlags::LEFT_BUTTON,
-                }
-            }
-            "up" => match button {
-                0 => flags |= PointerFlags::LEFT_BUTTON,
-                1 => flags |= PointerFlags::MIDDLE_BUTTON_OR_WHEEL,
-                2 => flags |= PointerFlags::RIGHT_BUTTON,
-                _ => flags |= PointerFlags::LEFT_BUTTON,
-            },
-            "wheel" => {
-                let clamped = wheel_delta.clamp(-255, 255);
-                if clamped == 0 {
-                    return;
-                }
-                flags |= PointerFlags::VERTICAL_WHEEL;
-                if clamped < 0 {
-                    flags |= PointerFlags::WHEEL_NEGATIVE;
-                }
-                wheel_units = clamped;
-            }
-            "hwheel" => {
-                let clamped = wheel_delta.clamp(-255, 255);
-                if clamped == 0 {
-                    return;
-                }
-                flags |= PointerFlags::HORIZONTAL_WHEEL;
-                if clamped < 0 {
-                    flags |= PointerFlags::WHEEL_NEGATIVE;
-                }
-                wheel_units = clamped;
-            }
-            _ => return,
-        }
-
-        let pdu = MousePdu {
-            flags,
-            number_of_wheel_rotation_units: wheel_units,
-            x_position: x,
-            y_position: y,
+        let Some(event) = build_mouse_fastpath_event(x, y, button, action, wheel_delta) else {
+            return;
         };
-        self.send_fastpath(session_id, vec![FastPathInputEvent::MouseEvent(pdu)]);
+        self.send_fastpath(session_id, vec![event]);
     }
 
     pub fn send_ctrl_alt_del(&self, session_id: &str) {
@@ -1781,6 +1830,9 @@ async fn run_session(
                             )) {
                                 last_kbd_input_at = Some(Instant::now());
                             }
+                            // Filter against the live server input flags, including updates
+                            // received during reactivation.
+                            let events = filter_supported_fastpath_events(events, input_flags);
                             pending_fp.extend(events);
                         }
                         other => {
@@ -2573,6 +2625,154 @@ mod tests {
         assert!(supports_fastpath_input(
             InputFlags::FASTPATH_INPUT | InputFlags::FASTPATH_INPUT_2
         ));
+    }
+
+    #[test]
+    fn build_mouse_fastpath_event_maps_buttons_and_side_buttons() {
+        let expect_mouse = |ev: Option<FastPathInputEvent>| match ev {
+            Some(FastPathInputEvent::MouseEvent(pdu)) => pdu,
+            other => panic!("expected MouseEvent, got {other:?}"),
+        };
+        let expect_mouse_x = |ev: Option<FastPathInputEvent>| match ev {
+            Some(FastPathInputEvent::MouseEventEx(pdu)) => pdu,
+            other => panic!("expected MouseEventEx, got {other:?}"),
+        };
+
+        let moved = expect_mouse(build_mouse_fastpath_event(10, 20, 0, "move", 0));
+        assert_eq!(
+            moved,
+            MousePdu {
+                flags: PointerFlags::MOVE,
+                number_of_wheel_rotation_units: 0,
+                x_position: 10,
+                y_position: 20,
+            }
+        );
+
+        for (button, button_flag) in [
+            (0u8, PointerFlags::LEFT_BUTTON),
+            (1, PointerFlags::MIDDLE_BUTTON_OR_WHEEL),
+            (2, PointerFlags::RIGHT_BUTTON),
+        ] {
+            let down = expect_mouse(build_mouse_fastpath_event(100, 200, button, "down", 0));
+            assert_eq!(down.flags, button_flag | PointerFlags::DOWN);
+            assert_eq!(down.number_of_wheel_rotation_units, 0);
+            assert_eq!((down.x_position, down.y_position), (100, 200));
+
+            let up = expect_mouse(build_mouse_fastpath_event(100, 200, button, "up", 0));
+            assert_eq!(up.flags, button_flag);
+            assert_eq!(up.number_of_wheel_rotation_units, 0);
+            assert_eq!((up.x_position, up.y_position), (100, 200));
+        }
+
+        let x1_down = expect_mouse_x(build_mouse_fastpath_event(300, 400, 3, "down", 0));
+        assert_eq!(
+            x1_down,
+            MouseXPdu {
+                flags: PointerXFlags::DOWN | PointerXFlags::BUTTON1,
+                x_position: 300,
+                y_position: 400,
+            }
+        );
+        let x1_up = expect_mouse_x(build_mouse_fastpath_event(300, 400, 3, "up", 0));
+        assert_eq!(x1_up.flags, PointerXFlags::BUTTON1);
+        assert_eq!((x1_up.x_position, x1_up.y_position), (300, 400));
+
+        let x2_down = expect_mouse_x(build_mouse_fastpath_event(500, 600, 4, "down", 0));
+        assert_eq!(
+            x2_down,
+            MouseXPdu {
+                flags: PointerXFlags::DOWN | PointerXFlags::BUTTON2,
+                x_position: 500,
+                y_position: 600,
+            }
+        );
+        let x2_up = expect_mouse_x(build_mouse_fastpath_event(500, 600, 4, "up", 0));
+        assert_eq!(x2_up.flags, PointerXFlags::BUTTON2);
+        assert_eq!((x2_up.x_position, x2_up.y_position), (500, 600));
+
+        for action in ["down", "up"] {
+            assert!(build_mouse_fastpath_event(1, 2, 5, action, 0).is_none());
+            assert!(build_mouse_fastpath_event(1, 2, 255, action, 0).is_none());
+        }
+    }
+
+    #[test]
+    fn build_mouse_fastpath_event_maps_wheels() {
+        let expect_mouse = |ev: Option<FastPathInputEvent>| match ev {
+            Some(FastPathInputEvent::MouseEvent(pdu)) => pdu,
+            other => panic!("expected MouseEvent, got {other:?}"),
+        };
+
+        let vertical = expect_mouse(build_mouse_fastpath_event(11, 22, 0, "wheel", 120));
+        assert_eq!(vertical.flags, PointerFlags::VERTICAL_WHEEL);
+        assert_eq!(vertical.number_of_wheel_rotation_units, 120);
+        assert_eq!((vertical.x_position, vertical.y_position), (11, 22));
+
+        let vertical_back = expect_mouse(build_mouse_fastpath_event(11, 22, 0, "wheel", -120));
+        assert_eq!(
+            vertical_back.flags,
+            PointerFlags::VERTICAL_WHEEL | PointerFlags::WHEEL_NEGATIVE
+        );
+        assert_eq!(vertical_back.number_of_wheel_rotation_units, -120);
+
+        let horizontal = expect_mouse(build_mouse_fastpath_event(33, 44, 0, "hwheel", 60));
+        assert_eq!(horizontal.flags, PointerFlags::HORIZONTAL_WHEEL);
+        assert_eq!(horizontal.number_of_wheel_rotation_units, 60);
+        assert_eq!((horizontal.x_position, horizontal.y_position), (33, 44));
+
+        let horizontal_clamped = expect_mouse(build_mouse_fastpath_event(33, 44, 0, "hwheel", -300));
+        assert_eq!(
+            horizontal_clamped.flags,
+            PointerFlags::HORIZONTAL_WHEEL | PointerFlags::WHEEL_NEGATIVE
+        );
+        assert_eq!(horizontal_clamped.number_of_wheel_rotation_units, -255);
+
+        assert!(build_mouse_fastpath_event(1, 2, 0, "wheel", 0).is_none());
+        assert!(build_mouse_fastpath_event(1, 2, 0, "hwheel", 0).is_none());
+        assert!(build_mouse_fastpath_event(1, 2, 0, "unknown", 0).is_none());
+    }
+
+    #[test]
+    fn filter_supported_fastpath_events_respects_mousex_flag() {
+        let sample_events = || {
+            vec![
+                FastPathInputEvent::MouseEvent(MousePdu {
+                    flags: PointerFlags::MOVE,
+                    number_of_wheel_rotation_units: 0,
+                    x_position: 1,
+                    y_position: 2,
+                }),
+                FastPathInputEvent::MouseEventEx(MouseXPdu {
+                    flags: PointerXFlags::BUTTON1,
+                    x_position: 1,
+                    y_position: 2,
+                }),
+                FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x1E),
+            ]
+        };
+
+        let with_mousex = filter_supported_fastpath_events(
+            sample_events(),
+            InputFlags::FASTPATH_INPUT | InputFlags::MOUSEX,
+        );
+        assert_eq!(with_mousex.len(), 3);
+        assert!(matches!(with_mousex[0], FastPathInputEvent::MouseEvent(_)));
+        assert!(matches!(with_mousex[1], FastPathInputEvent::MouseEventEx(_)));
+        assert!(matches!(with_mousex[2], FastPathInputEvent::KeyboardEvent(_, 0x1E)));
+
+        let without_mousex =
+            filter_supported_fastpath_events(sample_events(), InputFlags::FASTPATH_INPUT);
+        assert_eq!(without_mousex.len(), 2);
+        assert!(matches!(without_mousex[0], FastPathInputEvent::MouseEvent(_)));
+        assert!(matches!(without_mousex[1], FastPathInputEvent::KeyboardEvent(_, 0x1E)));
+        assert!(without_mousex
+            .iter()
+            .all(|ev| !matches!(ev, FastPathInputEvent::MouseEventEx(..))));
+
+        let empty_flags = filter_supported_fastpath_events(sample_events(), InputFlags::empty());
+        assert_eq!(empty_flags.len(), 2);
+        assert!(matches!(empty_flags[0], FastPathInputEvent::MouseEvent(_)));
     }
 
     #[cfg(windows)]

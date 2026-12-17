@@ -177,6 +177,7 @@ window.I18N['zh-TW'] = {
   "updateCheckFailed": "檢查更新失敗：{error}",
   "updateDownloading": "下載中 {percent}%",
   "updateApplying": "驗證完成，正在更新並重新啟動…",
+  "updateUpgradingService": "正在同步更新本機被控服務...",
   "updateFailed": "更新失敗：{error}",
   "updateConfirmSessions": "目前有遠端連線，更新會中斷所有連線並重新啟動，要繼續請再按一次按鈕",
   "updateToast": "有新版本 {latest}，可到設定更新",

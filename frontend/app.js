@@ -1162,6 +1162,10 @@ function bindCanvasInput(canvas, sid) {
   };
 
   canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+  canvas.addEventListener('auxclick', (e) => {
+    e.preventDefault();
+    if (e.button >= 3) e.stopPropagation();
+  });
   canvas.addEventListener('focus', () => {
     invoke?.('set_canvas_focused', { focused: true });
   });
@@ -2153,7 +2157,10 @@ function initUpdateUi() {
   if (window.__TAURI__?.event?.listen) {
     window.__TAURI__.event.listen('update-progress', (ev) => {
       const p = ev.payload || {};
-      if (p.stage === 'applying') {
+      if (p.stage === 'upgrading_service') {
+        $('updateBarFill').style.width = '100%';
+        setUpdateStatus(tr('updateUpgradingService'));
+      } else if (p.stage === 'applying') {
         $('updateBarFill').style.width = '100%';
         setUpdateStatus(tr('updateApplying'));
       } else if (p.total) {

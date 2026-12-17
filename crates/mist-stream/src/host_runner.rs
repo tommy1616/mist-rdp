@@ -3644,7 +3644,7 @@ pub fn run_unified_host_cli(args: &[String]) -> Result<()> {
 
     if has("--mist-host-install") {
         let fwd = win_service::extract_forwarded_args(args);
-        return win_service::install_unified_mistrdp_service(&fwd, true);
+        return win_service::install_unified_mistrdp_service(&fwd, !has("--no-start"));
     }
     if has("--mist-host-uninstall") {
         return win_service::uninstall_service();

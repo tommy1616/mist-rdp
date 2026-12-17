@@ -177,6 +177,7 @@ window.I18N['en'] = {
   "updateCheckFailed": "Update check failed: {error}",
   "updateDownloading": "Downloading {percent}%",
   "updateApplying": "Verified. Updating and restarting…",
+  "updateUpgradingService": "Updating local host service...",
   "updateFailed": "Update failed: {error}",
   "updateConfirmSessions": "Remote sessions are open. Updating disconnects them and restarts the app. Press the button again to continue.",
   "updateToast": "New version {latest} available. Update from Settings",

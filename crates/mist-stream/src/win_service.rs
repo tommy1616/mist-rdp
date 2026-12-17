@@ -233,6 +233,7 @@ pub fn extract_forwarded_args(raw_args: &[String]) -> Vec<String> {
                     | "--service"
                     | "--worker"
                     | "--service-managed"
+                    | "--no-start"
                     | "--mist-host-install"
                     | "--mist-host-uninstall"
                     | "--mist-host-start"
@@ -1084,6 +1085,30 @@ mod tests {
             fwd,
             vec!["--relay", "203.0.113.10:7701", "--fps", "120", "--bitrate", "20000"]
         );
+    }
+
+    #[test]
+    fn forwarded_args_strip_install_and_no_start_flags() {
+        let args: Vec<String> = vec![
+            "MistRDP.exe",
+            "--mist-host-install",
+            "--no-start",
+            "--relay",
+            "203.0.113.10:7701",
+            "--fps",
+            "120",
+            "--bitrate",
+            "20000",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let fwd = extract_forwarded_args(&args);
+        assert_eq!(
+            fwd,
+            vec!["--relay", "203.0.113.10:7701", "--fps", "120", "--bitrate", "20000"]
+        );
+        assert!(!fwd.iter().any(|a| a == "--mist-host-install" || a == "--no-start"));
     }
 
     #[test]

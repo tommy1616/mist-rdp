@@ -788,6 +788,14 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 
 #[cfg(windows)]
 pub(crate) fn run_elevated_self(param: &str) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("無法取得執行檔路徑：{e}"))?;
+    run_elevated_exe(&exe, param)
+}
+
+/// Launch `exe` elevated with `runas` and wait for it to exit. Shared by the current executable's
+/// helper actions and the updater, which must invoke the freshly swapped executable.
+#[cfg(windows)]
+pub(crate) fn run_elevated_exe(exe: &std::path::Path, param: &str) -> Result<(), String> {
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_CANCELLED, WAIT_OBJECT_0,
     };
@@ -797,7 +805,6 @@ pub(crate) fn run_elevated_self(param: &str) -> Result<(), String> {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
-    let exe = std::env::current_exe().map_err(|e| format!("無法取得執行檔路徑：{e}"))?;
     let exe_str = exe.to_string_lossy().to_string();
     let verb_w = to_wide_null("runas");
     let file_w = to_wide_null(&exe_str);
