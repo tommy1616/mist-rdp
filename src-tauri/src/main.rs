@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app_security;
+mod automation;
 mod autostart;
 mod dib;
 mod keyboard_hook;
@@ -46,7 +47,31 @@ pub(crate) struct AppState {
     ws_port: u16,
     ws_token: String,
     autostart: Mutex<autostart::AutostartManager>,
+    automation: Mutex<automation::AutomationManager>,
     quitting: Arc<AtomicBool>,
+}
+
+#[tauri::command]
+fn automation_status(state: State<'_, AppState>) -> Result<automation::AutomationStatusDto, String> {
+    let manager = state.automation.lock().map_err(|e| e.to_string())?;
+    Ok(manager.status())
+}
+
+#[tauri::command]
+fn automation_set_enabled(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<automation::AutomationStatusDto, String> {
+    let mut manager = state.automation.lock().map_err(|e| e.to_string())?;
+    manager.set_enabled(enabled).map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+fn automation_rotate_token(
+    state: State<'_, AppState>,
+) -> Result<automation::AutomationStatusDto, String> {
+    let mut manager = state.automation.lock().map_err(|e| e.to_string())?;
+    manager.rotate_token().map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
@@ -826,6 +851,9 @@ fn rdp_connect(state: State<'_, AppState>, req: RdpConnectRequest) -> Result<(),
             shared_folder,
             accept_self_signed_tls,
             scale: req.scale.unwrap_or(100),
+            automation: false,
+            cert_verifier: None,
+            observer: None,
         })
         .map_err(|e| format!("{e:#}"))
 }
@@ -1155,6 +1183,9 @@ fn main() {
     if let Some(code) = mist_bridge::try_dispatch_cli() {
         std::process::exit(code);
     }
+    if let Some(code) = automation::try_dispatch_cli() {
+        std::process::exit(code);
+    }
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     init_tracing_logger();
@@ -1179,6 +1210,7 @@ fn main() {
 
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     let rt_handle = rt.handle().clone();
+    let rt_handle_for_auto = rt_handle.clone();
     let hub = rt
         .block_on(StreamHub::start())
         .expect("start loopback stream hub");
@@ -1271,6 +1303,12 @@ fn main() {
                 }
             };
             autostart.refresh_registered_path_if_enabled();
+            let automation = automation::AutomationManager::load(
+                fallback_dir.clone(),
+                rdp.clone(),
+                rt_handle_for_auto,
+                "gui",
+            );
             let vault = VaultManager::new(fallback_dir);
 
             // 第二個實例送來喚醒請求時，把背景的主視窗叫回前景。
@@ -1385,6 +1423,7 @@ fn main() {
                 ws_port,
                 ws_token,
                 autostart: Mutex::new(autostart),
+                automation: Mutex::new(automation),
                 quitting: quitting_for_events,
             });
             relays::initialize(app.handle().clone());
@@ -1404,6 +1443,9 @@ fn main() {
             get_bootstrap_info,
             autostart_status,
             autostart_set,
+            automation_status,
+            automation_set_enabled,
+            automation_rotate_token,
             update_check,
             update_install,
             get_default_share_folders,
@@ -1496,9 +1538,12 @@ fn main() {
             {
                 show_main_window_now(app);
             }
-            #[cfg(not(target_os = "macos"))]
-            let _ = app;
             if let tauri::RunEvent::Exit = event {
+                if let Some(state) = app.try_state::<AppState>() {
+                    if let Ok(mut auto_mgr) = state.automation.lock() {
+                        auto_mgr.stop_server();
+                    }
+                }
                 mist_bridge::cleanup_active_viewers();
                 // 只有還是自己寫入的 instance.json 才會被刪除（更新接管後的新實例不受影響）。
                 guard_for_exit.cleanup();

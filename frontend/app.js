@@ -46,7 +46,8 @@ const state = {
   hudPinned: localStorage.getItem('mistrdp.hudPinned') === '1',
   hudHovering: false,
   hudFocusInside: false,
-  autostartStatus: null
+  autostartStatus: null,
+  automationStatus: null
 };
 
 // Complete PS/2 Set-1 scancode map [scancode, extended]
@@ -435,6 +436,7 @@ async function loadWorkspace() {
   state.workspaceLoaded = true;
   if (!state.updateUiReady) { state.updateUiReady = true; initUpdateUi(); }
   await loadAutostartStatus();
+  await loadAutomationStatus();
   renderVaultGate();
   if (typeof refreshMistHostStatus === 'function') refreshMistHostStatus(true);
 }
@@ -1417,7 +1419,7 @@ function wireUiEvents() {
       state.activeGroup = null;
       state.inlineUnlockVault = null;
       renderVaultWorkspace();
-      if (el.dataset.nav === 'settings') loadAutostartStatus();
+      if (el.dataset.nav === 'settings') { loadAutostartStatus(); loadAutomationStatus(); }
     };
   });
 
@@ -1477,13 +1479,27 @@ function wireUiEvents() {
       document.querySelectorAll('[data-settings-panel]').forEach((panel) => {
         panel.classList.toggle('hidden', panel.dataset.settingsPanel !== selected);
       });
-      if (selected === 'general') loadAutostartStatus();
+      if (selected === 'general') { loadAutostartStatus(); loadAutomationStatus(); }
     };
   });
   if ($('toggleAutostart')) {
     $('toggleAutostart').onclick = () => saveAutostartSettings({ enabled: !$('toggleAutostart').classList.contains('on') });
     $('toggleAutostartMinimized').onclick = () => saveAutostartSettings({ start_minimized: !$('toggleAutostartMinimized').classList.contains('on') });
     $('toggleCloseToTray').onclick = () => saveAutostartSettings({ close_to_tray: !$('toggleCloseToTray').classList.contains('on') });
+  }
+  if ($('toggleAutomationApi')) {
+    $('toggleAutomationApi').onclick = () => toggleAutomationApi();
+    $('btnCopyAutomationFile').onclick = async () => {
+      const path = state.automationStatus?.token_file;
+      if (!path) return;
+      try {
+        await navigator.clipboard.writeText(path);
+        notify(tr('automationPathCopied'));
+      } catch (_) {
+        notify(path);
+      }
+    };
+    $('btnRotateAutomationToken').onclick = () => rotateAutomationToken();
   }
   $('btnAddTab').onclick = () => {
     state.activeNav = 'hosts';
@@ -2150,6 +2166,63 @@ async function saveAutostartSettings(next) {
     renderAutostartStatus(status);
   } catch (err) {
     renderAutostartStatus(previous);
+    notify(String(err), true);
+  }
+}
+
+// ---- Local AI Automation API (Settings → General) ----
+function renderAutomationStatus(status) {
+  const card = $('automationCard');
+  if (!card || !status) return;
+  setSwitchState($('toggleAutomationApi'), Boolean(status.enabled));
+  const info = $('automationEndpointInfo');
+  const row = $('automationActionsRow');
+  if (status.running && status.url) {
+    info.textContent = tr('automationRunningInfo', {
+      url: status.url,
+      sessions: status.active_sessions ?? 0,
+      file: status.token_file || ''
+    });
+    info.classList.remove('hidden');
+    row.classList.remove('hidden');
+  } else {
+    info.textContent = '';
+    info.classList.add('hidden');
+    row.classList.add('hidden');
+  }
+}
+async function loadAutomationStatus() {
+  if (!invoke || !$('automationCard')) return;
+  try {
+    const status = await invoke('automation_status');
+    state.automationStatus = status;
+    renderAutomationStatus(status);
+  } catch (err) {
+    console.error('automation_status failed', err);
+  }
+}
+async function toggleAutomationApi() {
+  if (!invoke || !$('toggleAutomationApi')) return;
+  const previous = state.automationStatus;
+  const nextEnabled = !$('toggleAutomationApi').classList.contains('on');
+  setSwitchState($('toggleAutomationApi'), nextEnabled);
+  try {
+    const status = await invoke('automation_set_enabled', { enabled: nextEnabled });
+    state.automationStatus = status;
+    renderAutomationStatus(status);
+  } catch (err) {
+    if (previous) renderAutomationStatus(previous);
+    notify(String(err), true);
+  }
+}
+async function rotateAutomationToken() {
+  if (!invoke) return;
+  try {
+    const status = await invoke('automation_rotate_token');
+    state.automationStatus = status;
+    renderAutomationStatus(status);
+    notify(tr('automationTokenRotated'));
+  } catch (err) {
     notify(String(err), true);
   }
 }

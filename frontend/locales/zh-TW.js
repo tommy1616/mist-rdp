@@ -342,5 +342,13 @@ window.I18N['zh-TW'] = {
   "mistVddAutoUpgrading": "偵測到舊版 MistVDD，正在請求系統管理員權限升級至 v{version}…",
   "mistVddInstalled": "MistVDD 驅動已就緒（v{version}）",
   "mistVddInstallPending": "MistVDD 驅動已寫入，請重新啟動電腦或檢查裝置管理員狀態",
+  "automationTitle": "本機 AI 自動化 API",
+  "automationEnable": "啟用本機控制介面（僅 127.0.0.1）",
+  "automationDesc": "提供獨立背景 RDP 連線、遠端像素截圖與鍵鼠操作，僅限本機 Bearer Token 存取，且與手動分頁完全隔離",
+  "automationRunningInfo": "{url} · 使用中 AI 連線 {sessions} 條 · 連線檔：{file}",
+  "automationCopyTokenFile": "複製連線資訊檔路徑",
+  "automationPathCopied": "已複製連線資訊檔路徑",
+  "automationRotateToken": "重設 Token",
+  "automationTokenRotated": "已重新產生本機自動化 Token",
   "noRecentSessions": "尚無最近連線紀錄"
 };

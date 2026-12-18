@@ -24,6 +24,7 @@ use ironrdp_tokio::{
     split_tokio_framed, FramedWrite, TokioFramed,
 };
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
@@ -33,8 +34,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::runtime::Handle as TokioHandle;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot, Notify};
 use tracing::{debug, error, info, warn};
+use zeroize::Zeroize;
 
 #[cfg(windows)]
 struct WinClipboardThreadGuard {
@@ -604,7 +606,7 @@ pub fn supports_fastpath_input(flags: InputFlags) -> bool {
 /// Build a single Fast-Path mouse event for left/middle/right buttons, X buttons (back/forward),
 /// pointer movement, or vertical/horizontal wheel input. Unknown buttons return `None` so they
 /// are never mis-delivered as a left click.
-fn build_mouse_fastpath_event(
+pub(crate) fn build_mouse_fastpath_event(
     x: u16,
     y: u16,
     button: u8,
@@ -786,7 +788,55 @@ fn build_rdpdr_channel(folder: &Path) -> Result<ironrdp_rdpdr::Rdpdr> {
     Ok(ironrdp_rdpdr::Rdpdr::new(backend, "MistRDP".to_owned()).with_drives(Some(initial_drives)))
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
+pub struct CaptureRegion {
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+}
+
+#[derive(Debug, Clone)]
+pub struct FrameSnapshot {
+    pub width: u16,
+    pub height: u16,
+    pub full_width: u16,
+    pub full_height: u16,
+    pub frame_seq: u64,
+    pub rgba: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegionHash {
+    pub width: u16,
+    pub height: u16,
+    pub frame_seq: u64,
+    pub hash: u64,
+}
+
+#[derive(Debug, Clone)]
+pub enum SessionLifecycleEvent {
+    Connecting,
+    Connected {
+        width: u16,
+        height: u16,
+        cert_fingerprint: String,
+    },
+    Resized {
+        width: u16,
+        height: u16,
+    },
+    Disconnected,
+    Error {
+        code: String,
+        message: String,
+    },
+}
+
+pub type CertVerifier = Arc<dyn Fn(&str) -> std::result::Result<(), String> + Send + Sync>;
+pub type SessionObserver = Arc<dyn Fn(SessionLifecycleEvent) + Send + Sync>;
+
+#[derive(Clone, Deserialize)]
 pub struct ConnectParams {
     pub session_id: String,
     pub host: String,
@@ -805,6 +855,38 @@ pub struct ConnectParams {
     /// auto-size mode so the remote UI is drawn at the local logical size, not tiny.
     #[serde(default = "default_desktop_scale")]
     pub scale: u32,
+    /// Isolated background automation session: skips GUI StreamHub frames/clipboard registration.
+    #[serde(skip)]
+    pub automation: bool,
+    /// Optional TLS certificate SHA-256 TOFU verifier invoked before credentials are transmitted.
+    #[serde(skip)]
+    pub cert_verifier: Option<CertVerifier>,
+    /// Optional lifecycle observer for programmatic callers (Automation API).
+    #[serde(skip)]
+    pub observer: Option<SessionObserver>,
+}
+
+impl core::fmt::Debug for ConnectParams {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ConnectParams")
+            .field("session_id", &self.session_id)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("domain", &self.domain)
+            .field("password", &"[REDACTED]")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("scale", &self.scale)
+            .field("automation", &self.automation)
+            .finish()
+    }
+}
+
+impl Drop for ConnectParams {
+    fn drop(&mut self) {
+        self.password.zeroize();
+    }
 }
 
 fn default_desktop_scale() -> u32 {
@@ -822,6 +904,15 @@ pub enum SessionInput {
     Clipboard(ClipboardMessage),
     CancelPaste,
     Resize { width: u16, height: u16, scale: u32 },
+    Snapshot {
+        region: Option<CaptureRegion>,
+        hide_cursor: bool,
+        reply: oneshot::Sender<Result<FrameSnapshot>>,
+    },
+    HashRegion {
+        region: Option<CaptureRegion>,
+        reply: oneshot::Sender<Result<RegionHash>>,
+    },
     Disconnect,
 }
 
@@ -848,6 +939,8 @@ struct SessionHandle {
     generation: u64,
     tx: mpsc::UnboundedSender<SessionInput>,
     audio_enabled: Arc<AtomicBool>,
+    frame_seq: Arc<AtomicU64>,
+    frame_notify: Arc<Notify>,
 }
 
 #[derive(Clone)]
@@ -925,6 +1018,17 @@ pub fn extract_spki_public_key_from_cert_der(der: &[u8]) -> Option<Vec<u8>> {
     Some(bs_val[1..].to_vec())
 }
 
+pub fn sha256_cert_fingerprint(der: &[u8]) -> String {
+    let digest = Sha256::digest(der);
+    let mut hex = String::with_capacity(7 + digest.len() * 2);
+    hex.push_str("sha256:");
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
 /// Upgrade an RDP TCP stream using the OS-native TLS engine (Windows Schannel / macOS SecureTransport)
 /// so LAN Windows Servers with self-signed certs, static RSA cipher suites, non-DNS NetBIOS names,
 /// or legacy TLS versions connect just like native `mstsc.exe`.
@@ -932,7 +1036,7 @@ async fn upgrade_rdp_tls(
     stream: TcpStream,
     host: &str,
     accept_self_signed: bool,
-) -> Result<(tokio_native_tls::TlsStream<TcpStream>, Vec<u8>)> {
+) -> Result<(tokio_native_tls::TlsStream<TcpStream>, Vec<u8>, String)> {
     let mut builder = tokio_native_tls::native_tls::TlsConnector::builder();
     if accept_self_signed {
         builder.danger_accept_invalid_certs(true);
@@ -960,10 +1064,95 @@ async fn upgrade_rdp_tls(
         .to_der()
         .map_err(|e| anyhow!("匯出伺服器憑證 DER 失敗：{e}"))?;
 
+    let cert_fingerprint = sha256_cert_fingerprint(&cert_der);
     let server_public_key = extract_spki_public_key_from_cert_der(&cert_der)
         .ok_or_else(|| anyhow!("無法從伺服器 TLS 憑證解析公鑰"))?;
 
-    Ok((tls_stream, server_public_key))
+    Ok((tls_stream, server_public_key, cert_fingerprint))
+}
+
+/// Machine-readable error codes for Automation API callers.
+pub fn classify_automation_error(raw: &str) -> (&'static str, String) {
+    let lower = raw.to_lowercase();
+
+    if lower.contains("[cert_mismatch]") {
+        let detail = raw
+            .split("[CERT_MISMATCH]")
+            .nth(1)
+            .map(|s| s.split(" | ").next().unwrap_or(s).trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("遠端憑證指紋已變更");
+        return ("cert_fingerprint_mismatch", detail.to_string());
+    }
+    if lower.contains("tcp 連線失敗")
+        || lower.contains("連線逾時")
+        || lower.contains("failed to lookup address")
+        || lower.contains("no such host")
+    {
+        let short = raw.split(" | ").next().unwrap_or(raw).trim();
+        return ("host_unreachable", format!("無法連線至主機：{short}"));
+    }
+    if lower.contains("account_locked_out") || lower.contains("0xc0000234") {
+        return ("account_locked", "帳號已被鎖定".to_string());
+    }
+    if lower.contains("logon_type_not_granted")
+        || lower.contains("0xc000015b")
+        || lower.contains("errinfo_logon_type_not_granted")
+        || lower.contains("insufficient_privileges")
+        || lower.contains("remote desktop users")
+        || lower.contains("not allowed to sign in remotely")
+        || lower.contains("errinfo_denied_by_server")
+        || lower.contains("0x00000005")
+        || lower.contains("0xc0000022")
+        || lower.contains("access_denied")
+        || lower.contains("accessdenied")
+    {
+        return ("no_remote_permission", "帳號沒有遠端登入權限".to_string());
+    }
+    if lower.contains("password_expired")
+        || lower.contains("password_must_change")
+        || lower.contains("0xc0000071")
+        || lower.contains("0xc0000224")
+    {
+        return ("auth_failed", "密碼已過期或需要變更".to_string());
+    }
+    if lower.contains("account_disabled") || lower.contains("0xc0000072") {
+        return ("auth_failed", "帳號已被停用".to_string());
+    }
+    if lower.contains("logon_failure")
+        || lower.contains("logonfailure")
+        || lower.contains("logon_denied")
+        || lower.contains("0xc000006d")
+        || lower.contains("0xc000006a")
+        || lower.contains("0x8009030c")
+        || lower.contains("wrong_password")
+        || lower.contains("wrongpassword")
+        || lower.contains("invalid_credentials")
+        || lower.contains("invalidcredentials")
+        || lower.contains("bad_password")
+        || lower.contains("credssp")
+        || lower.contains("ntlm")
+        || lower.contains("errinfo_logon")
+        || lower.contains("authentication")
+        || lower.contains("[auth_failed]")
+    {
+        return ("auth_failed", "帳號或密碼錯誤".to_string());
+    }
+    if lower.contains("連線逾時")
+        || lower.contains("timed out")
+        || lower.contains("tcp 連線失敗")
+        || lower.contains("connection refused")
+        || lower.contains("unreachable")
+        || lower.contains("dns")
+        || lower.contains("no such host")
+        || lower.contains("failed to lookup address")
+    {
+        let short = raw.split(" | ").next().unwrap_or(raw).trim();
+        return ("host_unreachable", format!("無法連線至主機：{short}"));
+    }
+
+    let short = raw.split(" | ").next().unwrap_or(raw).trim();
+    ("rdp_error", short.to_string())
 }
 
 /// Classify IronRDP / CredSSP / network errors into clear user-facing codes & messages.
@@ -1117,6 +1306,8 @@ impl RdpManager {
         let generation = NEXT_SESSION_GEN.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::unbounded_channel();
         let audio_enabled = Arc::new(AtomicBool::new(params.audio_enabled));
+        let frame_seq = Arc::new(AtomicU64::new(0));
+        let frame_notify = Arc::new(Notify::new());
         {
             let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             map.insert(
@@ -1125,9 +1316,13 @@ impl RdpManager {
                     generation,
                     tx: tx.clone(),
                     audio_enabled: audio_enabled.clone(),
+                    frame_seq: frame_seq.clone(),
+                    frame_notify: frame_notify.clone(),
                 },
             );
-            self.register_clipboard(&sid, generation);
+            if !params.automation {
+                self.register_clipboard(&sid, generation);
+            }
         }
 
         let hub = self.hub.clone();
@@ -1137,14 +1332,22 @@ impl RdpManager {
         self.rt.spawn(async move {
             let mut rx = rx;
             let mut params = params;
+            let is_auto = params.automation;
+            let observer = params.observer.clone();
+            let first_params = params.clone();
+            if params.lossless_quality {
+                params.password.zeroize();
+            }
             let mut outcome = AssertUnwindSafe(run_session(
-                params.clone(),
+                first_params,
                 generation,
                 active_clip_gen.clone(),
                 tx.clone(),
                 &mut rx,
                 hub.clone(),
                 audio_enabled.clone(),
+                frame_seq.clone(),
+                frame_notify.clone(),
             ))
             .catch_unwind()
             .await;
@@ -1154,44 +1357,63 @@ impl RdpManager {
             if black_screen && !params.lossless_quality {
                 info!(session_id = %sid, "Retrying session in classic lossless mode after black screen");
                 params.lossless_quality = true;
+                let retry_params = params.clone();
+                params.password.zeroize();
                 outcome = AssertUnwindSafe(run_session(
-                    params.clone(),
+                    retry_params,
                     generation,
                     active_clip_gen.clone(),
                     tx.clone(),
                     &mut rx,
                     hub.clone(),
                     audio_enabled,
+                    frame_seq.clone(),
+                    frame_notify.clone(),
                 ))
                 .catch_unwind()
                 .await;
             }
+            params.password.zeroize();
 
             match outcome {
                 Ok(Ok(())) => {
-                    hub.send_status(&SessionStatusPayload {
-                        session_id: &sid,
-                        state: "disconnected",
-                        code: None,
-                        message: "已中斷連線",
-                        width: params.width,
-                        height: params.height,
-                        rtt_ms: None,
-                    });
+                    if let Some(ref obs) = observer {
+                        obs(SessionLifecycleEvent::Disconnected);
+                    }
+                    if !is_auto {
+                        hub.send_status(&SessionStatusPayload {
+                            session_id: &sid,
+                            state: "disconnected",
+                            code: None,
+                            message: "已中斷連線",
+                            width: params.width,
+                            height: params.height,
+                            rtt_ms: None,
+                        });
+                    }
                 }
                 Ok(Err(err)) => {
                     let full_detail = format!("{err:?} | {err:#}");
                     error!(session_id = %sid, detail = %full_detail, "RDP session ended with error");
-                    let (code, friendly) = classify_error_text(&full_detail);
-                    hub.send_status(&SessionStatusPayload {
-                        session_id: &sid,
-                        state: "error",
-                        code: Some(code),
-                        message: &friendly,
-                        width: params.width,
-                        height: params.height,
-                        rtt_ms: None,
-                    });
+                    if let Some(ref obs) = observer {
+                        let (auto_code, auto_msg) = classify_automation_error(&full_detail);
+                        obs(SessionLifecycleEvent::Error {
+                            code: auto_code.to_string(),
+                            message: auto_msg,
+                        });
+                    }
+                    if !is_auto {
+                        let (code, friendly) = classify_error_text(&full_detail);
+                        hub.send_status(&SessionStatusPayload {
+                            session_id: &sid,
+                            state: "error",
+                            code: Some(code),
+                            message: &friendly,
+                            width: params.width,
+                            height: params.height,
+                            rtt_ms: None,
+                        });
+                    }
                 }
                 Err(panic_payload) => {
                     let msg = if let Some(s) = panic_payload.downcast_ref::<&str>() {
@@ -1202,18 +1424,27 @@ impl RdpManager {
                         "內部錯誤".to_string()
                     };
                     error!(session_id = %sid, panic = %msg, "RDP session task panicked");
-                    hub.send_status(&SessionStatusPayload {
-                        session_id: &sid,
-                        state: "error",
-                        code: Some("INTERNAL"),
-                        message: &format!("內部錯誤：{msg}"),
-                        width: params.width,
-                        height: params.height,
-                        rtt_ms: None,
-                    });
+                    if let Some(ref obs) = observer {
+                        obs(SessionLifecycleEvent::Error {
+                            code: "internal_error".to_string(),
+                            message: format!("內部錯誤：{msg}"),
+                        });
+                    }
+                    if !is_auto {
+                        hub.send_status(&SessionStatusPayload {
+                            session_id: &sid,
+                            state: "error",
+                            code: Some("INTERNAL"),
+                            message: &format!("內部錯誤：{msg}"),
+                            width: params.width,
+                            height: params.height,
+                            rtt_ms: None,
+                        });
+                    }
                 }
             }
 
+            frame_notify.notify_waiters();
             if let Ok(mut map) = sessions.lock() {
                 if map.get(&sid).is_some_and(|h| h.generation == generation) {
                     map.remove(&sid);
@@ -1304,6 +1535,72 @@ impl RdpManager {
             FastPathInputEvent::KeyboardEvent(KeyboardFlags::RELEASE, 0x1D),
         ];
         self.send_fastpath(session_id, events);
+    }
+
+    pub fn send_fastpath_checked(
+        &self,
+        session_id: &str,
+        events: Vec<FastPathInputEvent>,
+    ) -> Result<()> {
+        let tx = {
+            let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(session_id).map(|h| h.tx.clone())
+        }
+        .ok_or_else(|| anyhow!("連線不存在或已中斷"))?;
+        tx.send(SessionInput::FastPath(events))
+            .map_err(|_| anyhow!("連線已中斷"))
+    }
+
+    pub fn frame_tracker(&self, session_id: &str) -> Option<(Arc<AtomicU64>, Arc<Notify>)> {
+        let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(session_id)
+            .map(|h| (h.frame_seq.clone(), h.frame_notify.clone()))
+    }
+
+    pub async fn snapshot_frame(
+        &self,
+        session_id: &str,
+        region: Option<CaptureRegion>,
+        hide_cursor: bool,
+    ) -> Result<FrameSnapshot> {
+        let tx = {
+            let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(session_id).map(|h| h.tx.clone())
+        }
+        .ok_or_else(|| anyhow!("連線不存在或已中斷"))?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.send(SessionInput::Snapshot {
+            region,
+            hide_cursor,
+            reply: reply_tx,
+        })
+        .map_err(|_| anyhow!("連線已中斷"))?;
+        tokio::time::timeout(Duration::from_secs(5), reply_rx)
+            .await
+            .map_err(|_| anyhow!("擷取遠端畫面逾時"))?
+            .map_err(|_| anyhow!("連線已中斷"))?
+    }
+
+    pub async fn hash_region(
+        &self,
+        session_id: &str,
+        region: Option<CaptureRegion>,
+    ) -> Result<RegionHash> {
+        let tx = {
+            let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(session_id).map(|h| h.tx.clone())
+        }
+        .ok_or_else(|| anyhow!("連線不存在或已中斷"))?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.send(SessionInput::HashRegion {
+            region,
+            reply: reply_tx,
+        })
+        .map_err(|_| anyhow!("連線已中斷"))?;
+        tokio::time::timeout(Duration::from_secs(5), reply_rx)
+            .await
+            .map_err(|_| anyhow!("計算畫面雜湊逾時"))?
+            .map_err(|_| anyhow!("連線已中斷"))?
     }
 
     /// Synchronize remote CapsLock / NumLock / ScrollLock LED & input states with local host.
@@ -1456,38 +1753,191 @@ impl RdpManager {
     }
 }
 
+struct CachedPointer {
+    width: u16,
+    height: u16,
+    hotspot_x: u16,
+    hotspot_y: u16,
+    rgba: Vec<u8>,
+}
+
+fn clamp_region(
+    region: Option<CaptureRegion>,
+    fb_w: u16,
+    fb_h: u16,
+) -> Result<(u16, u16, u16, u16)> {
+    if fb_w == 0 || fb_h == 0 {
+        return Err(anyhow!("遠端畫面尚未就緒"));
+    }
+    match region {
+        None => Ok((0, 0, fb_w, fb_h)),
+        Some(r) => {
+            if r.width == 0 || r.height == 0 {
+                return Err(anyhow!("截圖區域寬高必須大於 0"));
+            }
+            if r.x >= fb_w || r.y >= fb_h {
+                return Err(anyhow!(
+                    "截圖區域起點 ({}, {}) 超出遠端畫面 ({}x{})",
+                    r.x,
+                    r.y,
+                    fb_w,
+                    fb_h
+                ));
+            }
+            let w = r.width.min(fb_w - r.x);
+            let h = r.height.min(fb_h - r.y);
+            Ok((r.x, r.y, w, h))
+        }
+    }
+}
+
+pub(crate) fn extract_region_rgba(
+    fb: &[u8],
+    fb_w: u16,
+    fb_h: u16,
+    region: Option<CaptureRegion>,
+) -> Result<(u16, u16, u16, u16, Vec<u8>)> {
+    let (rx, ry, rw, rh) = clamp_region(region, fb_w, fb_h)?;
+    let stride = fb_w as usize * 4;
+    let need = stride.saturating_mul(fb_h as usize);
+    if fb.len() < need {
+        return Err(anyhow!("遠端畫布緩衝區大小異常"));
+    }
+    let row_bytes = rw as usize * 4;
+    let mut out = Vec::with_capacity(row_bytes * rh as usize);
+    for row in 0..rh as usize {
+        let off = (ry as usize + row) * stride + rx as usize * 4;
+        out.extend_from_slice(&fb[off..off + row_bytes]);
+    }
+    Ok((rx, ry, rw, rh, out))
+}
+
+pub(crate) fn hash_region_rgba(
+    fb: &[u8],
+    fb_w: u16,
+    fb_h: u16,
+    region: Option<CaptureRegion>,
+) -> Result<(u16, u16, u64)> {
+    let (rx, ry, rw, rh) = clamp_region(region, fb_w, fb_h)?;
+    let stride = fb_w as usize * 4;
+    let need = stride.saturating_mul(fb_h as usize);
+    if fb.len() < need {
+        return Err(anyhow!("遠端畫布緩衝區大小異常"));
+    }
+    let row_bytes = rw as usize * 4;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for row in 0..rh as usize {
+        let off = (ry as usize + row) * stride + rx as usize * 4;
+        for &b in &fb[off..off + row_bytes] {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    Ok((rw, rh, h))
+}
+
+fn blend_pointer_onto_rgba(
+    dst: &mut [u8],
+    rx: u16,
+    ry: u16,
+    rw: u16,
+    rh: u16,
+    pointer: &CachedPointer,
+    cursor_x: i32,
+    cursor_y: i32,
+) {
+    if pointer.width == 0 || pointer.height == 0 {
+        return;
+    }
+    let expected = pointer.width as usize * pointer.height as usize * 4;
+    if pointer.rgba.len() < expected {
+        return;
+    }
+    let origin_x = cursor_x - pointer.hotspot_x as i32 - rx as i32;
+    let origin_y = cursor_y - pointer.hotspot_y as i32 - ry as i32;
+    for py in 0..pointer.height as i32 {
+        let dy = origin_y + py;
+        if dy < 0 || dy >= rh as i32 {
+            continue;
+        }
+        for px in 0..pointer.width as i32 {
+            let dx = origin_x + px;
+            if dx < 0 || dx >= rw as i32 {
+                continue;
+            }
+            let si = (py as usize * pointer.width as usize + px as usize) * 4;
+            let sa = pointer.rgba[si + 3] as u32;
+            if sa == 0 {
+                continue;
+            }
+            let di = (dy as usize * rw as usize + dx as usize) * 4;
+            if sa == 255 {
+                dst[di..di + 4].copy_from_slice(&pointer.rgba[si..si + 4]);
+            } else {
+                let inv = 255 - sa;
+                dst[di] = ((pointer.rgba[si] as u32 * sa + dst[di] as u32 * inv) / 255) as u8;
+                dst[di + 1] =
+                    ((pointer.rgba[si + 1] as u32 * sa + dst[di + 1] as u32 * inv) / 255) as u8;
+                dst[di + 2] =
+                    ((pointer.rgba[si + 2] as u32 * sa + dst[di + 2] as u32 * inv) / 255) as u8;
+                dst[di + 3] = 255;
+            }
+        }
+    }
+}
+
 async fn run_session(
-    params: ConnectParams,
+    mut params: ConnectParams,
     session_gen: u64,
     active_clip_gen: Arc<AtomicU64>,
     input_tx: mpsc::UnboundedSender<SessionInput>,
     input_rx: &mut mpsc::UnboundedReceiver<SessionInput>,
     hub: StreamHub,
     audio_enabled: Arc<AtomicBool>,
+    frame_seq: Arc<AtomicU64>,
+    frame_notify: Arc<Notify>,
 ) -> Result<()> {
     #[cfg(not(windows))]
     let _ = (session_gen, &active_clip_gen);
     let sid = params.session_id.clone();
-    let host = params.host.trim().to_string();
+    let host_raw = params.host.trim();
+    let host = host_raw
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host_raw)
+        .to_string();
     let width = params.width.clamp(640, 4096) & !1;
     let height = params.height.clamp(480, 2160) & !1;
+    let is_auto = params.automation;
 
-    hub.send_status(&SessionStatusPayload {
-        session_id: &sid,
-        state: "connecting",
-        code: None,
-        message: &format!("{}:{}", host, params.port),
-        width,
-        height,
-        rtt_ms: None,
-    });
+    if let Some(ref obs) = params.observer {
+        obs(SessionLifecycleEvent::Connecting);
+    }
+    if !is_auto {
+        hub.send_status(&SessionStatusPayload {
+            session_id: &sid,
+            state: "connecting",
+            code: None,
+            message: &format!("{}:{}", host, params.port),
+            width,
+            height,
+            rtt_ms: None,
+        });
+    }
 
     let t0 = Instant::now();
-    let addr_str = format!("{}:{}", host, params.port);
-    let tcp_stream = tokio::time::timeout(Duration::from_secs(12), TcpStream::connect(&addr_str))
-        .await
-        .map_err(|_| anyhow!("連線逾時：{addr_str}"))?
-        .with_context(|| format!("TCP 連線失敗：{addr_str}"))?;
+    let addr_display = if host.contains(':') {
+        format!("[{host}]:{}", params.port)
+    } else {
+        format!("{host}:{}", params.port)
+    };
+    let tcp_stream = tokio::time::timeout(
+        Duration::from_secs(12),
+        TcpStream::connect((host.as_str(), params.port)),
+    )
+    .await
+    .map_err(|_| anyhow!("連線逾時：{addr_display}"))?
+    .with_context(|| format!("TCP 連線失敗：{addr_display}"))?;
 
     let _ = tcp_stream.set_nodelay(true);
     let rtt_ms = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
@@ -1496,7 +1946,7 @@ async fn run_session(
     let config = ironrdp_connector::Config {
         credentials: Credentials::UsernamePassword {
             username: params.username.clone(),
-            password: params.password.clone(),
+            password: std::mem::take(&mut params.password),
         },
         domain: params.domain.clone().filter(|d| !d.trim().is_empty()),
         enable_tls: true,
@@ -1594,7 +2044,7 @@ async fn run_session(
         MutableRdpsndBackend::new(audio_enabled),
     )));
 
-    if params.clipboard_enabled {
+    if params.clipboard_enabled && !is_auto {
         let proxy = SessionClipboardProxy {
             tx: input_tx.clone(),
         };
@@ -1636,8 +2086,15 @@ async fn run_session(
         .context("RDP 交握失敗")?;
 
     let initial_stream = framed.into_inner_no_leftover();
-    let (tls_stream, server_public_key) =
+    let (tls_stream, server_public_key, cert_fingerprint) =
         upgrade_rdp_tls(initial_stream, &host, params.accept_self_signed_tls).await?;
+
+    // Verify certificate fingerprint (TOFU / pinned) BEFORE sending credentials via CredSSP.
+    if let Some(ref verify) = params.cert_verifier {
+        if let Err(reason) = verify(&cert_fingerprint) {
+            return Err(anyhow!("[CERT_MISMATCH] {reason}"));
+        }
+    }
 
     let upgraded = mark_as_upgraded(should_upgrade, &mut connector);
     let mut upgraded_framed = TokioFramed::new(tls_stream);
@@ -1706,15 +2163,24 @@ async fn run_session(
         "RDP session active"
     );
 
-    hub.send_status(&SessionStatusPayload {
-        session_id: &sid,
-        state: "connected",
-        code: None,
-        message: "已連線",
-        width: fb_w,
-        height: fb_h,
-        rtt_ms: Some(rtt_ms),
-    });
+    if let Some(ref obs) = params.observer {
+        obs(SessionLifecycleEvent::Connected {
+            width: fb_w,
+            height: fb_h,
+            cert_fingerprint: cert_fingerprint.clone(),
+        });
+    }
+    if !is_auto {
+        hub.send_status(&SessionStatusPayload {
+            session_id: &sid,
+            state: "connected",
+            code: None,
+            message: "已連線",
+            width: fb_w,
+            height: fb_h,
+            rtt_ms: Some(rtt_ms),
+        });
+    }
 
     {
         let chans: Vec<String> = connection_result
@@ -1743,10 +2209,16 @@ async fn run_session(
 
     // Sync local CapsLock / NumLock / ScrollLock state immediately after session activation
     // (mstsc parity), guarded by server Fast-Path input support per MS-RDPBCGR 2.2.8.1.2.
+    // Automation sessions always start with a clean lock state independent of the host keyboard.
     #[cfg(windows)]
     if supports_fastpath_input(input_flags) {
-        let (scroll, num, caps) = crate::keyboard_hook::read_local_lock_states();
-        let sync_ev = [FastPathInputEvent::SyncEvent(build_sync_flags(scroll, num, caps))];
+        let sync_flags = if is_auto {
+            SynchronizeFlags::empty()
+        } else {
+            let (scroll, num, caps) = crate::keyboard_hook::read_local_lock_states();
+            build_sync_flags(scroll, num, caps)
+        };
+        let sync_ev = [FastPathInputEvent::SyncEvent(sync_flags)];
         if let Ok(outputs) = active_stage.process_fastpath_input(&mut image, &sync_ev) {
             for out in outputs {
                 if let ActiveStageOutput::ResponseFrame(frame) = out {
@@ -1799,6 +2271,9 @@ async fn run_session(
     let mut dirty_batch = DirtyBatch::default();
     let mut dirty_since: Option<Instant> = None;
     let mut last_kbd_input_at: Option<Instant> = None;
+    let mut cached_pointer: Option<CachedPointer> = None;
+    let mut pointer_visible = true;
+    let mut last_cursor_pos: Option<(i32, i32)> = None;
     let max_coalesce = Duration::from_millis(if params.lossless_quality { 12 } else { 8 });
     let mut frame_flush_tick = tokio::time::interval(Duration::from_millis(4));
     frame_flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1823,12 +2298,20 @@ async fn run_session(
                 for input in batch_inputs {
                     match input {
                         SessionInput::FastPath(events) => {
-                            if events.iter().any(|ev| matches!(
-                                ev,
-                                FastPathInputEvent::KeyboardEvent(..)
-                                    | FastPathInputEvent::UnicodeKeyboardEvent(..)
-                            )) {
-                                last_kbd_input_at = Some(Instant::now());
+                            for ev in &events {
+                                match ev {
+                                    FastPathInputEvent::KeyboardEvent(..)
+                                    | FastPathInputEvent::UnicodeKeyboardEvent(..) => {
+                                        last_kbd_input_at = Some(Instant::now());
+                                    }
+                                    FastPathInputEvent::MouseEvent(m) => {
+                                        last_cursor_pos = Some((m.x_position as i32, m.y_position as i32));
+                                    }
+                                    FastPathInputEvent::MouseEventEx(m) => {
+                                        last_cursor_pos = Some((m.x_position as i32, m.y_position as i32));
+                                    }
+                                    _ => {}
+                                }
                             }
                             // Filter against the live server input flags, including updates
                             // received during reactivation.
@@ -1982,6 +2465,43 @@ async fn run_session(
                                         }
                                     }
                                 }
+                                SessionInput::Snapshot {
+                                    region,
+                                    hide_cursor,
+                                    reply,
+                                } => {
+                                    let res = extract_region_rgba(image.data(), fb_w, fb_h, region)
+                                        .map(|(rx, ry, rw, rh, mut rgba)| {
+                                            if !hide_cursor && pointer_visible {
+                                                if let (Some(ptr), Some((cx, cy))) =
+                                                    (&cached_pointer, last_cursor_pos)
+                                                {
+                                                    blend_pointer_onto_rgba(
+                                                        &mut rgba, rx, ry, rw, rh, ptr, cx, cy,
+                                                    );
+                                                }
+                                            }
+                                            FrameSnapshot {
+                                                width: rw,
+                                                height: rh,
+                                                full_width: fb_w,
+                                                full_height: fb_h,
+                                                frame_seq: frame_seq.load(Ordering::Acquire),
+                                                rgba,
+                                            }
+                                        });
+                                    let _ = reply.send(res);
+                                }
+                                SessionInput::HashRegion { region, reply } => {
+                                    let res = hash_region_rgba(image.data(), fb_w, fb_h, region)
+                                        .map(|(rw, rh, hash)| RegionHash {
+                                            width: rw,
+                                            height: rh,
+                                            frame_seq: frame_seq.load(Ordering::Acquire),
+                                            hash,
+                                        });
+                                    let _ = reply.send(res);
+                                }
                                 SessionInput::FastPath(_) => unreachable!(),
                             }
                         }
@@ -2070,13 +2590,19 @@ async fn run_session(
                                 // A non-empty response frame right after graphics updates (e.g. FrameMarker::End -> FrameAck)
                                 // signals a complete remote frame boundary; flush immediately for lowest latency!
                                 if !dirty_batch.is_empty() {
-                                    dirty_batch.flush(&hub, &sid, &image);
+                                    if !is_auto {
+                                        dirty_batch.flush(&hub, &sid, &image);
+                                    } else {
+                                        dirty_batch.clear();
+                                    }
                                     dirty_since = None;
                                 }
                             }
                         }
                         ActiveStageOutput::GraphicsUpdate(region) => {
                             graphics_updates_since_activate = graphics_updates_since_activate.saturating_add(1);
+                            frame_seq.fetch_add(1, Ordering::Release);
+                            frame_notify.notify_waiters();
                             if graphics_updates_since_activate == 1 {
                                 info!(
                                     session_id = %sid,
@@ -2087,26 +2613,45 @@ async fn run_session(
                                     "First graphics update received"
                                 );
                             }
-                            if dirty_batch.is_empty() {
-                                dirty_since = Some(Instant::now());
+                            if !is_auto {
+                                if dirty_batch.is_empty() {
+                                    dirty_since = Some(Instant::now());
+                                }
+                                dirty_batch.push(region.left, region.top, region.right, region.bottom);
                             }
-                            dirty_batch.push(region.left, region.top, region.right, region.bottom);
                         }
                         ActiveStageOutput::PointerDefault => {
-                            hub.send_pointer_default(&sid);
+                            pointer_visible = true;
+                            cached_pointer = None;
+                            if !is_auto {
+                                hub.send_pointer_default(&sid);
+                            }
                         }
                         ActiveStageOutput::PointerHidden => {
-                            hub.send_pointer_hidden(&sid);
+                            pointer_visible = false;
+                            if !is_auto {
+                                hub.send_pointer_hidden(&sid);
+                            }
                         }
                         ActiveStageOutput::PointerBitmap(pointer) => {
-                            hub.send_pointer_bitmap(
-                                &sid,
-                                pointer.width,
-                                pointer.height,
-                                pointer.hotspot_x,
-                                pointer.hotspot_y,
-                                &pointer.bitmap_data,
-                            );
+                            pointer_visible = true;
+                            cached_pointer = Some(CachedPointer {
+                                width: pointer.width,
+                                height: pointer.height,
+                                hotspot_x: pointer.hotspot_x,
+                                hotspot_y: pointer.hotspot_y,
+                                rgba: pointer.bitmap_data.clone(),
+                            });
+                            if !is_auto {
+                                hub.send_pointer_bitmap(
+                                    &sid,
+                                    pointer.width,
+                                    pointer.height,
+                                    pointer.hotspot_x,
+                                    pointer.hotspot_y,
+                                    &pointer.bitmap_data,
+                                );
+                            }
                         }
                         ActiveStageOutput::SaveSessionInfo { logon_complete } => {
                             info!(
@@ -2154,7 +2699,11 @@ async fn run_session(
                             info!(session_id = %sid, "Received Server DeactivateAll; starting reactivation");
                             dirty_batch.clear();
                             dirty_since = None;
-                            hub.send_pointer_default(&sid);
+                            cached_pointer = None;
+                            pointer_visible = true;
+                            if !is_auto {
+                                hub.send_pointer_default(&sid);
+                            }
                             let mut connection_activation = activation_factory.create();
                             let mut buf = ironrdp_core::WriteBuf::new();
                             loop {
@@ -2210,15 +2759,23 @@ async fn run_session(
                                             input_flags = ?input_flags,
                                             "RDP session reactivated"
                                         );
-                                        hub.send_status(&SessionStatusPayload {
-                                            session_id: &sid,
-                                            state: "connected",
-                                            code: None,
-                                            message: "已連線",
-                                            width: fb_w,
-                                            height: fb_h,
-                                            rtt_ms: Some(rtt_ms),
-                                        });
+                                        if let Some(ref obs) = params.observer {
+                                            obs(SessionLifecycleEvent::Resized {
+                                                width: fb_w,
+                                                height: fb_h,
+                                            });
+                                        }
+                                        if !is_auto {
+                                            hub.send_status(&SessionStatusPayload {
+                                                session_id: &sid,
+                                                state: "connected",
+                                                code: None,
+                                                message: "已連線",
+                                                width: fb_w,
+                                                height: fb_h,
+                                                rtt_ms: Some(rtt_ms),
+                                            });
+                                        }
                                         break;
                                     }
                                     ironrdp_connector::connection_activation::ConnectionActivationState::Redirected {
@@ -2239,8 +2796,17 @@ async fn run_session(
                             let r_str = format!("{reason:?}");
                             info!(session_id = %sid, reason = %r_str, "Server terminated RDP session");
                             let lower = r_str.to_lowercase();
-                            if lower.contains("logon") || lower.contains("credential") || lower.contains("password") {
-                                return Err(anyhow!("[AUTH_FAILED] {r_str}"));
+                            if lower.contains("logon")
+                                || lower.contains("credential")
+                                || lower.contains("password")
+                                || lower.contains("locked")
+                                || lower.contains("disabled")
+                                || lower.contains("expired")
+                                || lower.contains("denied")
+                                || lower.contains("privileges")
+                                || lower.contains("access")
+                            {
+                                return Err(anyhow!("{r_str}"));
                             }
                             break 'outer;
                         }
@@ -3023,6 +3589,9 @@ mod tests {
                 shared_folder: None,
                 accept_self_signed_tls: true,
                 scale: 100,
+                automation: false,
+                cert_verifier: None,
+                observer: None,
             })
         });
 
@@ -3055,7 +3624,13 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         mgr.sessions.lock().unwrap().insert(
             "s1".into(),
-            SessionHandle { generation: 1, tx, audio_enabled: Arc::new(AtomicBool::new(true)) },
+            SessionHandle {
+                generation: 1,
+                tx,
+                audio_enabled: Arc::new(AtomicBool::new(true)),
+                frame_seq: Arc::new(AtomicU64::new(0)),
+                frame_notify: Arc::new(Notify::new()),
+            },
         );
         mgr.handle_ws_input(&[0x10, 2, 0, b's', b'1', 0x1E, 2]);
         mgr.handle_ws_input(&[0x10, 2, 0, b's', b'1', 0x1E, 0]);
@@ -3080,7 +3655,16 @@ mod tests {
         mgr.set_active_session(Some("B"));
         {
             let mut map = mgr.sessions.lock().unwrap();
-            map.insert("B".into(), SessionHandle { generation: 2, tx, audio_enabled: Arc::new(AtomicBool::new(true)) });
+            map.insert(
+                "B".into(),
+                SessionHandle {
+                    generation: 2,
+                    tx,
+                    audio_enabled: Arc::new(AtomicBool::new(true)),
+                    frame_seq: Arc::new(AtomicU64::new(0)),
+                    frame_notify: Arc::new(Notify::new()),
+                },
+            );
             mgr.register_clipboard("B", 2);
             mgr.register_clipboard("A", 1);
         }
@@ -3106,8 +3690,26 @@ mod tests {
         let audio2 = Arc::new(AtomicBool::new(true));
         {
             let mut map = mgr.sessions.lock().unwrap();
-            map.insert("dup-sid".into(), SessionHandle { generation: gen1, tx: tx1, audio_enabled: audio1 });
-            map.insert("dup-sid".into(), SessionHandle { generation: gen2, tx: tx2, audio_enabled: audio2.clone() });
+            map.insert(
+                "dup-sid".into(),
+                SessionHandle {
+                    generation: gen1,
+                    tx: tx1,
+                    audio_enabled: audio1,
+                    frame_seq: Arc::new(AtomicU64::new(0)),
+                    frame_notify: Arc::new(Notify::new()),
+                },
+            );
+            map.insert(
+                "dup-sid".into(),
+                SessionHandle {
+                    generation: gen2,
+                    tx: tx2,
+                    audio_enabled: audio2.clone(),
+                    frame_seq: Arc::new(AtomicU64::new(0)),
+                    frame_notify: Arc::new(Notify::new()),
+                },
+            );
             // Stale gen1 cleanup MUST NOT remove gen2
             if map.get("dup-sid").is_some_and(|h| h.generation == gen1) {
                 map.remove("dup-sid");

@@ -28,6 +28,7 @@ argon2 = "0.5"
 aes-gcm = "0.10"
 zeroize = { version = "1", features = ["derive"] }
 keyring = "4.2"
+png = "0.17"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 mist-stream = { path = "../crates/mist-stream" }
 
@@ -62,6 +63,10 @@ windows-sys = { version = "0.59", features = [
   "Win32_System_Com",
   "Win32_System_DataExchange",
   "Win32_Storage_FileSystem",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Security_Credentials",
+  "Win32_System_Console",
 ] }
 
 [profile.release]

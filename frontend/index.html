@@ -256,6 +256,16 @@
                 <div class="switch-row"><strong data-i18n="closeToTray">關閉視窗時縮到系統匣常駐</strong><button type="button" class="toggle on" id="toggleCloseToTray" role="switch" aria-checked="true" data-i18n-aria-label="closeToTray"></button></div>
                 <p class="vault-caption hidden" id="autostartNetWarn" data-i18n="autostartNetworkDriveWarn">目前從網路磁碟執行，開機網路尚未掛載時可能無法自動啟動，建議將程式移至本機磁碟</p>
               </div>
+              <div class="settings-card" id="automationCard">
+                <strong data-i18n="automationTitle">本機 AI 自動化 API</strong>
+                <div class="switch-row"><strong data-i18n="automationEnable">啟用本機控制介面（僅 127.0.0.1）</strong><button type="button" class="toggle" id="toggleAutomationApi" role="switch" aria-checked="false" data-i18n-aria-label="automationEnable"></button></div>
+                <p class="vault-caption" data-i18n="automationDesc">提供獨立背景 RDP 連線、遠端像素截圖與鍵鼠操作，僅限本機 Bearer Token 存取，且與手動分頁完全隔離</p>
+                <div class="muted hidden" id="automationEndpointInfo"></div>
+                <div class="field-row hidden" id="automationActionsRow">
+                  <button data-i18n="automationCopyTokenFile" type="button" class="btn btn-sm" id="btnCopyAutomationFile">複製連線資訊檔路徑</button>
+                  <button data-i18n="automationRotateToken" type="button" class="btn btn-sm" id="btnRotateAutomationToken">重設 Token</button>
+                </div>
+              </div>
               <div class="settings-card" id="updateCard">
                 <strong data-i18n="appUpdate">軟體更新</strong>
                 <div class="muted" id="updateStatus">—</div>

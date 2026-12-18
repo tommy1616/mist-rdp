@@ -342,5 +342,13 @@ window.I18N['en'] = {
   "mistVddAutoUpgrading": "Outdated MistVDD detected. Requesting administrator access to upgrade to v{version}…",
   "mistVddInstalled": "MistVDD driver ready (v{version})",
   "mistVddInstallPending": "MistVDD driver installed. Restart Windows or check Device Manager to finish activating it",
+  "automationTitle": "Local AI Automation API",
+  "automationEnable": "Enable local control API (127.0.0.1 only)",
+  "automationDesc": "Provides isolated background RDP sessions, remote-pixel PNG screenshots, and keyboard/mouse control protected by a local Bearer token",
+  "automationRunningInfo": "{url} · {sessions} active AI sessions · Config: {file}",
+  "automationCopyTokenFile": "Copy token file path",
+  "automationPathCopied": "Copied token file path",
+  "automationRotateToken": "Rotate token",
+  "automationTokenRotated": "Local automation token rotated",
   "noRecentSessions": "No recent connections"
 };
