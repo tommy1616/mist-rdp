@@ -1092,36 +1092,55 @@ pub fn classify_automation_error(raw: &str) -> (&'static str, String) {
         let short = raw.split(" | ").next().unwrap_or(raw).trim();
         return ("host_unreachable", format!("無法連線至主機：{short}"));
     }
-    if lower.contains("account_locked_out") || lower.contains("0xc0000234") {
+    if lower.contains("account_locked_out")
+        || lower.contains("accountlockedout")
+        || lower.contains("account locked")
+        || lower.contains("0xc0000234")
+    {
         return ("account_locked", "帳號已被鎖定".to_string());
     }
     if lower.contains("logon_type_not_granted")
+        || lower.contains("logontypenotgranted")
         || lower.contains("0xc000015b")
         || lower.contains("errinfo_logon_type_not_granted")
         || lower.contains("insufficient_privileges")
+        || lower.contains("insufficient access privileges")
         || lower.contains("remote desktop users")
         || lower.contains("not allowed to sign in remotely")
+        || lower.contains("not licensed to accept remote connections")
         || lower.contains("errinfo_denied_by_server")
+        || lower.contains("server denied the connection")
+        || lower.contains("denied the connection")
         || lower.contains("0x00000005")
         || lower.contains("0xc0000022")
         || lower.contains("access_denied")
         || lower.contains("accessdenied")
+        || lower.contains("access denied")
     {
         return ("no_remote_permission", "帳號沒有遠端登入權限".to_string());
     }
     if lower.contains("password_expired")
+        || lower.contains("passwordexpired")
+        || lower.contains("password expired")
         || lower.contains("password_must_change")
         || lower.contains("0xc0000071")
         || lower.contains("0xc0000224")
     {
         return ("auth_failed", "密碼已過期或需要變更".to_string());
     }
-    if lower.contains("account_disabled") || lower.contains("0xc0000072") {
+    if lower.contains("account_disabled")
+        || lower.contains("accountdisabled")
+        || lower.contains("account disabled")
+        || lower.contains("0xc0000072")
+    {
         return ("auth_failed", "帳號已被停用".to_string());
     }
     if lower.contains("logon_failure")
         || lower.contains("logonfailure")
         || lower.contains("logon_denied")
+        || lower.contains("logondenied")
+        || lower.contains("logon failed")
+        || lower.contains("logon error")
         || lower.contains("0xc000006d")
         || lower.contains("0xc000006a")
         || lower.contains("0x8009030c")
@@ -1129,6 +1148,10 @@ pub fn classify_automation_error(raw: &str) -> (&'static str, String) {
         || lower.contains("wrongpassword")
         || lower.contains("invalid_credentials")
         || lower.contains("invalidcredentials")
+        || lower.contains("invalid credentials")
+        || lower.contains("saved user credentials")
+        || lower.contains("enter their credentials")
+        || lower.contains("fresh credentials")
         || lower.contains("bad_password")
         || lower.contains("credssp")
         || lower.contains("ntlm")
@@ -1159,22 +1182,47 @@ pub fn classify_automation_error(raw: &str) -> (&'static str, String) {
 pub fn classify_error_text(raw: &str) -> (&'static str, String) {
     let lower = raw.to_lowercase();
 
-    if lower.contains("account_locked_out") || lower.contains("0xc0000234") {
+    if lower.contains("account_locked_out")
+        || lower.contains("accountlockedout")
+        || lower.contains("account locked")
+        || lower.contains("0xc0000234")
+    {
         return ("AUTH_FAILED", "帳號已被鎖定".to_string());
     }
+    if lower.contains("logon_type_not_granted")
+        || lower.contains("logontypenotgranted")
+        || lower.contains("0xc000015b")
+        || lower.contains("errinfo_logon_type_not_granted")
+        || lower.contains("insufficient_privileges")
+        || lower.contains("insufficient access privileges")
+        || lower.contains("remote desktop users")
+        || lower.contains("not allowed to sign in remotely")
+        || lower.contains("server denied the connection")
+    {
+        return ("AUTH_FAILED", "帳號沒有遠端登入權限".to_string());
+    }
     if lower.contains("password_expired")
+        || lower.contains("passwordexpired")
+        || lower.contains("password expired")
         || lower.contains("password_must_change")
         || lower.contains("0xc0000071")
         || lower.contains("0xc0000224")
     {
         return ("AUTH_FAILED", "密碼已過期或需要變更".to_string());
     }
-    if lower.contains("account_disabled") || lower.contains("0xc0000072") {
+    if lower.contains("account_disabled")
+        || lower.contains("accountdisabled")
+        || lower.contains("account disabled")
+        || lower.contains("0xc0000072")
+    {
         return ("AUTH_FAILED", "帳號已被停用".to_string());
     }
     if lower.contains("logon_failure")
         || lower.contains("logonfailure")
         || lower.contains("logon_denied")
+        || lower.contains("logondenied")
+        || lower.contains("logon failed")
+        || lower.contains("logon error")
         || lower.contains("0xc000006d")
         || lower.contains("0xc000006a")
         || lower.contains("0x8009030c")
@@ -1182,9 +1230,14 @@ pub fn classify_error_text(raw: &str) -> (&'static str, String) {
         || lower.contains("wrongpassword")
         || lower.contains("invalid_credentials")
         || lower.contains("invalidcredentials")
+        || lower.contains("invalid credentials")
+        || lower.contains("saved user credentials")
+        || lower.contains("enter their credentials")
+        || lower.contains("fresh credentials")
         || lower.contains("bad_password")
         || lower.contains("access_denied")
         || lower.contains("accessdenied")
+        || lower.contains("access denied")
         || lower.contains("0xc0000022")
         || lower.contains("credssp")
         || lower.contains("ntlm")
@@ -1909,6 +1962,11 @@ async fn run_session(
     let width = params.width.clamp(640, 4096) & !1;
     let height = params.height.clamp(480, 2160) & !1;
     let is_auto = params.automation;
+    let addr_display = if host.contains(':') {
+        format!("[{host}]:{}", params.port)
+    } else {
+        format!("{host}:{}", params.port)
+    };
 
     if let Some(ref obs) = params.observer {
         obs(SessionLifecycleEvent::Connecting);
@@ -1918,7 +1976,7 @@ async fn run_session(
             session_id: &sid,
             state: "connecting",
             code: None,
-            message: &format!("{}:{}", host, params.port),
+            message: &addr_display,
             width,
             height,
             rtt_ms: None,
@@ -1926,11 +1984,6 @@ async fn run_session(
     }
 
     let t0 = Instant::now();
-    let addr_display = if host.contains(':') {
-        format!("[{host}]:{}", params.port)
-    } else {
-        format!("{host}:{}", params.port)
-    };
     let tcp_stream = tokio::time::timeout(
         Duration::from_secs(12),
         TcpStream::connect((host.as_str(), params.port)),
@@ -2601,8 +2654,10 @@ async fn run_session(
                         }
                         ActiveStageOutput::GraphicsUpdate(region) => {
                             graphics_updates_since_activate = graphics_updates_since_activate.saturating_add(1);
-                            frame_seq.fetch_add(1, Ordering::Release);
-                            frame_notify.notify_waiters();
+                            if is_auto {
+                                frame_seq.fetch_add(1, Ordering::Release);
+                                frame_notify.notify_waiters();
+                            }
                             if graphics_updates_since_activate == 1 {
                                 info!(
                                     session_id = %sid,
@@ -2635,14 +2690,15 @@ async fn run_session(
                         }
                         ActiveStageOutput::PointerBitmap(pointer) => {
                             pointer_visible = true;
-                            cached_pointer = Some(CachedPointer {
-                                width: pointer.width,
-                                height: pointer.height,
-                                hotspot_x: pointer.hotspot_x,
-                                hotspot_y: pointer.hotspot_y,
-                                rgba: pointer.bitmap_data.clone(),
-                            });
-                            if !is_auto {
+                            if is_auto {
+                                cached_pointer = Some(CachedPointer {
+                                    width: pointer.width,
+                                    height: pointer.height,
+                                    hotspot_x: pointer.hotspot_x,
+                                    hotspot_y: pointer.hotspot_y,
+                                    rgba: pointer.bitmap_data.clone(),
+                                });
+                            } else {
                                 hub.send_pointer_bitmap(
                                     &sid,
                                     pointer.width,
@@ -2804,7 +2860,9 @@ async fn run_session(
                                 || lower.contains("expired")
                                 || lower.contains("denied")
                                 || lower.contains("privileges")
-                                || lower.contains("access")
+                                || lower.contains("insufficient access")
+                                || lower.contains("access denied")
+                                || lower.contains("access_denied")
                             {
                                 return Err(anyhow!("{r_str}"));
                             }

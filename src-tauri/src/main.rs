@@ -47,7 +47,7 @@ pub(crate) struct AppState {
     ws_port: u16,
     ws_token: String,
     autostart: Mutex<autostart::AutostartManager>,
-    automation: Mutex<automation::AutomationManager>,
+    pub(crate) automation: Mutex<automation::AutomationManager>,
     quitting: Arc<AtomicBool>,
 }
 

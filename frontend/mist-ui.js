@@ -1083,9 +1083,11 @@ function wireMistUi() {
   $('btnMistVddInstall')?.addEventListener('click', () => runMistVddInstall(false));
   $('btnMistHostSettings')?.addEventListener('click', openMistHostSettingsDialog);
   const recheckVddOnShow = () => {
-    if (!mistState.vddAutoUpgradeAttempted && state.platform === 'windows') {
-      refreshMistHostStatus(true);
-    }
+    if (mistState.vddAutoUpgradeAttempted || state.platform !== 'windows') return;
+    // Only re-probe after focus/visibility when the initial check ran while hidden (tray autostart)
+    // or already reported a pending MistVDD upgrade — never re-enumerate SetupAPI on normal Alt-Tab.
+    if (mistState.hostStatus && mistState.hostStatus.window_visible && !mistState.hostStatus.vdd_needs_upgrade) return;
+    refreshMistHostStatus(true);
   };
   window.addEventListener('focus', recheckVddOnShow);
   document.addEventListener('visibilitychange', () => {

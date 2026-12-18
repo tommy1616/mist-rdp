@@ -2112,6 +2112,7 @@ window.addEventListener('i18n-changed', () => {
   updateAppSecurity({});
   renderVaultWorkspace();
   updateQuickKind();
+  if (state.automationStatus) renderAutomationStatus(state.automationStatus);
   if (typeof renderMistHostCard === 'function') renderMistHostCard();
   if (typeof renderMistRelayList === 'function') renderMistRelayList();
   const sess = state.sessions.get(state.activeTabId);
@@ -2212,6 +2213,7 @@ async function toggleAutomationApi() {
     renderAutomationStatus(status);
   } catch (err) {
     if (previous) renderAutomationStatus(previous);
+    else setSwitchState($('toggleAutomationApi'), !nextEnabled);
     notify(String(err), true);
   }
 }

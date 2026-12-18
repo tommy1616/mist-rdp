@@ -312,9 +312,18 @@ fn apply(app: &AppHandle, downloaded: &Path, _dir: &Path) -> Result<()> {
         let _ = std::fs::rename(&old, &exe);
         return Err(anyhow!("寫入新版本失敗，已還原舊版：{e}"));
     }
-    let restore = |why: String| -> anyhow::Error {
+    let mut automation_stopped = false;
+    let restore = |why: String, restart_auto: bool| -> anyhow::Error {
         let _ = std::fs::remove_file(&exe);
         let _ = std::fs::rename(&old, &exe);
+        if restart_auto {
+            use tauri::Manager;
+            if let Some(st) = app.try_state::<crate::AppState>() {
+                if let Ok(mut mgr) = st.automation.lock() {
+                    let _ = mgr.start_server_if_enabled();
+                }
+            }
+        }
         anyhow!("{why}，已還原舊版")
     };
     let svc = mist_stream::win_service::query_service_status();
@@ -327,17 +336,35 @@ fn apply(app: &AppHandle, downloaded: &Path, _dir: &Path) -> Result<()> {
             tracing::warn!(error = %e, "同步更新本機被控服務失敗，繼續啟動新版 MistRDP");
         }
     }
+    // Release any bound loopback Automation API port before launching the updated instance
+    // so a user-configured fixed port can bind immediately during `--relaunch`.
+    {
+        use tauri::Manager;
+        if let Some(st) = app.try_state::<crate::AppState>() {
+            if let Ok(mut mgr) = st.automation.lock() {
+                if mgr.status().running {
+                    mgr.stop_server();
+                    automation_stopped = true;
+                }
+            }
+        }
+    }
     // `--relaunch` tells the single-instance guard this is the freshly updated build taking over.
     let mut child = match std::process::Command::new(&exe).arg("--relaunch").spawn() {
         Ok(c) => c,
-        Err(e) => return Err(restore(format!("無法啟動新版本：{e}"))),
+        Err(e) => return Err(restore(format!("無法啟動新版本：{e}"), automation_stopped)),
     };
     // A build that starts and dies at once must not strand the user without a working program.
     std::thread::sleep(Duration::from_millis(2500));
     match child.try_wait() {
         Ok(None) => {}
-        Ok(Some(status)) => return Err(restore(format!("新版本啟動後立刻結束（{status}）"))),
-        Err(e) => return Err(restore(format!("無法確認新版本狀態：{e}"))),
+        Ok(Some(status)) => {
+            return Err(restore(
+                format!("新版本啟動後立刻結束（{status}）"),
+                automation_stopped,
+            ))
+        }
+        Err(e) => return Err(restore(format!("無法確認新版本狀態：{e}"), automation_stopped)),
     }
     let _ = std::fs::remove_file(downloaded);
     Ok(())

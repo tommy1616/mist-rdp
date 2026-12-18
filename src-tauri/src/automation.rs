@@ -519,6 +519,7 @@ impl KnownHostsStore {
 pub struct AuditLogger {
     path: PathBuf,
     lock: Arc<Mutex<()>>,
+    acl_applied: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl AuditLogger {
@@ -526,6 +527,7 @@ impl AuditLogger {
         Self {
             path,
             lock: Arc::new(Mutex::new(())),
+            acl_applied: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -564,6 +566,7 @@ impl AuditLogger {
                 let bak = self.path.with_extension("jsonl.old");
                 let _ = std::fs::remove_file(&bak);
                 let _ = std::fs::rename(&self.path, &bak);
+                self.acl_applied.store(false, Ordering::Release);
             }
         }
         #[cfg(unix)]
@@ -574,7 +577,7 @@ impl AuditLogger {
                 .append(true)
                 .mode(0o600)
                 .open(&self.path);
-            if res.is_ok() {
+            if res.is_ok() && !self.acl_applied.swap(true, Ordering::AcqRel) {
                 let _ = restrict_file_to_current_user(&self.path);
             }
             res
@@ -588,10 +591,14 @@ impl AuditLogger {
                     .open(&self.path)
                     .is_ok()
                 {
-                    let _ = restrict_file_to_current_user(&self.path);
+                    if restrict_file_to_current_user(&self.path).is_ok() {
+                        self.acl_applied.store(true, Ordering::Release);
+                    }
                 }
-            } else {
-                let _ = restrict_file_to_current_user(&self.path);
+            } else if !self.acl_applied.load(Ordering::Acquire)
+                && restrict_file_to_current_user(&self.path).is_ok()
+            {
+                self.acl_applied.store(true, Ordering::Release);
             }
             std::fs::OpenOptions::new().append(true).open(&self.path)
         };
@@ -1461,27 +1468,45 @@ async fn handle_screenshot(
         .snapshot_frame(sid, req.region, req.hide_cursor)
         .await
         .map_err(|e| ApiError::internal("screenshot_failed", format!("{e:#}")))?;
-    let png_bytes = encode_rgba_png(&snap.rgba, snap.width, snap.height)
-        .map_err(|e| ApiError::internal("png_encode_failed", format!("{e:#}")))?;
 
-    let mut saved_path: Option<String> = None;
-    if let Some(ref out_raw) = req.output_path {
-        let trimmed = out_raw.trim();
-        if trimmed.is_empty() {
-            return Err(ApiError::bad_request("invalid_output_path", "output_path 不可為空"));
+    let out_trimmed = match req.output_path.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(ApiError::bad_request("invalid_output_path", "output_path 不可為空"));
+            }
+            Some(trimmed.to_string())
         }
-        let out_path = Path::new(trimmed);
-        write_private_bytes(out_path, &png_bytes)
-            .map_err(|e| ApiError::internal("write_failed", format!("{e:#}")))?;
-        saved_path = Some(trimmed.to_string());
-    }
-
-    let include_b64 = req.return_base64 || saved_path.is_none();
-    let b64 = if include_b64 {
-        Some(base64::engine::general_purpose::STANDARD.encode(&png_bytes))
-    } else {
-        None
+        None => None,
     };
+
+    let include_b64 = req.return_base64 || out_trimmed.is_none();
+    let snap_w = snap.width;
+    let snap_h = snap.height;
+    let snap_full_w = snap.full_width;
+    let snap_full_h = snap.full_height;
+    let snap_seq = snap.frame_seq;
+    let snap_rgba = snap.rgba;
+    let out_for_block = out_trimmed.clone();
+
+    let (png_len, b64) = tokio::task::spawn_blocking(move || -> std::result::Result<(usize, Option<String>), ApiError> {
+        let png_bytes = encode_rgba_png(&snap_rgba, snap_w, snap_h)
+            .map_err(|e| ApiError::internal("png_encode_failed", format!("{e:#}")))?;
+        if let Some(ref path_str) = out_for_block {
+            write_private_bytes(Path::new(path_str), &png_bytes)
+                .map_err(|e| ApiError::internal("write_failed", format!("{e:#}")))?;
+        }
+        let b64 = if include_b64 {
+            Some(base64::engine::general_purpose::STANDARD.encode(&png_bytes))
+        } else {
+            None
+        };
+        Ok((png_bytes.len(), b64))
+    })
+    .await
+    .map_err(|e| ApiError::internal("screenshot_failed", format!("截圖背景任務失敗：{e}")))??;
+
+    let saved_path = out_trimmed;
 
     core.audit.record(
         Some(sid),
@@ -1496,12 +1521,12 @@ async fn handle_screenshot(
     let mut resp = serde_json::json!({
         "ok": true,
         "session_id": sid,
-        "width": snap.width,
-        "height": snap.height,
-        "full_width": snap.full_width,
-        "full_height": snap.full_height,
-        "bytes": png_bytes.len(),
-        "frame_seq": snap.frame_seq,
+        "width": snap_w,
+        "height": snap_h,
+        "full_width": snap_full_w,
+        "full_height": snap_full_h,
+        "bytes": png_len,
+        "frame_seq": snap_seq,
         "hide_cursor": req.hide_cursor,
     });
     if let Some(p) = saved_path {
@@ -2372,17 +2397,33 @@ impl AutomationManager {
         self.cleanup_runtime_file();
     }
 
+    #[cfg(windows)]
+    pub fn start_server_if_enabled(&mut self) -> Result<()> {
+        if self.prefs.enabled && self.running.is_none() {
+            let _ = self.start_server(self.prefs.port)?;
+        }
+        Ok(())
+    }
+
     pub fn set_enabled(&mut self, enabled: bool) -> Result<AutomationStatusDto> {
-        self.prefs.enabled = enabled;
+        let prev_enabled = self.prefs.enabled;
         if enabled {
             if self.prefs.token.is_empty() {
                 self.prefs.token = generate_token();
             }
             self.start_server(self.prefs.port)?;
+            self.prefs.enabled = true;
         } else {
             self.stop_server();
+            self.prefs.enabled = false;
         }
-        self.save_prefs()?;
+        if let Err(e) = self.save_prefs() {
+            self.prefs.enabled = prev_enabled;
+            if enabled && !prev_enabled {
+                self.stop_server();
+            }
+            return Err(e);
+        }
         Ok(self.status())
     }
 
@@ -2399,7 +2440,15 @@ impl AutomationManager {
 
     pub fn status(&self) -> AutomationStatusDto {
         let (running, port, active_sessions) = match &self.running {
-            Some(srv) => (true, srv.port, srv.core.list_sessions().len()),
+            Some(srv) => {
+                let active = srv
+                    .core
+                    .list_sessions()
+                    .iter()
+                    .filter(|s| s.state == "connecting" || s.state == "connected")
+                    .count();
+                (true, srv.port, active)
+            }
             None => (false, self.prefs.port, 0),
         };
         AutomationStatusDto {
@@ -3059,6 +3108,17 @@ mod tests {
         assert_eq!(classify_automation_error("STATUS_LOGON_FAILURE 0xC000006D").0, "auth_failed");
         assert_eq!(classify_automation_error("[CERT_MISMATCH] changed").0, "cert_fingerprint_mismatch");
         assert_eq!(classify_automation_error("TCP 連線失敗：connection refused").0, "host_unreachable");
+
+        // IronRDP ErrorInfo prose sentences (GracefulDisconnectReason::Other)
+        let fresh_creds = "Other(\"[Protocol independent error] The server does not accept saved user credentials and requires that the user enter their credentials for each connection\")";
+        let insuff_priv = "Other(\"[Protocol independent error] The user cannot connect to the server due to insufficient access privileges\")";
+        let server_denied = "Other(\"[Protocol independent error] The server denied the connection\")";
+        assert_eq!(classify_automation_error(fresh_creds).0, "auth_failed");
+        assert_eq!(classify_automation_error(insuff_priv).0, "no_remote_permission");
+        assert_eq!(classify_automation_error(server_denied).0, "no_remote_permission");
+        assert_eq!(crate::rdp::classify_error_text(fresh_creds).0, "AUTH_FAILED");
+        assert_eq!(crate::rdp::classify_error_text(insuff_priv).0, "AUTH_FAILED");
+        assert_eq!(crate::rdp::classify_error_text(server_denied).0, "AUTH_FAILED");
     }
 
     #[test]
