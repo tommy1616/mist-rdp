@@ -985,6 +985,7 @@ struct AutomationCore {
     audit: AuditLogger,
     mode: String,
     token: Arc<Mutex<String>>,
+    app_locked: Arc<std::sync::atomic::AtomicBool>,
     sessions: Arc<Mutex<HashMap<String, SessionRecord>>>,
 }
 
@@ -1043,6 +1044,9 @@ impl ApiError {
     }
     fn conflict(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self { status: 409, code: code.into(), message: message.into() }
+    }
+    fn locked(message: impl Into<String>) -> Self {
+        Self { status: 423, code: "app_locked".into(), message: message.into() }
     }
     fn internal(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self { status: 500, code: code.into(), message: message.into() }
@@ -2072,6 +2076,7 @@ async fn write_http_json(stream: &mut TcpStream, status: u16, payload: &serde_js
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",
+        423 => "Locked",
         502 => "Bad Gateway",
         504 => "Gateway Timeout",
         _ => "Internal Server Error",
@@ -2098,6 +2103,9 @@ async fn dispatch_http(
         .unwrap_or("");
     if expected.is_empty() || !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
         return Err(ApiError::unauthorized("缺少或無效的 Bearer Token"));
+    }
+    if core.app_locked.load(Ordering::Acquire) {
+        return Err(ApiError::locked("MistRDP 目前已上鎖，已暫停自動化 API 存取"));
     }
 
     let path = req.path.trim_end_matches('/');
@@ -2268,6 +2276,7 @@ pub struct AutomationManager {
     rdp: RdpManager,
     rt: TokioHandle,
     mode: String,
+    app_locked: Arc<std::sync::atomic::AtomicBool>,
     running: Option<RunningServer>,
 }
 
@@ -2303,6 +2312,7 @@ impl AutomationManager {
             rdp,
             rt,
             mode: mode.to_string(),
+            app_locked: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             running: None,
         };
         if auto_start && mgr.prefs.enabled {
@@ -2344,6 +2354,10 @@ impl AutomationManager {
         }
     }
 
+    pub fn set_app_locked(&self, locked: bool) {
+        self.app_locked.store(locked, Ordering::Release);
+    }
+
     pub fn start_server(&mut self, preferred_port: u16) -> Result<AutomationRuntimeInfo> {
         if let Some(ref srv) = self.running {
             let token = srv.core.token.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -2369,6 +2383,7 @@ impl AutomationManager {
             audit: AuditLogger::new(self.audit_log_path.clone()),
             mode: self.mode.clone(),
             token: Arc::new(Mutex::new(token.clone())),
+            app_locked: self.app_locked.clone(),
             sessions: Arc::new(Mutex::new(HashMap::new())),
         });
         let (stop_tx, stop_rx) = oneshot::channel();
@@ -3210,6 +3225,18 @@ mod tests {
             .unwrap();
         let reset_json: serde_json::Value = serde_json::from_str(&reset_ok).unwrap();
         assert_eq!(reset_json["host_port"], "[::1]:3389");
+
+        // App lock blocks authenticated API calls until unlocked
+        mgr.set_app_locked(true);
+        let locked_err = rt.block_on(send_loopback_http(&info, "GET", "/v1/health", None));
+        assert!(matches!(locked_err, Err(CtlError::ApiJson(ref s)) if s.contains("\"app_locked\"")));
+        mgr.set_app_locked(false);
+        let unlocked_ok = rt
+            .block_on(send_loopback_http(&info, "GET", "/v1/health", None))
+            .ok()
+            .unwrap();
+        let unlocked_json: serde_json::Value = serde_json::from_str(&unlocked_ok).unwrap();
+        assert_eq!(unlocked_json["ok"], true);
 
         mgr.stop_server();
         assert!(!dir.join(RUNTIME_FILE_NAME).exists());

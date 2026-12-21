@@ -354,7 +354,6 @@ unsafe extern "system" fn clip_always_listen_subproc(
                 if !gate.should_forward_clipboard_update(is_clipboard_owned_by_current_process()) {
                     return 0;
                 }
-                gate.record_forwarded_seq(current_clipboard_seq());
             }
             unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
         }
@@ -1497,9 +1496,6 @@ impl RdpManager {
             let is_auto = params.automation;
             let observer = params.observer.clone();
             let first_params = params.clone();
-            if params.lossless_quality {
-                params.password.zeroize();
-            }
             let mut outcome = AssertUnwindSafe(run_session(
                 first_params,
                 generation,
@@ -1510,14 +1506,16 @@ impl RdpManager {
                 audio_enabled.clone(),
                 frame_seq.clone(),
                 frame_notify.clone(),
+                true,
             ))
             .catch_unwind()
             .await;
 
-            // RemoteFX mode produced a black screen: retry once in classic lossless mode.
+            // RemoteFX / EGFX mode produced a black screen: retry once in classic lossless mode
+            // without EGFX so incompatible servers fall back cleanly.
             let black_screen = matches!(&outcome, Ok(Err(e)) if format!("{e:#}").contains(NO_GRAPHICS_MARK));
-            if black_screen && !params.lossless_quality {
-                info!(session_id = %sid, "Retrying session in classic lossless mode after black screen");
+            if black_screen {
+                info!(session_id = %sid, "Retrying session in classic lossless mode (EGFX disabled) after black screen");
                 params.lossless_quality = true;
                 let retry_params = params.clone();
                 params.password.zeroize();
@@ -1531,6 +1529,7 @@ impl RdpManager {
                     audio_enabled,
                     frame_seq.clone(),
                     frame_notify.clone(),
+                    false,
                 ))
                 .catch_unwind()
                 .await;
@@ -2058,6 +2057,7 @@ async fn run_session(
     audio_enabled: Arc<AtomicBool>,
     frame_seq: Arc<AtomicU64>,
     frame_notify: Arc<Notify>,
+    enable_egfx: bool,
 ) -> Result<()> {
     #[cfg(not(windows))]
     let _ = (session_gen, &active_clip_gen);
@@ -2141,7 +2141,7 @@ async fn run_session(
         compression_type: Some(CompressionType::Rdp61),
         pointer_software_rendering: false,
         multitransport_flags: None,
-        support_dyn_vc_gfx_protocol: true,
+        support_dyn_vc_gfx_protocol: enable_egfx,
         performance_flags: default_performance_flags(),
         desktop_scale_factor: if params.scale > 100 { normalize_desktop_scale(params.scale) } else { 0 },
         desktop_physical_size: None,
@@ -2176,15 +2176,17 @@ async fn run_session(
     let mut _mac_clip_guard: Option<crate::mac_clipboard::MacClipboardGuard> = None;
 
     let mut connector = ClientConnector::new(config, client_addr);
-    let drdynvc = DrdynvcClient::new()
-        .with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())))
-        .with_dynamic_channel(GraphicsPipelineClient::new(
+    let mut drdynvc = DrdynvcClient::new()
+        .with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())));
+    if enable_egfx {
+        drdynvc = drdynvc.with_dynamic_channel(GraphicsPipelineClient::new(
             Box::new(MistGfxHandler::new(sid.clone())),
             None,
-        ))
-        .with_dynamic_channel(ironrdp_rdpsnd::client::RdpsndDvc::new(Box::new(
-            MutableRdpsndBackend::new(audio_enabled.clone()),
-        )));
+        ));
+    }
+    drdynvc = drdynvc.with_dynamic_channel(ironrdp_rdpsnd::client::RdpsndDvc::new(Box::new(
+        MutableRdpsndBackend::new(audio_enabled.clone()),
+    )));
     connector = connector.with_static_channel(drdynvc);
 
     // Optional local folder redirection (RDPDR)
@@ -2544,7 +2546,8 @@ async fn run_session(
                                 }
                                 SessionInput::Clipboard(cb_msg) => {
                                     // Recheck at dequeue: focus can change while native clipboard work runs.
-                                    let cb_msg = if active_clip_gen.load(Ordering::Acquire) == session_gen {
+                                    let is_active_tab = active_clip_gen.load(Ordering::Acquire) == session_gen;
+                                    let cb_msg = if is_active_tab {
                                         cb_msg
                                     } else {
                                         use ironrdp_cliprdr::pdu::{FileContentsResponse, OwnedFormatDataResponse};
@@ -2565,6 +2568,13 @@ async fn run_session(
                                         }
                                     };
                                     if let Some(cliprdr) = active_stage.get_svc_processor_mut::<ironrdp_cliprdr::CliprdrClient>() {
+                                        let is_copy_msg = matches!(
+                                            cb_msg,
+                                            ClipboardMessage::SendInitiateCopy(_)
+                                                | ClipboardMessage::SendInitiateFileCopy(_)
+                                        );
+                                        #[cfg(windows)]
+                                        let forwarded_seq = (is_active_tab && is_copy_msg).then(current_clipboard_seq);
                                         let kind = match &cb_msg {
                                             ClipboardMessage::SendInitiateCopy(f) if f.is_empty() => "SendInitiateCopy(empty)",
                                             ClipboardMessage::SendInitiateCopy(_) => "SendInitiateCopy",
@@ -2575,17 +2585,6 @@ async fn run_session(
                                             ClipboardMessage::SendFileContentsResponse(_) => "SendFileContentsResponse",
                                             ClipboardMessage::Error(_) => "Error",
                                         };
-                                        #[cfg(windows)]
-                                        if matches!(
-                                            cb_msg,
-                                            ClipboardMessage::SendInitiateCopy(_)
-                                                | ClipboardMessage::SendInitiateFileCopy(_)
-                                        ) {
-                                            if let Some(ref gate) = win_clip_gate {
-                                                gate.sent_since_monitor_ready.store(true, Ordering::Release);
-                                                gate.record_forwarded_seq(current_clipboard_seq());
-                                            }
-                                        }
                                         match &cb_msg {
                                             ClipboardMessage::SendInitiateFileCopy(files) => {
                                                 info!(session_id = %sid, kind, file_count = files.len(), "CLIPRDR local message");
@@ -2614,11 +2613,25 @@ async fn run_session(
                                             Ok(msgs) => {
                                                 match active_stage.process_svc_processor_messages(msgs) {
                                                     Ok(frame) => {
-                                                        if !frame.is_empty() {
-                                                            if let Err(e) = writer.write_all(&frame).await {
-                                                                warn!(session_id = %sid, kind, %e, "Failed writing CLIPRDR frame");
+                                                        let write_ok = if frame.is_empty() {
+                                                            true
+                                                        } else if let Err(e) = writer.write_all(&frame).await {
+                                                            warn!(session_id = %sid, kind, %e, "Failed writing CLIPRDR frame");
+                                                            false
+                                                        } else {
+                                                            true
+                                                        };
+                                                        #[cfg(windows)]
+                                                        if write_ok && is_copy_msg {
+                                                            if let Some(ref gate) = win_clip_gate {
+                                                                gate.sent_since_monitor_ready.store(true, Ordering::Release);
+                                                                if let Some(seq) = forwarded_seq {
+                                                                    gate.record_forwarded_seq(seq);
+                                                                }
                                                             }
                                                         }
+                                                        #[cfg(not(windows))]
+                                                        let _ = (write_ok, is_copy_msg);
                                                     }
                                                     Err(e) => {
                                                         warn!(session_id = %sid, kind, %e, "Failed encoding CLIPRDR SVC messages");
@@ -3085,9 +3098,9 @@ async fn run_session(
                     }
                 }
             }
-            _ = tokio::time::sleep_until(no_graphics_deadline), if graphics_updates_since_activate == 0 && !params.lossless_quality => {
-                warn!(session_id = %sid, "No graphics from server in RemoteFX mode; asking caller to retry in classic lossless mode");
-                return Err(anyhow!("{NO_GRAPHICS_MARK} server sent no graphics in RemoteFX mode"));
+            _ = tokio::time::sleep_until(no_graphics_deadline), if graphics_updates_since_activate == 0 && (!params.lossless_quality || enable_egfx) => {
+                warn!(session_id = %sid, enable_egfx, lossless = params.lossless_quality, "No graphics from server; asking caller to retry in classic lossless mode without EGFX");
+                return Err(anyhow!("{NO_GRAPHICS_MARK} server sent no graphics"));
             }
             _ = frame_flush_tick.tick(), if !dirty_batch.is_empty() => {
                 let area = dirty_batch.total_area();

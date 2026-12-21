@@ -113,6 +113,9 @@ fn app_security_idle(state: State<'_, AppState>, minutes: u16) -> Result<app_sec
 #[tauri::command]
 fn app_lock(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<app_security::AppSecurityStatus, String> {
     let status = state.security.lock().map_err(|e| e.to_string())?.lock().map_err(|e| format!("{e:#}"))?;
+    if let Ok(auto) = state.automation.lock() {
+        auto.set_app_locked(status.locked);
+    }
     mist_bridge::set_embed_suppressed(&app, true);
     state.rdp.set_active_session(None);
     mist_bridge::stop_detached_viewers();
@@ -122,7 +125,11 @@ fn app_lock(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<app_sec
 #[tauri::command]
 fn app_unlock(state: State<'_, AppState>, password: String) -> Result<app_security::AppSecurityStatus, String> {
     let password = zeroize::Zeroizing::new(password);
-    state.security.lock().map_err(|e| e.to_string())?.unlock(&password).map_err(|e| format!("{e:#}"))
+    let status = state.security.lock().map_err(|e| e.to_string())?.unlock(&password).map_err(|e| format!("{e:#}"))?;
+    if let Ok(auto) = state.automation.lock() {
+        auto.set_app_locked(status.locked);
+    }
+    Ok(status)
 }
 
 #[derive(Serialize)]
@@ -1310,6 +1317,7 @@ fn main() {
                 rt_handle_for_auto,
                 "gui",
             );
+            automation.set_app_locked(security.status().locked);
             let vault = VaultManager::new(fallback_dir);
 
             // 第二個實例送來喚醒請求時，把背景的主視窗叫回前景。

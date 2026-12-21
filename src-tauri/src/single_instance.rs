@@ -14,8 +14,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const INSTANCE_FILE_NAME: &str = "instance.json";
+const LOCK_FILE_NAME: &str = "instance.lock";
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
 const IO_TIMEOUT: Duration = Duration::from_millis(500);
+const LOCK_WAIT_TIMEOUT: Duration = Duration::from_millis(1500);
+const STALE_LOCK_AGE: Duration = Duration::from_secs(5);
 const MAX_REQUEST_BYTES: u64 = 256;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -86,8 +89,54 @@ impl Drop for InstanceGuard {
     }
 }
 
+struct AcquireLockGuard(PathBuf);
+
+impl Drop for AcquireLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// 透過 `create_new` 鎖檔序列化極短時間內的同時啟動競態；超過 `STALE_LOCK_AGE` 的殘留鎖檔會自動清理。
+fn acquire_startup_lock(dir: &Path) -> Option<AcquireLockGuard> {
+    if fs::create_dir_all(dir).is_err() {
+        return None;
+    }
+    let lock_path = dir.join(LOCK_FILE_NAME);
+    let deadline = std::time::Instant::now() + LOCK_WAIT_TIMEOUT;
+    loop {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(mut f) => {
+                let _ = write!(f, "{}", std::process::id());
+                return Some(AcquireLockGuard(lock_path));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let is_stale = fs::metadata(&lock_path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age >= STALE_LOCK_AGE);
+                if is_stale {
+                    let _ = fs::remove_file(&lock_path);
+                    continue;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
 /// `allow_replace == true` 供自動更新 `--relaunch` 使用：不叫醒舊實例，直接接管。
 pub fn acquire_or_notify(dir: &Path, allow_replace: bool) -> AcquireResult {
+    let _startup_lock = acquire_startup_lock(dir);
     let info_path = dir.join(INSTANCE_FILE_NAME);
     if !allow_replace {
         if let Some(info) = read_instance_info(&info_path) {
@@ -473,6 +522,35 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
         primary.cleanup();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_acquire_produces_single_primary_and_notifies_rest() {
+        let dir = temp_dir("concurrent");
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let d = dir.clone();
+            let b = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                acquire_or_notify(&d, false)
+            }));
+        }
+        let mut primaries = Vec::new();
+        let mut notified = 0usize;
+        for h in handles {
+            match h.join().unwrap() {
+                AcquireResult::Primary(guard) => primaries.push(guard),
+                AcquireResult::SecondaryNotified => notified += 1,
+            }
+        }
+        assert_eq!(primaries.len(), 1, "同時啟動時只能有一個 Primary");
+        assert_eq!(notified, 3, "其餘三個應喚醒主實例並退出");
+        for p in primaries {
+            p.cleanup();
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

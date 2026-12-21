@@ -5,6 +5,7 @@ MistRDP provides a local loopback (`127.0.0.1`) HTTP JSON API and thin CLI (`--c
 ## Security & Isolation
 
 - **Loopback + Bearer Token**: Binds strictly to `127.0.0.1` and verifies `Authorization: Bearer <token>` in constant time on every route (including `/v1/health`).
+- **App Lock Enforcement**: When MistRDP GUI is locked via App Lock, all API endpoints return HTTP `423` (`app_locked`) until unlocked.
 - **User-Only File Permissions**: Runtime info (`automation-api.json`), settings (`automation-settings.json`), TOFU known hosts (`automation-known-hosts.json`), and audit logs (`automation-audit.jsonl`) are locked to the current Windows user SID (+ `SYSTEM`) or Unix `0600`.
 - **Session Isolation**: Automation sessions use `auto-*` IDs in an isolated registry. The API cannot see, screenshot, or control manual GUI tabs.
 - **No Redirection by Default**: Clipboard, drive sharing, printer redirection, and audio are disabled by default.

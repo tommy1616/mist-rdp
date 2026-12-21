@@ -290,11 +290,9 @@ pub fn compute_needs_upgrade(
     installed_version: Option<&str>,
     bundled_version: &str,
 ) -> bool {
+    let _ = interface_active;
     if !device_present || device_disabled {
         return false;
-    }
-    if !interface_active {
-        return true;
     }
     match installed_version {
         Some(v) => is_version_older(v, bundled_version),
@@ -1435,8 +1433,10 @@ mod tests {
         assert!(!compute_needs_upgrade(false, false, false, None, "1.0.6.0"));
         assert!(!compute_needs_upgrade(true, true, false, Some("1.0.2.0"), "1.0.6.0"));
         assert!(!compute_needs_upgrade(true, true, false, None, "1.0.6.0"));
-        assert!(compute_needs_upgrade(true, false, false, Some("1.0.6.0"), "1.0.6.0"));
+        // Same bundled version installed but interface inactive (e.g. pending reboot) should NOT auto-loop UAC
+        assert!(!compute_needs_upgrade(true, false, false, Some("1.0.6.0"), "1.0.6.0"));
         assert!(compute_needs_upgrade(true, false, false, Some("1.0.2.0"), "1.0.6.0"));
+        assert!(compute_needs_upgrade(true, false, false, None, "1.0.6.0"));
         assert!(compute_needs_upgrade(true, false, true, Some("1.0.5.0"), "1.0.6.0"));
         assert!(compute_needs_upgrade(true, false, true, None, "1.0.6.0"));
         assert!(!compute_needs_upgrade(true, false, true, Some("1.0.6.0"), "1.0.6.0"));
