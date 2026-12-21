@@ -5,6 +5,11 @@ use ironrdp_cliprdr::backend::{ClipboardMessage, ClipboardMessageProxy};
 use ironrdp_connector::{BitmapConfig, ClientConnector, ConnectionOutcome, Credentials, DesktopSize};
 use ironrdp_displaycontrol::client::DisplayControlClient;
 use ironrdp_dvc::DrdynvcClient;
+use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler};
+use ironrdp_egfx::pdu::{
+    CapabilitiesV103Flags, CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilitiesV10Flags,
+    CapabilitiesV8Flags, CapabilitySet as EgfxCapabilitySet,
+};
 use ironrdp_graphics::image_processing::PixelFormat;
 use ironrdp_pdu::gcc::{ConnectionType, KeyboardType};
 use ironrdp_pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags, SynchronizeFlags};
@@ -29,6 +34,8 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -244,6 +251,9 @@ struct WinClipGate {
     sent_since_monitor_ready: AtomicBool,
     /// Incremented on every `MonitorReady` (including desktop switch / `rdpclip.exe` restarts).
     monitor_ready_seq: AtomicU64,
+    /// Last Windows `GetClipboardSequenceNumber()` forwarded to this session so switching back
+    /// from another tab or unfocused state can detect missed local updates (e.g. screenshots).
+    last_forwarded_seq: AtomicU32,
     session_gen: u64,
     active_gen: Arc<AtomicU64>,
 }
@@ -256,6 +266,7 @@ impl WinClipGate {
             monitor_ready: AtomicBool::new(false),
             sent_since_monitor_ready: AtomicBool::new(false),
             monitor_ready_seq: AtomicU64::new(0),
+            last_forwarded_seq: AtomicU32::new(0),
             session_gen,
             active_gen,
         }
@@ -264,9 +275,16 @@ impl WinClipGate {
     fn note_monitor_ready(&self) -> u64 {
         self.ready.store(false, Ordering::Release);
         self.sent_since_monitor_ready.store(false, Ordering::Release);
+        self.last_forwarded_seq.store(0, Ordering::Release);
         let seq = self.monitor_ready_seq.fetch_add(1, Ordering::AcqRel) + 1;
         self.monitor_ready.store(true, Ordering::Release);
         seq
+    }
+
+    fn record_forwarded_seq(&self, seq: u32) {
+        if seq != 0 {
+            self.last_forwarded_seq.store(seq, Ordering::Release);
+        }
     }
 
     fn should_forward_clipboard_update(&self, owner_is_self_process: bool) -> bool {
@@ -279,9 +297,20 @@ impl WinClipGate {
         self.is_active()
     }
 
+    fn should_resync_clipboard(&self, cur_seq: u32, owner_is_self_process: bool) -> bool {
+        cur_seq != 0
+            && cur_seq != self.last_forwarded_seq.load(Ordering::Acquire)
+            && self.should_forward_clipboard_update(owner_is_self_process)
+    }
+
     fn is_active(&self) -> bool {
         self.active_gen.load(Ordering::Acquire) == self.session_gen
     }
+}
+
+#[cfg(windows)]
+fn current_clipboard_seq() -> u32 {
+    unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() }
 }
 
 #[cfg(windows)]
@@ -325,6 +354,7 @@ unsafe extern "system" fn clip_always_listen_subproc(
                 if !gate.should_forward_clipboard_update(is_clipboard_owned_by_current_process()) {
                     return 0;
                 }
+                gate.record_forwarded_seq(current_clipboard_seq());
             }
             unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
         }
@@ -429,7 +459,11 @@ fn unpatch_win_clipboard_always_listen(
 fn spawn_win_clipboard(
     proxy: SessionClipboardProxy,
     gate: Arc<WinClipGate>,
-) -> Result<(Box<dyn ironrdp_cliprdr::backend::CliprdrBackend>, WinClipboardThreadGuard)> {
+) -> Result<(
+    Box<dyn ironrdp_cliprdr::backend::CliprdrBackend>,
+    WinClipboardThreadGuard,
+    isize,
+)> {
     let (init_tx, init_rx) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new()
         .name("mistrdp-win-cliprdr".to_owned())
@@ -450,6 +484,7 @@ fn spawn_win_clipboard(
                 Ok(win_cb) => {
                     let gate_for_backend = gate.clone();
                     let patched = patch_win_clipboard_always_listen(tid, gate);
+                    let hwnd_raw = patched.map_or(0isize, |(h, _)| h as isize);
                     info!(
                         com_sta = com_inited,
                         always_listen = patched.is_some(),
@@ -463,7 +498,7 @@ fn spawn_win_clipboard(
                             gate: gate_for_backend,
                             temp_dir,
                         });
-                    let _ = init_tx.send(Ok((backend, tid)));
+                    let _ = init_tx.send(Ok((backend, tid, hwnd_raw)));
 
                     unsafe {
                         let mut msg: windows_sys::Win32::UI::WindowsAndMessaging::MSG =
@@ -495,11 +530,63 @@ fn spawn_win_clipboard(
         })
         .context("Windows clipboard thread start failed")?;
 
-    let (backend, thread_id) = init_rx
+    let (backend, thread_id, hwnd_raw) = init_rx
         .recv_timeout(Duration::from_secs(5))
         .map_err(|_| anyhow!("Windows clipboard init timed out"))??;
 
-    Ok((backend, WinClipboardThreadGuard { thread_id }))
+    Ok((backend, WinClipboardThreadGuard { thread_id }, hwnd_raw))
+}
+
+/// MS-RDPEGFX client handler advertising V10.7 down to V8 without AVC/H.264 so servers that
+/// mandate the Graphics Pipeline (such as GNOME Remote Desktop) as well as modern Windows hosts
+/// negotiate ClearCodec / RFX Progressive / Uncompressed surfaces seamlessly into `DecodedImage`.
+struct MistGfxHandler {
+    session_id: String,
+}
+
+impl MistGfxHandler {
+    fn new(session_id: String) -> Self {
+        Self { session_id }
+    }
+
+    fn advertised_capabilities() -> Vec<EgfxCapabilitySet> {
+        vec![
+            EgfxCapabilitySet::V10_7 {
+                flags: CapabilitiesV107Flags::AVC_DISABLED | CapabilitiesV107Flags::SMALL_CACHE,
+            },
+            EgfxCapabilitySet::V10_6 {
+                flags: CapabilitiesV104Flags::AVC_DISABLED | CapabilitiesV104Flags::SMALL_CACHE,
+            },
+            EgfxCapabilitySet::V10_5 {
+                flags: CapabilitiesV104Flags::AVC_DISABLED | CapabilitiesV104Flags::SMALL_CACHE,
+            },
+            EgfxCapabilitySet::V10_4 {
+                flags: CapabilitiesV104Flags::AVC_DISABLED | CapabilitiesV104Flags::SMALL_CACHE,
+            },
+            EgfxCapabilitySet::V10_3 {
+                flags: CapabilitiesV103Flags::AVC_DISABLED,
+            },
+            EgfxCapabilitySet::V10_2 {
+                flags: CapabilitiesV10Flags::AVC_DISABLED | CapabilitiesV10Flags::SMALL_CACHE,
+            },
+            EgfxCapabilitySet::V10 {
+                flags: CapabilitiesV10Flags::AVC_DISABLED | CapabilitiesV10Flags::SMALL_CACHE,
+            },
+            EgfxCapabilitySet::V8 {
+                flags: CapabilitiesV8Flags::SMALL_CACHE,
+            },
+        ]
+    }
+}
+
+impl GraphicsPipelineHandler for MistGfxHandler {
+    fn capabilities(&self) -> Vec<EgfxCapabilitySet> {
+        Self::advertised_capabilities()
+    }
+
+    fn on_capabilities_confirmed(&mut self, caps: &EgfxCapabilitySet) {
+        info!(session_id = %self.session_id, ?caps, "EGFX Graphics Pipeline capabilities confirmed");
+    }
 }
 
 /// Performance flags matching native Windows mstsc on LAN: keep full-window dragging
@@ -903,6 +990,7 @@ pub enum SessionInput {
     FastPath(Vec<FastPathInputEvent>),
     Clipboard(ClipboardMessage),
     CancelPaste,
+    SyncClipboard,
     Resize { width: u16, height: u16, scale: u32 },
     Snapshot {
         region: Option<CaptureRegion>,
@@ -1270,7 +1358,15 @@ pub fn classify_error_text(raw: &str) -> (&'static str, String) {
         return ("NETWORK_ERROR", format!("無法連線至主機：{raw}"));
     }
 
-    ("ERROR", raw.to_string())
+    if lower.contains("disconnect provider ultimatum") {
+        return (
+            "DISCONNECTED_BY_SERVER",
+            "遠端伺服器主動關閉連線（請確認主機端 RDP 權限、顯示設定或登入狀態）".to_string(),
+        );
+    }
+
+    let short = raw.split(" | ").next().unwrap_or(raw).trim();
+    ("ERROR", short.to_string())
 }
 
 impl RdpManager {
@@ -1339,8 +1435,21 @@ impl RdpManager {
             if let Some(previous) = selected.as_ref().and_then(|sid| map.get(sid)) {
                 let _ = previous.tx.send(SessionInput::CancelPaste);
             }
+            if let Some(current) = session_id.and_then(|sid| map.get(sid)) {
+                let _ = current.tx.send(SessionInput::SyncClipboard);
+            }
         }
         *selected = session_id.map(str::to_owned);
+    }
+
+    /// Re-sync local clipboard to the active session if OS clipboard changed while unfocused/inactive.
+    #[cfg(windows)]
+    pub fn sync_clipboard(&self, session_id: &str) {
+        if let Ok(map) = self.sessions.lock() {
+            if let Some(h) = map.get(session_id) {
+                let _ = h.tx.send(SessionInput::SyncClipboard);
+            }
+        }
     }
 
     fn register_clipboard(&self, sid: &str, generation: u64) {
@@ -2032,7 +2141,7 @@ async fn run_session(
         compression_type: Some(CompressionType::Rdp61),
         pointer_software_rendering: false,
         multitransport_flags: None,
-        support_dyn_vc_gfx_protocol: false,
+        support_dyn_vc_gfx_protocol: true,
         performance_flags: default_performance_flags(),
         desktop_scale_factor: if params.scale > 100 { normalize_desktop_scale(params.scale) } else { 0 },
         desktop_physical_size: None,
@@ -2061,12 +2170,18 @@ async fn run_session(
     let mut _win_clip_guard: Option<WinClipboardThreadGuard> = None;
     #[cfg(windows)]
     let mut win_clip_gate: Option<Arc<WinClipGate>> = None;
+    #[cfg(windows)]
+    let mut win_clip_hwnd: isize = 0;
     #[cfg(target_os = "macos")]
     let mut _mac_clip_guard: Option<crate::mac_clipboard::MacClipboardGuard> = None;
 
     let mut connector = ClientConnector::new(config, client_addr);
     let drdynvc = DrdynvcClient::new()
         .with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())))
+        .with_dynamic_channel(GraphicsPipelineClient::new(
+            Box::new(MistGfxHandler::new(sid.clone())),
+            None,
+        ))
         .with_dynamic_channel(ironrdp_rdpsnd::client::RdpsndDvc::new(Box::new(
             MutableRdpsndBackend::new(audio_enabled.clone()),
         )));
@@ -2105,10 +2220,11 @@ async fn run_session(
         {
             let gate = Arc::new(WinClipGate::new(session_gen, active_clip_gen.clone()));
             match spawn_win_clipboard(proxy, gate.clone()) {
-                Ok((backend, guard)) => {
+                Ok((backend, guard, hwnd_raw)) => {
                     connector.attach_static_channel(ironrdp_cliprdr::Cliprdr::new(backend));
                     _win_clip_guard = Some(guard);
                     win_clip_gate = Some(gate);
+                    win_clip_hwnd = hwnd_raw;
                 }
                 Err(e) => {
                     warn!(session_id = %sid, %e, "WinClipboard init failed, falling back to stub");
@@ -2405,6 +2521,27 @@ async fn run_session(
                                         clip.cancel_file_requests();
                                     }
                                 }
+                                SessionInput::SyncClipboard => {
+                                    #[cfg(windows)]
+                                    if win_clip_hwnd != 0 {
+                                        if let Some(ref gate) = win_clip_gate {
+                                            let cur_seq = current_clipboard_seq();
+                                            if gate.should_resync_clipboard(
+                                                cur_seq,
+                                                is_clipboard_owned_by_current_process(),
+                                            ) {
+                                                unsafe {
+                                                    let _ = windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                                                        win_clip_hwnd as windows_sys::Win32::Foundation::HWND,
+                                                        windows_sys::Win32::UI::WindowsAndMessaging::WM_CLIPBOARDUPDATE,
+                                                        0,
+                                                        0,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 SessionInput::Clipboard(cb_msg) => {
                                     // Recheck at dequeue: focus can change while native clipboard work runs.
                                     let cb_msg = if active_clip_gen.load(Ordering::Acquire) == session_gen {
@@ -2446,6 +2583,7 @@ async fn run_session(
                                         ) {
                                             if let Some(ref gate) = win_clip_gate {
                                                 gate.sent_since_monitor_ready.store(true, Ordering::Release);
+                                                gate.record_forwarded_seq(current_clipboard_seq());
                                             }
                                         }
                                         match &cb_msg {
@@ -2584,6 +2722,31 @@ async fn run_session(
                 let outputs = active_stage
                     .process(&mut image, action, &payload, None)
                     .context("RDP 資料處理失敗")?;
+                // EGFX ResetGraphics resizes `image` in-place without a DeactivateAll cycle.
+                if image.width() != fb_w || image.height() != fb_h {
+                    fb_w = image.width();
+                    fb_h = image.height();
+                    dirty_batch.clear();
+                    dirty_since = None;
+                    info!(session_id = %sid, fb_w, fb_h, "EGFX ResetGraphics resized framebuffer");
+                    if let Some(ref obs) = params.observer {
+                        obs(SessionLifecycleEvent::Resized {
+                            width: fb_w,
+                            height: fb_h,
+                        });
+                    }
+                    if !is_auto {
+                        hub.send_status(&SessionStatusPayload {
+                            session_id: &sid,
+                            state: "connected",
+                            code: None,
+                            message: "已連線",
+                            width: fb_w,
+                            height: fb_h,
+                            rtt_ms: Some(rtt_ms),
+                        });
+                    }
+                }
                 stat_bytes += payload.len() as u64;
                 if matches!(action, ironrdp_pdu::Action::FastPath) {
                     stat_fastpath += 1;
@@ -3449,10 +3612,35 @@ mod tests {
         let seq2 = tab2.note_monitor_ready();
         assert_eq!(seq2, 2);
 
-        // 7) CLIPRDR temporary directory must be an absolute path <= 259 UTF-16 code units
+        // 7) Resync detects clipboard updates that happened while inactive/unfocused
+        tab2.record_forwarded_seq(10);
+        assert!(!tab2.should_resync_clipboard(10, false));
+        assert!(tab2.should_resync_clipboard(11, false));
+        assert!(!tab2.should_resync_clipboard(11, true));
+        assert!(!tab1.should_resync_clipboard(11, false));
+
+        // 8) CLIPRDR temporary directory must be an absolute path <= 259 UTF-16 code units
         let tmp = default_cliprdr_temp_dir();
         assert!(std::path::Path::new(&tmp).is_absolute(), "temp dir must be absolute: {tmp}");
         assert!(tmp.encode_utf16().count() <= 259);
+    }
+
+    #[test]
+    fn egfx_handler_advertises_non_avc_capabilities_and_disconnect_ultimatum_is_classified() {
+        use ironrdp_dvc::DvcProcessor as _;
+        let mut gfx = GraphicsPipelineClient::new(
+            Box::new(MistGfxHandler::new("test-egfx".to_string())),
+            None,
+        );
+        let msgs = gfx.start(1).expect("EGFX start must emit CapabilitiesAdvertise");
+        assert!(!msgs.is_empty());
+        assert_eq!(MistGfxHandler::advertised_capabilities().len(), 8);
+
+        let (code, msg) = classify_error_text(
+            "Error { context: \"decode error\", kind: Decode(Error { context: \"decode_send_data_indication\", kind: Other { description: \"received disconnect provider ultimatum\" }, source: None }), source: None }",
+        );
+        assert_eq!(code, "DISCONNECTED_BY_SERVER");
+        assert!(msg.contains("遠端伺服器主動關閉連線"));
     }
 
     #[cfg(windows)]

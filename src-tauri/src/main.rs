@@ -1271,6 +1271,7 @@ fn main() {
                     if let Some(sid) = kb_hook_for_events.get_active_session() {
                         let (scroll, num, caps) = crate::keyboard_hook::read_local_lock_states();
                         rdp_for_events.sync_locks(&sid, scroll, num, caps);
+                        rdp_for_events.sync_clipboard(&sid);
                     }
                     let _ = window.emit("window-focused", true);
                 }

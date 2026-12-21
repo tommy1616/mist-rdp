@@ -704,21 +704,12 @@ pub fn spawn_mac_clipboard(
     std::thread::Builder::new()
         .name("mistrdp-mac-cliprdr".to_owned())
         .spawn(move || {
-            let mut watching = watcher_active.load(Ordering::Acquire) == generation;
             while !watcher_stop.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(450));
                 if watcher_stop.load(Ordering::Relaxed) {
                     break;
                 }
                 if watcher_active.load(Ordering::Acquire) != generation {
-                    watching = false;
-                    continue;
-                }
-                if !watching {
-                    watching = true;
-                    if let Ok(mut g) = watcher_shared.lock() {
-                        g.last_change_count = mac_pasteboard_change_count();
-                    }
                     continue;
                 }
                 if watcher_writing.load(Ordering::SeqCst) {

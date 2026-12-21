@@ -382,6 +382,9 @@ impl Clip {
                     }
                 }
                 let snap = tokio::task::spawn_blocking(sys::read_local).await.ok().flatten();
+                if clip.is_paused() {
+                    continue;
+                }
                 let new_seq = sys::seq();
                 let Some(snap) = snap else {
                     if new_seq.is_some() {
@@ -412,14 +415,17 @@ impl Clip {
                         (KIND_IMAGE_PNG, png, d)
                     }
                     LocalSnap::Files(paths) => {
-                        // A new clipboard sequence is a fresh copy even for the same paths.
-                        clip.state.lock().unwrap().last_seq = new_seq;
                         let offers = clip.offers.clone();
                         let offer = match tokio::task::spawn_blocking(move || offers.register_paths(&paths)).await {
                             Ok(Ok(o)) if !o.entries.is_empty() => o,
-                            _ => continue,
+                            _ => {
+                                if !clip.is_paused() && new_seq.is_some() {
+                                    clip.state.lock().unwrap().last_seq = new_seq;
+                                }
+                                continue;
+                            }
                         };
-                        if new_seq != sys::seq() {
+                        if clip.is_paused() || new_seq != sys::seq() {
                             continue;
                         }
                         let payload = encode_offer(&offer);
@@ -428,6 +434,9 @@ impl Clip {
                     }
                 };
 
+                if clip.is_paused() {
+                    continue;
+                }
                 let changed = {
                     let mut st = clip.state.lock().unwrap();
                     st.last_seq = new_seq;
@@ -439,9 +448,6 @@ impl Clip {
                     }
                 };
                 if changed {
-                    if clip.is_paused() {
-                        continue;
-                    }
                     if write_clip_msg(&mut s, kind, &payload).await.is_err() {
                         return;
                     }
