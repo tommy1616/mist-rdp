@@ -3413,15 +3413,20 @@ async fn run_v2_host_loop(service_managed: bool) -> Result<()> {
     let mut active: Option<ActiveSessionHandle> = None;
     let mut last_cfg_poll = Instant::now() - Duration::from_secs(5);
     let mut last_status_write = Instant::now() - Duration::from_secs(5);
-    let vdd_ok = vdd::is_installed();
+    // MistVDD can be installed while the host worker is already running; refresh the
+    // SetupAPI probe at most every few seconds instead of caching the boot-time answer.
+    let mut vdd_installed_cache = (Instant::now() - Duration::from_secs(5), false);
     let pid = std::process::id();
 
-    let write_status = |id: &str,
+    let mut write_status = |id: &str,
                         relay: &str,
                         relay_collision: bool,
                         sh: &Option<HostShimHandle>,
                         lan: &Option<quinn::Endpoint>,
                         act: &Option<ActiveSessionHandle>| {
+        if vdd_installed_cache.0.elapsed() >= Duration::from_secs(3) {
+            vdd_installed_cache = (Instant::now(), vdd::is_installed());
+        }
         let st = sh.as_ref().map(HostShimHandle::status);
         let snap = HostRuntimeStatus {
             device_id: id.to_string(),
@@ -3437,7 +3442,7 @@ async fn run_v2_host_loop(service_managed: bool) -> Result<()> {
             }),
             updated_at_ms: host_config::epoch_ms(),
             worker_pid: pid,
-            vdd_installed: vdd_ok,
+            vdd_installed: vdd_installed_cache.1,
             is_system_service: service_managed,
             host_version: Some(env!("CARGO_PKG_VERSION").to_string()),
             uses_global_relays: true,
@@ -3799,7 +3804,7 @@ async fn run_v2_host_loop(service_managed: bool) -> Result<()> {
         active_viewer: None,
         updated_at_ms: host_config::epoch_ms(),
         worker_pid: 0,
-        vdd_installed: vdd_ok,
+        vdd_installed: vdd::is_installed(),
         is_system_service: service_managed,
         host_version: Some(env!("CARGO_PKG_VERSION").to_string()),
         uses_global_relays: true,
