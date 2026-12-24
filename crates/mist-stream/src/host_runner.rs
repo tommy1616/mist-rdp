@@ -34,6 +34,8 @@ use crate::host_config::{
 use crate::host_log::{herr, hlog};
 use crate::keymap::{DecodedKeyAction, HostKeyState};
 use crate::mf_dec::enable_d3d11_multithread;
+use crate::mf_enc::{IntelEncoder, is_intel};
+use crate::video_processor::{VideoProcessor, render_target};
 use crate::net::*;
 use crate::nvenc::*;
 use crate::vdd::{self, VddSession};
@@ -99,7 +101,11 @@ struct InputStats {
 }
 
 struct SessionDisplayState {
-    desired_size: Mutex<Option<(u32, u32)>>,
+    window_size: Mutex<Option<(u32, u32)>>,
+    vdd_resolution: AtomicI32,
+    resolution: AtomicI32,
+    stream_resolution_supported: bool,
+    resolution_gen: AtomicU64,
     resize_gen: AtomicU64,
     desktop_gen: Arc<AtomicU64>,
     capture_rect: Mutex<(i32, i32, i32, i32)>,
@@ -121,9 +127,13 @@ struct SessionDisplayState {
 }
 
 impl SessionDisplayState {
-    fn new(initial_444: bool) -> Self {
+    fn new(initial_444: bool, stream_resolution_supported: bool) -> Self {
         Self {
-            desired_size: Mutex::new(None),
+            window_size: Mutex::new(None),
+            vdd_resolution: AtomicI32::new(0),
+            resolution: AtomicI32::new(0),
+            stream_resolution_supported,
+            resolution_gen: AtomicU64::new(0),
             resize_gen: AtomicU64::new(0),
             desktop_gen: Arc::new(AtomicU64::new(0)),
             capture_rect: Mutex::new((0, 0, 0, 0)),
@@ -150,6 +160,37 @@ impl SessionDisplayState {
         }
     }
 
+    fn select_resolution(&self, preset: i32, view_only: bool) -> bool {
+        if !self.stream_resolution_supported || !(0..STREAM_RESOLUTIONS.len() as i32).contains(&preset) {
+            return false;
+        }
+        if !view_only
+            && self.selected_monitor_idx.load(Ordering::Acquire) < 0
+            && self.vdd_resolution.swap(preset, Ordering::AcqRel) != preset
+        {
+            self.resize_gen.fetch_add(1, Ordering::AcqRel);
+        }
+        if self.resolution.swap(preset, Ordering::AcqRel) == preset {
+            return false;
+        }
+        self.resolution_gen.fetch_add(1, Ordering::AcqRel);
+        self.quality_gen.fetch_add(1, Ordering::AcqRel);
+        self.meta_notify.notify_waiters();
+        true
+    }
+
+    fn resize_window(&self, size: (u32, u32)) -> bool {
+        let mut current = self.window_size.lock().unwrap();
+        if *current == Some(size) {
+            return false;
+        }
+        *current = Some(size);
+        if self.vdd_resolution.load(Ordering::Acquire) == 0 {
+            self.resize_gen.fetch_add(1, Ordering::AcqRel);
+        }
+        true
+    }
+
     fn snapshot_meta(&self, view_only: bool) -> SessionMeta {
         SessionMeta {
             monitor_count: self.active_monitor_count.load(Ordering::Acquire).max(1),
@@ -157,6 +198,7 @@ impl SessionDisplayState {
             monitor_names: self.monitor_names.lock().unwrap().clone(),
             view_only,
             quality: self.quality_preset.load(Ordering::Acquire),
+            stream_resolution: self.stream_resolution_supported.then(|| self.resolution.load(Ordering::Acquire)),
         }
     }
 }
@@ -169,91 +211,103 @@ fn quality_params(preset: i32, base_kbps: u32, base_fps: u32) -> (bool, u32, u32
     }
 }
 
-struct CpuStaging {
-    tex: ID3D11Texture2D,
-    src_w: usize,
-    src_h: usize,
-    out_w: usize,
-    out_h: usize,
-    scale2: bool,
-    bgra: Vec<u8>,
-    yuv: YUVBuffer,
+fn fit_stream_size((w, h): (u32, u32), bounds: Option<(u32, u32)>) -> (u32, u32) {
+    let (mut out_w, mut out_h) = (w, h);
+    if let Some((max_w, max_h)) = bounds {
+        if w > max_w || h > max_h {
+            if u64::from(w) * u64::from(max_h) >= u64::from(h) * u64::from(max_w) {
+                out_w = max_w;
+                out_h = (u64::from(h) * u64::from(max_w) / u64::from(w)) as u32;
+            } else {
+                out_w = (u64::from(w) * u64::from(max_h) / u64::from(h)) as u32;
+                out_h = max_h;
+            }
+        }
+    }
+    ((out_w & !1).max(2), (out_h & !1).max(2))
 }
 
-impl CpuStaging {
-    fn new(dev: &ID3D11Device, w: u32, h: u32) -> Result<Self> {
-        let desc = D3D11_TEXTURE2D_DESC {
-            Width: w,
-            Height: h,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Usage: D3D11_USAGE_STAGING,
-            BindFlags: 0,
-            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-            MiscFlags: 0,
-        };
-        let mut tex = None;
-        unsafe {
-            dev.CreateTexture2D(&desc, None, Some(&mut tex))?;
+fn software_size((w, h): (u32, u32), bounds: Option<(u32, u32)>) -> (u32, u32) {
+    match bounds {
+        None if w > 1920 => fit_stream_size((w / 2, h / 2), None),
+        _ => fit_stream_size((w, h), bounds),
+    }
+}
+
+struct BgraScaler {
+    src: (usize, usize),
+    dst: (usize, usize),
+    pixels: Vec<u8>,
+}
+
+impl BgraScaler {
+    fn new(src: (u32, u32), dst: (u32, u32)) -> Self {
+        Self {
+            src: (src.0 as usize, src.1 as usize),
+            dst: (dst.0 as usize, dst.1 as usize),
+            pixels: vec![0; dst.0 as usize * dst.1 as usize * 4],
         }
-        let tex = tex.context("create staging texture")?;
-        let scale2 = w > 1920;
-        let out_w = ((if scale2 { w / 2 } else { w }) & !1).max(2) as usize;
-        let out_h = ((if scale2 { h / 2 } else { h }) & !1).max(2) as usize;
+    }
+
+    fn copy(&mut self, src: &[u8], pitch: usize) {
+        let (src_w, src_h) = self.src;
+        let (out_w, out_h) = self.dst;
+        for (y, row) in self.pixels.chunks_exact_mut(out_w * 4).enumerate() {
+            let start = y * src_h / out_h * pitch;
+            let src_row = &src[start..start + src_w * 4];
+            if src_w == out_w {
+                row.copy_from_slice(src_row);
+            } else {
+                for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
+                    let i = x * src_w / out_w * 4;
+                    pixel.copy_from_slice(&src_row[i..i + 4]);
+                }
+            }
+        }
+    }
+}
+
+struct SoftwarePipeline {
+    scaler: BgraScaler,
+    yuv: YUVBuffer,
+    encoder: SwEncoder,
+}
+
+impl SoftwarePipeline {
+    fn new(src: (u32, u32), dst: (u32, u32), kbps: u32, fps: u32) -> Result<Self> {
         Ok(Self {
-            tex,
-            src_w: w as usize,
-            src_h: h as usize,
-            out_w,
-            out_h,
-            scale2,
-            bgra: vec![0u8; out_w * out_h * 4],
-            yuv: YUVBuffer::new(out_w, out_h),
+            scaler: BgraScaler::new(src, dst),
+            yuv: YUVBuffer::new(dst.0 as usize, dst.1 as usize),
+            encoder: new_sw_encoder(kbps, fps)?,
         })
     }
 
-    fn copy_from_gpu(&mut self, ctx: &ID3D11DeviceContext, src: &ID3D11Texture2D) -> Result<()> {
-        unsafe {
-            ctx.CopyResource(&self.tex, src);
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            ctx.Map(&self.tex, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-            let pitch = mapped.RowPitch as usize;
-            let base = mapped.pData as *const u8;
-            if !self.scale2 {
-                let row_bytes = self.out_w * 4;
-                for y in 0..self.out_h {
-                    let s = std::slice::from_raw_parts(base.add(y * pitch), row_bytes);
-                    self.bgra[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(s);
-                }
-            } else {
-                for y in 0..self.out_h {
-                    let sy = (y * 2).min(self.src_h - 1);
-                    let row = std::slice::from_raw_parts(base.add(sy * pitch), self.src_w * 4);
-                    let dst = &mut self.bgra[y * self.out_w * 4..(y + 1) * self.out_w * 4];
-                    for x in 0..self.out_w {
-                        let sx = (x * 2).min(self.src_w - 1);
-                        dst[x * 4..x * 4 + 4].copy_from_slice(&row[sx * 4..sx * 4 + 4]);
-                    }
-                }
-            }
-            ctx.Unmap(&self.tex, 0);
-        }
-        Ok(())
-    }
-
-    fn encode_sw(&mut self, sw: &mut SwEncoder, force_key: bool) -> Result<Vec<u8>> {
+    fn encode(&mut self, force_key: bool) -> Result<Vec<u8>> {
         if force_key {
-            sw.force_intra_frame();
+            self.encoder.force_intra_frame();
         }
-        self.yuv
-            .read_bgra8(BgraSliceU8::new(&self.bgra, (self.out_w, self.out_h)));
-        let bs = sw
-            .encode(&self.yuv)
-            .map_err(|e| anyhow::anyhow!("openh264 encode: {e:?}"))?;
+        self.yuv.read_bgra8(BgraSliceU8::new(&self.scaler.pixels, self.scaler.dst));
+        let bs = self.encoder.encode(&self.yuv).map_err(|e| anyhow::anyhow!("openh264 encode: {e:?}"))?;
         Ok(bs.to_vec())
     }
+}
+
+fn read_texture(
+    ctx: &ID3D11DeviceContext,
+    staging: &ID3D11Texture2D,
+    src: &ID3D11Texture2D,
+    scaler: &mut BgraScaler,
+) -> Result<()> {
+    unsafe {
+        ctx.CopyResource(staging, src);
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        ctx.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+        let pitch = mapped.RowPitch as usize;
+        let bytes = std::slice::from_raw_parts(mapped.pData.cast(), pitch * scaler.src.1);
+        scaler.copy(bytes, pitch);
+        ctx.Unmap(staging, 0);
+    }
+    Ok(())
 }
 
 struct CpuSynthetic {
@@ -546,21 +600,32 @@ struct CrossAdapterBridge {
 struct NvencPipeline {
     backend: NvencBackend,
     bridge: Option<CrossAdapterBridge>,
+    scaled: Option<(VideoProcessor, ID3D11Texture2D)>,
 }
 
 impl NvencPipeline {
     fn try_new(
         cap: &Capture,
+        size: (u32, u32),
         kbps: u32,
         fps: u32,
         vbv_frames: f32,
         prefer_444: bool,
     ) -> Result<Option<(Self, String)>> {
+        let scaled = if size == (cap.width, cap.height) {
+            None
+        } else {
+            Some((
+                VideoProcessor::new(&cap.device, &cap.ctx, (cap.width, cap.height), size,
+                    DXGI_FORMAT_B8G8R8A8_UNORM, fps)?,
+                render_target(&cap.device, size, DXGI_FORMAT_B8G8R8A8_UNORM)?,
+            ))
+        };
         if cap.adapter_name.to_lowercase().contains("nvidia") {
             let (backend, label) = NvencBackend::try_new(
                 &cap.device,
-                cap.width,
-                cap.height,
+                size.0,
+                size.1,
                 kbps,
                 fps,
                 vbv_frames,
@@ -570,6 +635,7 @@ impl NvencPipeline {
                 Self {
                     backend,
                     bridge: None,
+                    scaled,
                 },
                 label.to_string(),
             )));
@@ -581,8 +647,8 @@ impl NvencPipeline {
         if nv.adapter_luid == cap.adapter_luid {
             let (backend, label) = NvencBackend::try_new(
                 &cap.device,
-                cap.width,
-                cap.height,
+                size.0,
+                size.1,
                 kbps,
                 fps,
                 vbv_frames,
@@ -592,16 +658,17 @@ impl NvencPipeline {
                 Self {
                     backend,
                     bridge: None,
+                    scaled,
                 },
                 label.to_string(),
             )));
         }
 
-        let cap_staging = create_staging_bgra_texture(&cap.device, cap.width, cap.height)?;
+        let cap_staging = create_staging_bgra_texture(&cap.device, size.0, size.1)?;
         let (backend, label) = NvencBackend::try_new(
             &nv.device,
-            cap.width,
-            cap.height,
+            size.0,
+            size.1,
             kbps,
             fps,
             vbv_frames,
@@ -616,6 +683,7 @@ impl NvencPipeline {
                     enc_device: nv.device,
                     enc_ctx: nv.ctx,
                 }),
+                scaled,
             },
             full_label,
         )))
@@ -626,6 +694,12 @@ impl NvencPipeline {
         cap_ctx: &ID3D11DeviceContext,
         src_tex: &ID3D11Texture2D,
     ) -> Result<()> {
+        let src_tex = if let Some((processor, target)) = &self.scaled {
+            processor.convert(src_tex, target)?;
+            target
+        } else {
+            src_tex
+        };
         match &self.bridge {
             None => {
                 unsafe {
@@ -684,6 +758,324 @@ impl NvencPipeline {
     }
 }
 
+struct IntelPipeline {
+    encoder: IntelEncoder,
+    bgra: ID3D11Texture2D,
+    fps: u32,
+}
+
+impl IntelPipeline {
+    fn new(
+        device: &ID3D11Device,
+        ctx: &ID3D11DeviceContext,
+        source: (u32, u32),
+        bounds: Option<(u32, u32)>,
+        kbps: u32,
+        requested_fps: u32,
+        prefer_444: bool,
+    ) -> Result<Self> {
+        let requested = fit_stream_size(source, bounds.or(Some((1920, 1080))));
+        let max_fps = if bounds.is_none() { requested_fps.min(60) } else { requested_fps };
+        let bgra = create_bgra_texture(device, source.0, source.1)?;
+        unsafe {
+            // The driver can accept media types and still reject the first GPU sample.
+            // Exercise the candidate before selecting it and before any desktop pixels are read.
+            let mut target = None;
+            device.CreateRenderTargetView(&bgra, None, Some(&mut target))?;
+            ctx.ClearRenderTargetView(&target.context("Intel preflight render target")?, &[0.0, 0.0, 0.0, 1.0]);
+        }
+        let mut attempts = Vec::new();
+        let mut last_error = anyhow::anyhow!("no Intel encode mode found");
+        for size in [
+            requested,
+            fit_stream_size(requested, Some((2560, 1440))),
+            fit_stream_size(requested, Some((1920, 1080))),
+            fit_stream_size(requested, Some((1280, 720))),
+        ] {
+            for fps in [max_fps, max_fps.min(60), max_fps.min(30)] {
+                if attempts.contains(&(size, fps)) { continue; }
+                attempts.push((size, fps));
+                let candidate = IntelEncoder::new(device, ctx, source, size, kbps, fps)
+                    .and_then(|mut encoder| {
+                        encoder.encode(&bgra, true).context("Intel GPU input preflight")?;
+                        Ok(encoder)
+                    });
+                match candidate {
+                    Ok(encoder) => {
+                        if prefer_444 { hlog!("Intel Quick Sync outputs H.264 4:2:0 for the selected 4:4:4 preset"); }
+                        hlog!("encoder: Intel Quick Sync H.264 4:2:0 ({}x{} -> {}x{}, {kbps} kbps, {requested_fps} -> {fps} fps)",
+                            source.0, source.1, size.0, size.1);
+                        return Ok(Self { encoder, bgra, fps });
+                    }
+                    Err(e) => {
+                        herr!("Intel Quick Sync rejected {}x{} at {fps} fps ({e:#})", size.0, size.1);
+                        last_error = e;
+                    }
+                }
+            }
+        }
+        Err(last_error)
+    }
+
+    fn reconfigure_bitrate(&mut self, ctx: &ID3D11DeviceContext, kbps: u32) -> Result<()> {
+        let rebuilt = self.encoder.reconfigure_bitrate(ctx, kbps)?;
+        if rebuilt {
+            hlog!("Intel Quick Sync driver did not confirm live bitrate; restarted the MFT at {kbps} kbps on the current stream");
+        }
+        Ok(())
+    }
+
+    fn encode_packet(&mut self, n: u64, t_cap: u64, force_key: bool) -> Result<Vec<u8>> {
+        let (data, key) = self.encoder.encode(&self.bgra, force_key)?;
+        Ok(pack(n, t_cap, now_us(), key, &data))
+    }
+}
+
+enum CaptureEncoder {
+    Nvenc(NvencPipeline),
+    Intel(IntelPipeline),
+    Cpu { staging: ID3D11Texture2D, sw: SoftwarePipeline },
+}
+
+/// Retries a hardware encoder after transient faults (driver reset, desktop switch),
+/// but skips it for a while once it keeps failing.
+#[derive(Clone, Copy, Default)]
+struct Strikes {
+    count: u32,
+    last: Option<Instant>,
+}
+
+impl Strikes {
+    const LIMIT: u32 = 3;
+    const WINDOW: Duration = Duration::from_secs(60);
+
+    fn recent(&self, now: Instant) -> bool {
+        self.last.is_some_and(|last| now.duration_since(last) < Self::WINDOW)
+    }
+
+    fn blocked(&self, now: Instant) -> bool {
+        self.count >= Self::LIMIT && self.recent(now)
+    }
+
+    fn record(&mut self, now: Instant) {
+        self.count = if self.recent(now) { self.count + 1 } else { 1 };
+        self.last = Some(now);
+    }
+}
+
+#[derive(Default)]
+struct FailedHardware {
+    nvenc: Strikes,
+    intel: std::collections::HashMap<(u32, i32), Strikes>,
+}
+
+impl FailedHardware {
+    fn nvenc_blocked(&self) -> bool {
+        self.nvenc.blocked(Instant::now())
+    }
+
+    fn nvenc_failed(&mut self) {
+        self.nvenc.record(Instant::now());
+    }
+
+    fn intel_blocked(&self, luid: &(u32, i32)) -> bool {
+        self.intel.get(luid).is_some_and(|s| s.blocked(Instant::now()))
+    }
+
+    fn intel_failed(&mut self, luid: (u32, i32)) {
+        self.intel.entry(luid).or_default().record(Instant::now());
+    }
+}
+
+impl CaptureEncoder {
+    fn new(
+        cap: &Capture,
+        bounds: Option<(u32, u32)>,
+        kbps: u32,
+        fps: u32,
+        vbv: f32,
+        prefer_444: bool,
+        force_sw: bool,
+        failures: &mut FailedHardware,
+    ) -> Result<Self> {
+        let source = (cap.width, cap.height);
+        if !force_sw {
+            if !failures.nvenc_blocked() {
+                let size = fit_stream_size(source, bounds);
+                match NvencPipeline::try_new(cap, size, kbps, fps, vbv, prefer_444) {
+                    Ok(Some((encoder, label))) => {
+                        hlog!("encoder: NVENC {label} ({}x{} -> {}x{}, {kbps} kbps, {fps} fps)",
+                            source.0, source.1, size.0, size.1);
+                        return Ok(Self::Nvenc(encoder));
+                    }
+                    Ok(None) => hlog!("NVENC unavailable: no NVIDIA adapter"),
+                    Err(e) => {
+                        herr!("NVENC initialization failed ({e:#}), trying Intel Quick Sync");
+                        failures.nvenc_failed();
+                    }
+                }
+            }
+            if !failures.intel_blocked(&cap.adapter_luid) && is_intel(&cap.device).unwrap_or(false) {
+                match IntelPipeline::new(&cap.device, &cap.ctx, source, bounds, kbps, fps, prefer_444) {
+                    Ok(encoder) => return Ok(Self::Intel(encoder)),
+                    Err(e) => {
+                        herr!("Intel Quick Sync initialization failed ({e:#}), using OpenH264");
+                        failures.intel_failed(cap.adapter_luid);
+                    }
+                }
+            }
+        }
+        let size = software_size(source, bounds);
+        hlog!("encoder: OpenH264 software H.264 ({}x{} -> {}x{}, {kbps} kbps, {fps} fps)",
+            source.0, source.1, size.0, size.1);
+        Ok(Self::Cpu {
+            staging: create_staging_bgra_texture(&cap.device, source.0, source.1)?,
+            sw: SoftwarePipeline::new(source, size, kbps, fps)?,
+        })
+    }
+
+    fn upload(&mut self, ctx: &ID3D11DeviceContext, texture: &ID3D11Texture2D) -> Result<()> {
+        match self {
+            Self::Nvenc(encoder) => encoder.upload_frame(ctx, texture),
+            Self::Intel(encoder) => {
+                unsafe { ctx.CopyResource(&encoder.bgra, texture); }
+                Ok(())
+            }
+            Self::Cpu { staging, sw } => read_texture(ctx, staging, texture, &mut sw.scaler),
+        }
+    }
+
+    fn encode_packet(&mut self, ctx: &ID3D11DeviceContext, n: u64, t_cap: u64, key: bool) -> Result<Option<Vec<u8>>> {
+        match self {
+            Self::Nvenc(encoder) => encoder.encode_packet(ctx, n, t_cap, key).map(Some),
+            Self::Intel(encoder) => encoder.encode_packet(n, t_cap, key).map(Some),
+            Self::Cpu { sw, .. } => {
+                let data = sw.encode(key)?;
+                Ok((!data.is_empty()).then(|| pack(n, t_cap, now_us(), key, &data)))
+            }
+        }
+    }
+
+    fn hardware_failed(&self, lut: (u32, i32), failures: &mut FailedHardware, error: anyhow::Error) -> Result<()> {
+        match self {
+            Self::Nvenc(_) => {
+                failures.nvenc_failed();
+                herr!("NVENC failed ({error:#}), re-acquiring encoder");
+            }
+            Self::Intel(_) => {
+                failures.intel_failed(lut);
+                herr!("Intel Quick Sync failed ({error:#}), re-acquiring encoder");
+            }
+            Self::Cpu { .. } => return Err(error),
+        }
+        Ok(())
+    }
+}
+
+enum GdiEncoder {
+    Nvenc {
+        device: ID3D11Device,
+        ctx: ID3D11DeviceContext,
+        encoder: NvencBackend,
+        scaler: Option<BgraScaler>,
+        size: (u32, u32),
+    },
+    Intel { ctx: ID3D11DeviceContext, encoder: IntelPipeline, luid: (u32, i32) },
+    Cpu(SoftwarePipeline),
+}
+
+impl GdiEncoder {
+    fn new(
+        gdi: &GdiCapture,
+        bounds: Option<(u32, u32)>,
+        (prefer_444, kbps, fps, vbv): (bool, u32, u32, f32),
+        force_sw: bool,
+        failures: &mut FailedHardware,
+    ) -> Result<Self> {
+        let source = (gdi.width, gdi.height);
+        if !force_sw {
+            if !failures.nvenc_blocked() {
+                let size = fit_stream_size(source, bounds);
+                if let Ok((device, ctx, name)) = create_device("NVIDIA") {
+                    match NvencBackend::try_new(&device, size.0, size.1, kbps, fps, vbv, prefer_444) {
+                        Ok((encoder, label)) => {
+                            hlog!("encoder: GDI + NVENC {label} on {name} ({}x{}, {kbps} kbps, {fps} fps)", size.0, size.1);
+                            let scaler = (source != size).then(|| BgraScaler::new(source, size));
+                            return Ok(Self::Nvenc { device, ctx, encoder, scaler, size });
+                        }
+                        Err(e) => {
+                            failures.nvenc_failed();
+                            herr!("GDI NVENC initialization failed ({e:#}), trying Intel Quick Sync");
+                        }
+                    }
+                }
+            }
+            if let Ok((device, ctx, luid)) = create_intel_device_for_primary() {
+                if !failures.intel_blocked(&luid) {
+                    match IntelPipeline::new(&device, &ctx, source, bounds, kbps, fps, prefer_444) {
+                        Ok(encoder) => return Ok(Self::Intel { ctx, encoder, luid }),
+                        Err(e) => {
+                            failures.intel_failed(luid);
+                            herr!("GDI Intel Quick Sync initialization failed ({e:#}), using OpenH264");
+                        }
+                    }
+                }
+            }
+        }
+        let size = software_size(source, bounds);
+        hlog!("encoder: GDI + OpenH264 ({}x{} -> {}x{}, {kbps} kbps, {fps} fps)", source.0, source.1, size.0, size.1);
+        Ok(Self::Cpu(SoftwarePipeline::new(source, size, kbps, fps)?))
+    }
+
+    fn encode_packet(&mut self, gdi: &GdiCapture, n: u64, t_cap: u64, key: bool) -> Result<Option<Vec<u8>>> {
+        match self {
+            Self::Nvenc { ctx, encoder, scaler, size, .. } => {
+                if let Some(scaler) = scaler {
+                    scaler.copy(gdi.bgra_bytes(), gdi.width as usize * 4);
+                    unsafe {
+                        ctx.UpdateSubresource(encoder.input_texture(), 0, None,
+                            scaler.pixels.as_ptr().cast(), size.0 * 4, 0);
+                    }
+                } else {
+                    gdi.upload_to_texture(ctx, encoder.input_texture());
+                }
+                encoder.encode_packet(ctx, n, t_cap, key).map(Some)
+            }
+            Self::Intel { ctx, encoder, .. } => {
+                gdi.upload_to_texture(ctx, &encoder.bgra);
+                encoder.encode_packet(n, t_cap, key).map(Some)
+            }
+            Self::Cpu(sw) => {
+                sw.scaler.copy(gdi.bgra_bytes(), gdi.width as usize * 4);
+                let data = sw.encode(key)?;
+                Ok((!data.is_empty()).then(|| pack(n, t_cap, now_us(), key, &data)))
+            }
+        }
+    }
+
+    fn fps(&self, requested: u32) -> u32 {
+        match self {
+            Self::Intel { encoder, .. } => encoder.fps,
+            _ => requested,
+        }
+    }
+
+    fn hardware_failed(&self, failures: &mut FailedHardware, error: anyhow::Error) -> Result<()> {
+        match self {
+            Self::Nvenc { .. } => {
+                failures.nvenc_failed();
+                herr!("GDI NVENC failed ({error:#}), re-acquiring encoder");
+            }
+            Self::Intel { luid, .. } => {
+                failures.intel_failed(*luid);
+                herr!("GDI Intel Quick Sync failed ({error:#}), re-acquiring encoder");
+            }
+            Self::Cpu(_) => return Err(error),
+        }
+        Ok(())
+    }
+}
+
 fn should_open_vdd_session(
     no_vdd: bool,
     vdd_installed: bool,
@@ -699,7 +1091,7 @@ fn should_open_vdd_session(
     true
 }
 
-fn new_sw_encoder(kbps: u32, fps: u32) -> Result<SwEncoder> {
+pub(crate) fn new_sw_encoder(kbps: u32, fps: u32) -> Result<SwEncoder> {
     let cfg = EncoderConfig::new()
         .bitrate(BitRate::from_bps(kbps.saturating_mul(1000)))
         .max_frame_rate(FrameRate::from_hz(fps as f32))
@@ -785,7 +1177,7 @@ fn run_capture_encode_loop(
             } else {
                 let wait_until = Instant::now() + Duration::from_millis(350);
                 while still_running(&stop)
-                    && disp.desired_size.lock().unwrap().is_none()
+                    && disp.window_size.lock().unwrap().is_none()
                     && Instant::now() < wait_until
                 {
                     std::thread::sleep(Duration::from_millis(20));
@@ -821,6 +1213,7 @@ fn run_capture_encode_loop(
         let mut vdd_device_name: Option<String> = None;
         let mut vdd_dxgi_miss = 0u32;
         let mut dxgi_fail_streak = 0u32;
+        let mut failures = FailedHardware::default();
 
         while still_running(&stop) {
             if let Ok(Some(new_desk)) = win_desktop::sync_thread_to_input_desktop() {
@@ -847,10 +1240,8 @@ fn run_capture_encode_loop(
             if let Some(ref vdd) = vdd_session {
                 let cur_gen = disp.resize_gen.load(Ordering::Acquire);
                 if vdd_device_name.is_none() || cur_gen != applied_resize_gen {
-                    let (req_w, req_h) = disp
-                        .desired_size
-                        .lock()
-                        .unwrap()
+                    let (req_w, req_h) = stream_resolution_bounds(disp.vdd_resolution.load(Ordering::Acquire))
+                        .or(*disp.window_size.lock().unwrap())
                         .unwrap_or((cfg.w, cfg.h));
                     let t_apply = Instant::now();
                     match vdd.apply_mode(req_w, req_h, cfg.fps, cfg.monitor_off) {
@@ -883,6 +1274,8 @@ fn run_capture_encode_loop(
                 }
             }
 
+            let applied_resolution_gen = disp.resolution_gen.load(Ordering::Acquire);
+            let bounds = stream_resolution_bounds(disp.resolution.load(Ordering::Acquire));
             let cur_mon_gen = disp.monitor_gen.load(Ordering::Acquire);
             let cur_qual_gen = disp.quality_gen.load(Ordering::Acquire);
             applied_monitor_gen = cur_mon_gen;
@@ -963,303 +1356,152 @@ fn run_capture_encode_loop(
                         active_desktop_name,
                         cap.desktop_rect
                     );
-                    let nvenc = if !cfg.force_sw {
-                        match NvencPipeline::try_new(
-                            &cap,
-                            eff_kbps,
-                            eff_fps,
-                            eff_vbv,
-                            eff_444,
-                        ) {
-                            Ok(Some((pipeline, label))) => {
-                                hlog!(
-                                    "encoder: NVENC {label} ({}x{}, {} kbps, {} fps, preset={}, keyint={}s)",
-                                    cap.width,
-                                    cap.height,
-                                    eff_kbps,
-                                    eff_fps,
-                                    preset,
-                                    cfg.keyint_secs
-                                );
-                                Some(pipeline)
-                            }
-                            Ok(None) => None,
-                            Err(e) => {
-                                herr!("NVENC unavailable ({e}), falling back to OpenH264 software encoder");
-                                None
-                            }
-                        }
-                    } else {
-                        None
-                    };
-
+                    let mut backend = CaptureEncoder::new(
+                        &cap, bounds, eff_kbps, eff_fps, eff_vbv, eff_444, cfg.force_sw, &mut failures,
+                    )?;
+                    if let CaptureEncoder::Intel(intel) = &backend {
+                        eff_min_interval = Duration::from_micros(1_000_000 / u64::from(intel.fps));
+                    }
                     let mut last_desk_check = Instant::now();
-                    if let Some(mut backend) = nvenc {
-                        let mut have_frame = false;
-                        let mut dirty = false;
-                        let mut last_sent = Instant::now() - Duration::from_secs(1);
-                        let mut next_send_at = Instant::now();
-                        while still_running(&stop) {
-                            if (vdd_session.is_some()
-                                && disp.selected_monitor_idx.load(Ordering::Acquire) < 0
-                                && disp.resize_gen.load(Ordering::Acquire) != applied_resize_gen)
-                                || disp.monitor_gen.load(Ordering::Acquire) != applied_monitor_gen
-                            {
-                                hlog!("display/monitor change requested, reconfiguring...");
+                    let mut have_frame = false;
+                    let mut dirty = false;
+                    let mut last_sent = Instant::now() - Duration::from_secs(1);
+                    let mut next_send_at = Instant::now();
+                    while still_running(&stop) {
+                        if (vdd_session.is_some()
+                            && disp.selected_monitor_idx.load(Ordering::Acquire) < 0
+                            && disp.resize_gen.load(Ordering::Acquire) != applied_resize_gen)
+                            || disp.monitor_gen.load(Ordering::Acquire) != applied_monitor_gen
+                            || disp.resolution_gen.load(Ordering::Acquire) != applied_resolution_gen
+                        {
+                            hlog!("display/monitor change requested, reconfiguring...");
+                            break;
+                        }
+                        let cur_q = disp.quality_gen.load(Ordering::Acquire);
+                        if cur_q != applied_quality_gen {
+                            if disp.resolution_gen.load(Ordering::Acquire) != applied_resolution_gen {
                                 break;
                             }
-                            let cur_q = disp.quality_gen.load(Ordering::Acquire);
-                            if cur_q != applied_quality_gen {
-                                applied_quality_gen = cur_q;
-                                preset = disp.quality_preset.load(Ordering::Acquire);
-                                (eff_444, eff_kbps, eff_fps, eff_vbv) =
-                                    quality_params(preset, cfg.kbps, cfg.fps);
-                                eff_min_interval =
-                                    Duration::from_micros(1_000_000 / eff_fps.max(1) as u64);
-                                match backend.reconfigure_quality(
-                                    &cap.device,
-                                    cap.width,
-                                    cap.height,
-                                    eff_kbps,
-                                    eff_fps,
-                                    eff_vbv,
-                                    eff_444,
-                                ) {
-                                    Ok(label) => {
-                                        hlog!(
-                                            "encoder: instant quality switch -> {label} ({} kbps, {} fps, vbv={:.2}f, preset={})",
-                                            eff_kbps,
-                                            eff_fps,
-                                            eff_vbv,
-                                            preset
-                                        );
-                                        key_req.store(true, Ordering::Release);
-                                        dirty = true;
-                                        next_send_at = Instant::now();
-                                    }
-                                    Err(e) => {
-                                        herr!("NVENC live reconfigure failed ({e}), recreating encoder...");
-                                        break;
-                                    }
+                            applied_quality_gen = cur_q;
+                            preset = disp.quality_preset.load(Ordering::Acquire);
+                            let previous_fps = eff_fps;
+                            (eff_444, eff_kbps, eff_fps, eff_vbv) = quality_params(preset, cfg.kbps, cfg.fps);
+                            let result = match &mut backend {
+                                CaptureEncoder::Nvenc(nvenc) => {
+                                    let size = fit_stream_size((cap.width, cap.height), bounds);
+                                    nvenc.reconfigure_quality(&cap.device, size.0, size.1,
+                                        eff_kbps, eff_fps, eff_vbv, eff_444).map(|label| {
+                                        hlog!("encoder: instant quality switch -> {label} ({eff_kbps} kbps, {eff_fps} fps)");
+                                    })
                                 }
-                            }
-                            if last_desk_check.elapsed() >= Duration::from_millis(120) {
-                                last_desk_check = Instant::now();
-                                if let Some(cur_in) = win_desktop::query_input_desktop_name() {
-                                    if !cur_in.eq_ignore_ascii_case(&active_desktop_name) {
-                                        hlog!("input desktop changed ({active_desktop_name} -> {cur_in}), re-attaching capture");
-                                        break;
-                                    }
+                                CaptureEncoder::Intel(intel) => {
+                                    if previous_fps != eff_fps { break; }
+                                    if eff_444 { hlog!("Intel Quick Sync retains H.264 4:2:0 for the selected 4:4:4 preset"); }
+                                    intel.reconfigure_bitrate(&cap.ctx, eff_kbps)
                                 }
-                            }
-                            let now = Instant::now();
-                            let key_pending = key_req.load(Ordering::Acquire);
-                            let wait_ms = if !have_frame {
-                                100
-                            } else if dirty || key_pending {
-                                if key_pending || now >= next_send_at {
-                                    0
-                                } else {
-                                    let rem_us = next_send_at.duration_since(now).as_micros();
-                                    if rem_us >= 1500 {
-                                        (rem_us / 1000) as u32
-                                    } else {
-                                        0
-                                    }
+                                CaptureEncoder::Cpu { sw, .. } => {
+                                    sw.encoder = new_sw_encoder(eff_kbps, eff_fps)?;
+                                    Ok(())
                                 }
-                            } else {
-                                8
                             };
-
-                            match cap.next_frame(wait_ms) {
-                                Ok(Some(f)) => {
-                                    disp.update_dxgi_pointer(f.mouse_update_qpc, f.hw_pointer_visible);
-                                    let mut upload_err = None;
-                                    if f.present_qpc != 0 || !have_frame {
-                                        match backend.upload_frame(&cap.ctx, &f.tex) {
-                                            Ok(()) => {
-                                                have_frame = true;
-                                                dirty = true;
-                                            }
-                                            Err(e) => {
-                                                upload_err = Some(e);
-                                            }
-                                        }
-                                    }
-                                    cap.release_frame();
-                                    if let Some(e) = upload_err {
-                                        herr!("frame upload failed ({e}), re-acquiring capture/encoder...");
-                                        break;
-                                    }
-                                }
-                                Ok(None) => {}
-                                Err(e) => {
-                                    herr!("DXGI desktop changed/lost ({e}), re-acquiring...");
+                            if let Err(error) = result {
+                                backend.hardware_failed(cap.adapter_luid, &mut failures, error)?;
+                                break;
+                            }
+                            let actual_fps = match &backend {
+                                CaptureEncoder::Intel(intel) => intel.fps,
+                                _ => eff_fps,
+                            };
+                            eff_min_interval = Duration::from_micros(1_000_000 / u64::from(actual_fps.max(1)));
+                            key_req.store(true, Ordering::Release);
+                            dirty = true;
+                            next_send_at = Instant::now();
+                        }
+                        if last_desk_check.elapsed() >= Duration::from_millis(120) {
+                            last_desk_check = Instant::now();
+                            if let Some(cur_in) = win_desktop::query_input_desktop_name() {
+                                if !cur_in.eq_ignore_ascii_case(&active_desktop_name) {
+                                    hlog!("input desktop changed ({active_desktop_name} -> {cur_in}), re-attaching capture");
                                     break;
                                 }
-                            }
-
-                            if !have_frame {
-                                continue;
-                            }
-                            let now = Instant::now();
-                            let need_key = key_req.load(Ordering::Acquire);
-                            let need_keepalive =
-                                now.duration_since(last_sent) >= keepalive_interval;
-                            if !dirty && !need_key && !need_keepalive {
-                                continue;
-                            }
-                            if !need_key && now < next_send_at {
-                                if next_send_at.duration_since(now) < Duration::from_micros(1500) {
-                                    std::thread::yield_now();
-                                }
-                                continue;
-                            }
-                            if let Ok(permit) = tx.try_reserve() {
-                                let t_cap = now_us();
-                                let force_key =
-                                    should_force_key(n, eff_fps, cfg.keyint_secs, &key_req);
-                                match backend.encode_packet(&cap.ctx, n, t_cap, force_key) {
-                                    Ok(pkt) => {
-                                        permit.send((applied_quality_gen, pkt));
-                                        dirty = false;
-                                        let sent_now = Instant::now();
-                                        last_sent = sent_now;
-                                        next_send_at = if sent_now > next_send_at + eff_min_interval * 2
-                                        {
-                                            sent_now + eff_min_interval
-                                        } else {
-                                            next_send_at + eff_min_interval
-                                        };
-                                        n += 1;
-                                    }
-                                    Err(e) => {
-                                        herr!("NVENC error ({e}), re-acquiring capture/encoder...");
-                                        break;
-                                    }
-                                }
-                            } else {
-                                std::thread::sleep(Duration::from_millis(1));
                             }
                         }
-                    } else {
-                        let mut staging = CpuStaging::new(&cap.device, cap.width, cap.height)?;
-                        let mut sw = new_sw_encoder(eff_kbps, eff_fps)?;
-                        hlog!(
-                            "encoder: OpenH264 software H.264 ({}x{} -> {}x{}, {} kbps, {} fps, preset={}, keyint={}s)",
-                            cap.width,
-                            cap.height,
-                            staging.out_w,
-                            staging.out_h,
-                            eff_kbps,
-                            eff_fps,
-                            preset,
-                            cfg.keyint_secs
-                        );
-                        let mut have_frame = false;
-                        let mut dirty = false;
-                        let mut last_sent = Instant::now() - Duration::from_secs(1);
-                        let mut next_send_at = Instant::now();
-                        while still_running(&stop) {
-                            if (vdd_session.is_some()
-                                && disp.selected_monitor_idx.load(Ordering::Acquire) < 0
-                                && disp.resize_gen.load(Ordering::Acquire) != applied_resize_gen)
-                                || disp.monitor_gen.load(Ordering::Acquire) != applied_monitor_gen
-                            {
-                                hlog!("display/monitor change requested, reconfiguring...");
-                                break;
-                            }
-                            let cur_q = disp.quality_gen.load(Ordering::Acquire);
-                            if cur_q != applied_quality_gen {
-                                applied_quality_gen = cur_q;
-                                preset = disp.quality_preset.load(Ordering::Acquire);
-                                (_, eff_kbps, eff_fps, _) =
-                                    quality_params(preset, cfg.kbps, cfg.fps);
-                                eff_min_interval =
-                                    Duration::from_micros(1_000_000 / eff_fps.max(1) as u64);
-                                sw = new_sw_encoder(eff_kbps, eff_fps)?;
-                                hlog!(
-                                    "encoder: OpenH264 live quality switch ({} kbps, {} fps, preset={})",
-                                    eff_kbps,
-                                    eff_fps,
-                                    preset
-                                );
-                                key_req.store(true, Ordering::Release);
-                                dirty = true;
-                                next_send_at = Instant::now();
-                            }
-                            if last_desk_check.elapsed() >= Duration::from_millis(120) {
-                                last_desk_check = Instant::now();
-                                if let Some(cur_in) = win_desktop::query_input_desktop_name() {
-                                    if !cur_in.eq_ignore_ascii_case(&active_desktop_name) {
-                                        break;
-                                    }
-                                }
-                            }
-                            let now = Instant::now();
-                            let key_pending = key_req.load(Ordering::Acquire);
-                            let wait_ms = if !have_frame {
-                                100
-                            } else if dirty || key_pending {
-                                if key_pending || now >= next_send_at {
-                                    0
-                                } else {
-                                    let rem_us = next_send_at.duration_since(now).as_micros();
-                                    if rem_us >= 1500 {
-                                        (rem_us / 1000) as u32
-                                    } else {
-                                        0
-                                    }
-                                }
+                        let now = Instant::now();
+                        let key_pending = key_req.load(Ordering::Acquire);
+                        let wait_ms = if !have_frame {
+                            100
+                        } else if dirty || key_pending {
+                            if key_pending || now >= next_send_at {
+                                0
                             } else {
-                                8
-                            };
-                            match cap.next_frame(wait_ms) {
-                                Ok(Some(f)) => {
-                                    disp.update_dxgi_pointer(f.mouse_update_qpc, f.hw_pointer_visible);
-                                    if f.present_qpc != 0 || !have_frame {
-                                        staging.copy_from_gpu(&cap.ctx, &f.tex)?;
-                                        have_frame = true;
-                                        dirty = true;
-                                    }
-                                    cap.release_frame();
-                                }
-                                Ok(None) => {}
-                                Err(e) => {
-                                    herr!("DXGI desktop changed/lost ({e}), re-acquiring...");
+                                let rem_us = next_send_at.duration_since(now).as_micros();
+                                if rem_us >= 1500 { (rem_us / 1000) as u32 } else { 0 }
+                            }
+                        } else {
+                            8
+                        };
+
+                        match cap.next_frame(wait_ms) {
+                            Ok(Some(f)) => {
+                                disp.update_dxgi_pointer(f.mouse_update_qpc, f.hw_pointer_visible);
+                                let result = if f.present_qpc != 0 || !have_frame {
+                                    have_frame = true;
+                                    dirty = true;
+                                    backend.upload(&cap.ctx, &f.tex)
+                                } else {
+                                    Ok(())
+                                };
+                                cap.release_frame();
+                                if let Err(error) = result {
+                                    backend.hardware_failed(cap.adapter_luid, &mut failures, error)?;
                                     break;
                                 }
                             }
-                            if !have_frame {
-                                continue;
+                            Ok(None) => {}
+                            Err(e) => {
+                                herr!("DXGI desktop changed/lost ({e}), re-acquiring...");
+                                break;
                             }
-                            let now = Instant::now();
-                            let need_key = key_req.load(Ordering::Acquire);
-                            let need_keepalive =
-                                now.duration_since(last_sent) >= keepalive_interval;
-                            if !dirty && !need_key && !need_keepalive {
-                                continue;
+                        }
+                        if !have_frame { continue; }
+                        let now = Instant::now();
+                        let need_key = key_req.load(Ordering::Acquire);
+                        let need_keepalive = now.duration_since(last_sent) >= keepalive_interval;
+                        if !dirty && !need_key && !need_keepalive { continue; }
+                        if !need_key && now < next_send_at {
+                            if next_send_at.duration_since(now) < Duration::from_micros(1500) {
+                                std::thread::yield_now();
                             }
-                            if !need_key && now < next_send_at {
-                                continue;
-                            }
-                            if let Ok(permit) = tx.try_reserve() {
-                                let t_cap = now_us();
-                                let force_key =
-                                    should_force_key(n, eff_fps, cfg.keyint_secs, &key_req);
-                                let d = staging.encode_sw(&mut sw, force_key)?;
-                                if !d.is_empty() {
-                                    let pkt = pack(n, t_cap, now_us(), force_key, &d);
+                            continue;
+                        }
+                        if let Ok(permit) = tx.try_reserve() {
+                            let t_cap = now_us();
+                            let actual_fps = match &backend {
+                                CaptureEncoder::Intel(intel) => intel.fps,
+                                _ => eff_fps,
+                            };
+                            let force_key = should_force_key(n, actual_fps, cfg.keyint_secs, &key_req);
+                            match backend.encode_packet(&cap.ctx, n, t_cap, force_key) {
+                                Ok(Some(pkt)) => {
                                     permit.send((applied_quality_gen, pkt));
                                     dirty = false;
                                     let sent_now = Instant::now();
                                     last_sent = sent_now;
-                                    next_send_at = (next_send_at + eff_min_interval).max(sent_now);
+                                    next_send_at = if sent_now > next_send_at + eff_min_interval * 2 {
+                                        sent_now + eff_min_interval
+                                    } else {
+                                        next_send_at + eff_min_interval
+                                    };
                                     n += 1;
                                 }
-                            } else {
-                                std::thread::sleep(Duration::from_millis(1));
+                                Ok(None) => {}
+                                Err(error) => {
+                                    backend.hardware_failed(cap.adapter_luid, &mut failures, error)?;
+                                    break;
+                                }
                             }
+                        } else {
+                            std::thread::sleep(Duration::from_millis(1));
                         }
                     }
                     if still_running(&stop) {
@@ -1284,230 +1526,91 @@ fn run_capture_encode_loop(
                                 gdi.width,
                                 gdi.height
                             );
-                            let nv_gdi = if !cfg.force_sw {
-                                create_device("NVIDIA").ok().and_then(|(dev, ctx, name)| {
-                                    let (backend, label) = NvencBackend::try_new(
-                                        &dev,
-                                        gdi.width,
-                                        gdi.height,
-                                        eff_kbps,
-                                        eff_fps,
-                                        eff_vbv,
-                                        eff_444,
-                                    )
-                                    .ok()?;
-                                    hlog!(
-                                        "encoder: GDI + NVENC {label} on {name} ({}x{}, {} kbps, {} fps)",
-                                        gdi.width,
-                                        gdi.height,
-                                        eff_kbps,
-                                        eff_fps
-                                    );
-                                    Some((dev, ctx, backend))
-                                })
-                            } else {
-                                None
-                            };
+                            let mut backend = GdiEncoder::new(&gdi, bounds,
+                                (eff_444, eff_kbps, eff_fps, eff_vbv), cfg.force_sw, &mut failures)?;
+                            eff_min_interval = Duration::from_micros(1_000_000 / u64::from(backend.fps(eff_fps).max(1)));
                             let mut next = Instant::now();
                             let mut last_dxgi_probe = Instant::now();
                             let mut last_desk_check = Instant::now();
-                            if let Some((dev, ctx, mut backend)) = nv_gdi {
-                                while still_running(&stop) {
-                                    if (vdd_session.is_some()
-                                        && disp.resize_gen.load(Ordering::Acquire)
-                                            != applied_resize_gen)
-                                        || disp.monitor_gen.load(Ordering::Acquire)
-                                            != applied_monitor_gen
-                                    {
+                            while still_running(&stop) {
+                                if (vdd_session.is_some()
+                                    && disp.resize_gen.load(Ordering::Acquire) != applied_resize_gen)
+                                    || disp.monitor_gen.load(Ordering::Acquire) != applied_monitor_gen
+                                    || disp.resolution_gen.load(Ordering::Acquire) != applied_resolution_gen
+                                {
+                                    break;
+                                }
+                                let cur_q = disp.quality_gen.load(Ordering::Acquire);
+                                if cur_q != applied_quality_gen {
+                                    if disp.resolution_gen.load(Ordering::Acquire) != applied_resolution_gen {
                                         break;
                                     }
-                                    let cur_q = disp.quality_gen.load(Ordering::Acquire);
-                                    if cur_q != applied_quality_gen {
-                                        applied_quality_gen = cur_q;
-                                        preset = disp.quality_preset.load(Ordering::Acquire);
-                                        (eff_444, eff_kbps, eff_fps, eff_vbv) =
-                                            quality_params(preset, cfg.kbps, cfg.fps);
-                                        eff_min_interval =
-                                            Duration::from_micros(1_000_000 / eff_fps.max(1) as u64);
-                                        if backend
-                                            .reconfigure_quality(
-                                                &dev,
-                                                gdi.width,
-                                                gdi.height,
-                                                eff_kbps,
-                                                eff_fps,
-                                                eff_vbv,
-                                                eff_444,
-                                            )
-                                            .is_err()
-                                        {
-                                            break;
+                                    applied_quality_gen = cur_q;
+                                    preset = disp.quality_preset.load(Ordering::Acquire);
+                                    let previous_fps = eff_fps;
+                                    (eff_444, eff_kbps, eff_fps, eff_vbv) = quality_params(preset, cfg.kbps, cfg.fps);
+                                    let result = match &mut backend {
+                                        GdiEncoder::Nvenc { device, encoder, size, .. } => encoder
+                                            .reconfigure_quality(device, size.0, size.1, eff_kbps, eff_fps, eff_vbv, eff_444)
+                                            .map(|_| ()),
+                                        GdiEncoder::Intel { ctx, encoder, .. } => {
+                                            if previous_fps != eff_fps { break; }
+                                            if eff_444 { hlog!("GDI Intel Quick Sync retains H.264 4:2:0 for the selected 4:4:4 preset"); }
+                                            encoder.reconfigure_bitrate(ctx, eff_kbps)
                                         }
-                                        key_req.store(true, Ordering::Release);
-                                        next = Instant::now();
-                                    }
-                                    if last_desk_check.elapsed() >= Duration::from_millis(120) {
-                                        last_desk_check = Instant::now();
-                                        if let Some(cur_in) =
-                                            win_desktop::query_input_desktop_name()
-                                        {
-                                            if !cur_in.eq_ignore_ascii_case(&active_desktop_name) {
-                                                hlog!("GDI loop saw desktop switch ({active_desktop_name} -> {cur_in}), upgrading to DXGI");
-                                                break;
-                                            }
+                                        GdiEncoder::Cpu(sw) => {
+                                            sw.encoder = new_sw_encoder(eff_kbps, eff_fps)?;
+                                            Ok(())
                                         }
-                                    }
-                                    if gdi.capture().is_err() {
+                                    };
+                                    if let Err(error) = result {
+                                        backend.hardware_failed(&mut failures, error)?;
                                         break;
                                     }
-                                    if let Ok(permit) = tx.try_reserve() {
-                                        let t_cap = now_us();
-                                        gdi.upload_to_texture(&ctx, backend.input_texture());
-                                        let force_key = should_force_key(
-                                            n,
-                                            eff_fps,
-                                            cfg.keyint_secs,
-                                            &key_req,
-                                        );
-                                        let pkt =
-                                            backend.encode_packet(&ctx, n, t_cap, force_key)?;
-                                        permit.send((applied_quality_gen, pkt));
-                                        n += 1;
-                                    }
-                                    if last_dxgi_probe.elapsed() >= Duration::from_secs(2) {
-                                        last_dxgi_probe = Instant::now();
-                                        if Capture::new_for_device(
-                                            vdd_device_name.as_deref(),
-                                            None,
-                                        )
-                                        .or_else(|_| Capture::new(None))
-                                        .is_ok()
-                                        {
-                                            hlog!("DXGI became available again, upgrading from GDI!");
+                                    eff_min_interval = Duration::from_micros(1_000_000 / u64::from(backend.fps(eff_fps).max(1)));
+                                    key_req.store(true, Ordering::Release);
+                                    next = Instant::now();
+                                }
+                                if last_desk_check.elapsed() >= Duration::from_millis(120) {
+                                    last_desk_check = Instant::now();
+                                    if let Some(cur_in) = win_desktop::query_input_desktop_name() {
+                                        if !cur_in.eq_ignore_ascii_case(&active_desktop_name) {
+                                            hlog!("GDI loop saw desktop switch ({active_desktop_name} -> {cur_in}), upgrading to DXGI");
                                             break;
                                         }
-                                    }
-                                    next += eff_min_interval;
-                                    let now = Instant::now();
-                                    if next > now {
-                                        std::thread::sleep(next - now);
-                                    } else {
-                                        next = now;
                                     }
                                 }
-                            } else {
-                                let src_w = gdi.width as usize;
-                                let src_h = gdi.height as usize;
-                                let scale2 = gdi.width > 1920;
-                                let out_w = ((if scale2 { gdi.width / 2 } else { gdi.width }) & !1)
-                                    .max(2) as usize;
-                                let out_h =
-                                    ((if scale2 { gdi.height / 2 } else { gdi.height }) & !1)
-                                        .max(2) as usize;
-                                let mut scaled = if scale2 {
-                                    vec![0u8; out_w * out_h * 4]
-                                } else {
-                                    Vec::new()
-                                };
-                                let mut yuv = YUVBuffer::new(out_w, out_h);
-                                let mut sw = new_sw_encoder(eff_kbps, eff_fps)?;
-                                while still_running(&stop) {
-                                    if (vdd_session.is_some()
-                                        && disp.resize_gen.load(Ordering::Acquire)
-                                            != applied_resize_gen)
-                                        || disp.monitor_gen.load(Ordering::Acquire)
-                                            != applied_monitor_gen
-                                    {
-                                        break;
-                                    }
-                                    let cur_q = disp.quality_gen.load(Ordering::Acquire);
-                                    if cur_q != applied_quality_gen {
-                                        applied_quality_gen = cur_q;
-                                        preset = disp.quality_preset.load(Ordering::Acquire);
-                                        (_, eff_kbps, eff_fps, _) =
-                                            quality_params(preset, cfg.kbps, cfg.fps);
-                                        eff_min_interval =
-                                            Duration::from_micros(1_000_000 / eff_fps.max(1) as u64);
-                                        sw = new_sw_encoder(eff_kbps, eff_fps)?;
-                                        key_req.store(true, Ordering::Release);
-                                        next = Instant::now();
-                                    }
-                                    if last_desk_check.elapsed() >= Duration::from_millis(120) {
-                                        last_desk_check = Instant::now();
-                                        if let Some(cur_in) =
-                                            win_desktop::query_input_desktop_name()
-                                        {
-                                            if !cur_in.eq_ignore_ascii_case(&active_desktop_name) {
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    if gdi.capture().is_err() {
-                                        break;
-                                    }
-                                    if let Ok(permit) = tx.try_reserve() {
-                                        let t_cap = now_us();
-                                        let raw = gdi.bgra_bytes();
-                                        let bgra_ref: &[u8] = if !scale2 {
-                                            raw
-                                        } else {
-                                            for y in 0..out_h {
-                                                let sy = (y * 2).min(src_h - 1);
-                                                let row =
-                                                    &raw[sy * src_w * 4..(sy + 1) * src_w * 4];
-                                                let dst = &mut scaled
-                                                    [y * out_w * 4..(y + 1) * out_w * 4];
-                                                for x in 0..out_w {
-                                                    let sx = (x * 2).min(src_w - 1);
-                                                    dst[x * 4..x * 4 + 4].copy_from_slice(
-                                                        &row[sx * 4..sx * 4 + 4],
-                                                    );
-                                                }
-                                            }
-                                            &scaled
-                                        };
-                                        let force_key = should_force_key(
-                                            n,
-                                            eff_fps,
-                                            cfg.keyint_secs,
-                                            &key_req,
-                                        );
-                                        if force_key {
-                                            sw.force_intra_frame();
-                                        }
-                                        yuv.read_bgra8(BgraSliceU8::new(bgra_ref, (out_w, out_h)));
-                                        let bs = sw
-                                            .encode(&yuv)
-                                            .map_err(|e| anyhow::anyhow!("openh264 encode: {e:?}"))?;
-                                        let d = bs.to_vec();
-                                        if !d.is_empty() {
-                                            permit.send((
-                                                applied_quality_gen,
-                                                pack(n, t_cap, now_us(), force_key, &d),
-                                            ));
+                                if gdi.capture().is_err() { break; }
+                                if let Ok(permit) = tx.try_reserve() {
+                                    let t_cap = now_us();
+                                    let key = should_force_key(n, backend.fps(eff_fps), cfg.keyint_secs, &key_req);
+                                    match backend.encode_packet(&gdi, n, t_cap, key) {
+                                        Ok(Some(pkt)) => {
+                                            permit.send((applied_quality_gen, pkt));
                                             n += 1;
                                         }
-                                    }
-                                    if last_dxgi_probe.elapsed() >= Duration::from_secs(2) {
-                                        last_dxgi_probe = Instant::now();
-                                        if Capture::new_for_device(
-                                            vdd_device_name.as_deref(),
-                                            None,
-                                        )
-                                        .or_else(|_| Capture::new(None))
-                                        .is_ok()
-                                        {
-                                            hlog!("DXGI became available again, upgrading from GDI!");
+                                        Ok(None) => {}
+                                        Err(error) => {
+                                            backend.hardware_failed(&mut failures, error)?;
                                             break;
                                         }
                                     }
-                                    next += eff_min_interval;
-                                    let now = Instant::now();
-                                    if next > now {
-                                        std::thread::sleep(next - now);
-                                    } else {
-                                        next = now;
+                                }
+                                if last_dxgi_probe.elapsed() >= Duration::from_secs(2) {
+                                    last_dxgi_probe = Instant::now();
+                                    if Capture::new_for_device(vdd_device_name.as_deref(), None)
+                                        .or_else(|_| Capture::new(None)).is_ok()
+                                    {
+                                        hlog!("DXGI became available again, upgrading from GDI!");
+                                        break;
                                     }
+                                }
+                                next += eff_min_interval;
+                                let now = Instant::now();
+                                if next > now {
+                                    std::thread::sleep(next - now);
+                                } else {
+                                    next = now;
                                 }
                             }
                             continue;
@@ -2363,7 +2466,7 @@ async fn handle_session(
         },
     ));
 
-    let disp = Arc::new(SessionDisplayState::new(cfg.enable_444));
+    let disp = Arc::new(SessionDisplayState::new(cfg.enable_444, !cfg.force_synthetic));
     // Always spawn lightweight InputInjector so the Host floating control bar can toggle
     // View-Only <-> Full Control live mid-session without restarting the stream.
     let injector = Some(InputInjector::spawn(disp.desktop_gen.clone()));
@@ -2530,13 +2633,16 @@ async fn handle_session(
                                     hlog!("viewer switched quality preset to {q}");
                                 }
                             }
+                            EV_SET_RESOLUTION => {
+                                if disp.select_resolution(a, vo.load(Ordering::Acquire)) {
+                                    key_req.store(true, Ordering::Release);
+                                    hlog!("viewer requested stream resolution preset: {a}");
+                                }
+                            }
                             EV_RESIZE => {
                                 if !vo.load(Ordering::Acquire) && a >= 320 && bv >= 240 {
                                     let (rw, rh) = vdd::clamp_vdd_dims(a as u32, bv as u32);
-                                    let mut guard = disp.desired_size.lock().unwrap();
-                                    if *guard != Some((rw, rh)) {
-                                        *guard = Some((rw, rh));
-                                        disp.resize_gen.fetch_add(1, Ordering::AcqRel);
+                                    if disp.resize_window((rw, rh)) {
                                         st.lock().unwrap().resize_reqs += 1;
                                         hlog!("viewer requested display size: {rw}x{rh}");
                                     }
@@ -3976,6 +4082,159 @@ async fn run_legacy_host_async(a: Vec<String>) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn stream_resolution_preserves_aspect_ratio_and_even_dimensions() {
+        assert_eq!(fit_stream_size((1601, 1201), Some((1280, 720))), (958, 720));
+        assert_eq!(fit_stream_size((1001, 801), Some((1920, 1080))), (1000, 800));
+        assert_eq!(fit_stream_size((3840, 2160), Some((2560, 1440))), (2560, 1440));
+        assert_eq!(software_size((3840, 2160), None), (1920, 1080));
+        assert_eq!(software_size((3840, 2160), Some((3840, 2160))), (3840, 2160));
+    }
+
+    #[test]
+    fn view_only_resolution_does_not_change_vdd_mode() {
+        let display = SessionDisplayState::new(false, true);
+        assert!(display.select_resolution(3, false));
+        assert_eq!(display.vdd_resolution.load(Ordering::Acquire), 3);
+        let generation = display.resize_gen.load(Ordering::Acquire);
+        assert!(display.resize_window((1500, 1000)));
+        assert!(display.select_resolution(1, true));
+        assert_eq!(display.snapshot_meta(true).stream_resolution, Some(1));
+        assert_eq!(display.vdd_resolution.load(Ordering::Acquire), 3);
+        assert_eq!(display.resize_gen.load(Ordering::Acquire), generation);
+        assert!(display.select_resolution(0, false));
+        assert_eq!(*display.window_size.lock().unwrap(), Some((1500, 1000)));
+        assert_eq!(display.resize_gen.load(Ordering::Acquire), generation + 1);
+        assert!(!display.select_resolution(5, false));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "captures the current desktop, without sending input or changing display settings"]
+    async fn stream_resolution_switches_without_reconnecting() {
+        test_live_resolution_switch(true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "captures the current desktop and uses the NVIDIA encoder when available"]
+    async fn stream_resolution_switches_without_reconnecting_nvenc() {
+        test_live_resolution_switch(false).await;
+    }
+
+    async fn test_live_resolution_switch(force_sw: bool) {
+        async fn next_size(
+            video: &mut quinn::RecvStream,
+            decoder: &mut openh264::decoder::Decoder,
+            matches: impl Fn((usize, usize)) -> bool,
+        ) -> Result<(usize, usize)> {
+            use openh264::formats::YUVSource;
+            tokio::time::timeout(Duration::from_secs(12), async {
+                loop {
+                    let mut header = [0; 4];
+                    video.read_exact(&mut header).await?;
+                    let mut packet = vec![0; u32::from_le_bytes(header) as usize];
+                    video.read_exact(&mut packet).await?;
+                    let (_, _, _, key, data) = unpack(&packet);
+                    if key {
+                        if let Ok(Some(frame)) = decoder.decode(data) {
+                            let size = frame.dimensions();
+                            if matches(size) { return Ok(size); }
+                        }
+                    }
+                }
+            }).await?
+        }
+
+        let server = server_endpoint((std::net::Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let addr = server.local_addr().unwrap();
+        let worker = tokio::spawn(async move {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            handle_session(conn, HostCfg {
+                w: 1920, h: 1080, kbps: 8000, fps: 30, secs: 30, keyint_secs: 1,
+                force_synthetic: false, force_sw, enable_444: false, view_only: true,
+                enable_clip: false, enable_cursor: false, no_vdd: true,
+                lock_on_disconnect: false, block_local_input: false, monitor_off: None,
+                local_takeover: false, kick_existing: false,
+            }, Arc::new(AtomicU8::new(0)), Arc::new(tokio::sync::Notify::new()),
+                None, None, None, Arc::new(AtomicBool::new(true))).await
+        });
+        let client = client_endpoint_for(addr).unwrap();
+        let conn = client.connect(addr, "mist").unwrap().await.unwrap();
+        let outcome = async {
+            let (mut start, mut ack) = conn.open_bi().await?;
+            start.write_all(&[BI_START_VIDEO]).await?;
+            start.finish()?;
+            assert_eq!(ack.read_to_end(32).await?, VIDEO_ACK_ORDERED_POINTER);
+            let (mut meta, mut video) = tokio::time::timeout(Duration::from_secs(8), async {
+                let mut meta = None;
+                let mut video = None;
+                loop {
+                    let mut stream = conn.accept_uni().await?;
+                    let mut tag = [0];
+                    stream.read_exact(&mut tag).await?;
+                    match tag[0] {
+                        UNI_SESSION_META => meta = Some(stream),
+                        UNI_VIDEO => video = Some(stream),
+                        _ => {}
+                    }
+                    if meta.is_some() && video.is_some() {
+                        return Ok::<_, anyhow::Error>((meta.unwrap(), video.unwrap()));
+                    }
+                }
+            }).await??;
+            let initial: SessionMeta = host_config::read_auth_msg(&mut meta).await?;
+            assert!(initial.view_only);
+            assert_eq!(initial.stream_resolution, Some(0));
+            let mut input = conn.open_uni().await?;
+            input.write_all(&[UNI_INPUT]).await?;
+            let mut decoder = openh264::decoder::Decoder::new()?;
+            input.write_all(&pack_set_resolution(now_us(), 4)).await?;
+            let before = next_size(&mut video, &mut decoder, |(_, h)| h > 720).await?;
+            input.write_all(&pack_set_resolution(now_us(), 1)).await?;
+            let smaller = next_size(&mut video, &mut decoder, |(w, h)| w <= 1280 && h <= 720).await?;
+            input.write_all(&pack_resize_ev(now_us(), 1280, 960)).await?;
+            input.write_all(&pack_set_resolution(now_us(), 4)).await?;
+            let restored = next_size(&mut video, &mut decoder, |size| size == before).await?;
+            println!("one view-only QUIC connection: {before:?} -> {smaller:?} -> {restored:?}");
+            Ok::<_, anyhow::Error>(())
+        }.await;
+        conn.close(ERR_NORMAL_CLOSE.into(), b"test complete");
+        tokio::time::timeout(Duration::from_secs(5), worker).await.unwrap().unwrap().unwrap();
+        outcome.unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires NVIDIA to own the primary output and reads the current desktop through GDI"]
+    fn gdi_encoder_recovers_from_nvenc_failure() {
+        use openh264::formats::YUVSource;
+        // Establish the ordinary GDI NVENC path, inject an encode error into the same fallback
+        // handler used by capture, and prove the next encoder sends a decodable scaled IDR.
+        let gdi = GdiCapture::new().unwrap();
+        let bounds = Some((1280, 720));
+        let config = (false, 8_000, 30, 2.0);
+        let mut failures = FailedHardware::default();
+        let mut nvenc = GdiEncoder::new(&gdi, bounds, config, false, &mut failures).unwrap();
+        assert!(matches!(nvenc, GdiEncoder::Nvenc { .. }));
+        assert!(nvenc.encode_packet(&gdi, 0, now_us(), true).unwrap().is_some());
+        nvenc.hardware_failed(&mut failures, anyhow::anyhow!("injected runtime encoder failure")).unwrap();
+        assert!(!failures.nvenc_blocked(), "one transient fault must not disable NVENC");
+        for _ in 1..Strikes::LIMIT {
+            nvenc.hardware_failed(&mut failures, anyhow::anyhow!("injected runtime encoder failure")).unwrap();
+        }
+        assert!(failures.nvenc_blocked());
+        drop(nvenc);
+        let mut recovery = GdiEncoder::new(&gdi, bounds, config, false, &mut failures).unwrap();
+        assert!(matches!(recovery, GdiEncoder::Cpu(_)));
+        let packet = recovery.encode_packet(&gdi, 1, now_us(), true).unwrap().unwrap();
+        let (id, _, _, key, data) = unpack(&packet);
+        assert_eq!(id, 1);
+        assert!(key);
+        let mut decoder = openh264::decoder::Decoder::new().unwrap();
+        let decoded = decoder.decode(data).unwrap().unwrap();
+        let size = fit_stream_size((gdi.width, gdi.height), bounds);
+        assert_eq!(decoded.dimensions(), (size.0 as usize, size.1 as usize));
+        println!("GDI NVENC -> OpenH264 after injected failure: decoded IDR {}x{}", size.0, size.1);
+    }
+
     #[tokio::test]
     async fn host_registration_uses_the_next_relay_without_an_ack() {
         use tokio::net::UdpSocket;
@@ -4091,7 +4350,7 @@ mod tests {
 
     #[test]
     fn dxgi_pointer_state_tracks_hardware_vs_software_cursor() {
-        let disp = SessionDisplayState::new(true);
+        let disp = SessionDisplayState::new(true, true);
         // Starts false until DXGI confirms an active hardware cursor plane
         assert!(!disp.send_local_cursor.load(Ordering::Acquire));
         // Video-only frame (mouse_update_qpc == 0) must not flip state
@@ -4172,5 +4431,20 @@ mod tests {
         assert!(should_open_vdd_session(false, true, Some(false), 0));
         assert!(should_open_vdd_session(false, true, Some(true), 1));
         assert!(should_open_vdd_session(false, true, None, 1));
+    }
+
+    #[test]
+    fn hardware_encoder_strikes_expire() {
+        let now = Instant::now();
+        let mut strikes = Strikes::default();
+        for _ in 0..Strikes::LIMIT {
+            assert!(!strikes.blocked(now));
+            strikes.record(now);
+        }
+        assert!(strikes.blocked(now));
+        let later = now + Strikes::WINDOW;
+        assert!(!strikes.blocked(later));
+        strikes.record(later);
+        assert_eq!(strikes.count, 1);
     }
 }

@@ -621,6 +621,18 @@ pub const EV_SPECIAL_COMBO: u8 = 8;
 pub const EV_RESIZE: u8 = 9;
 pub const EV_SWITCH_MONITOR: u8 = 10;
 pub const EV_SET_QUALITY: u8 = 11;
+pub const EV_SET_RESOLUTION: u8 = 12;
+
+pub const STREAM_RESOLUTIONS: [Option<(u32, u32)>; 5] =
+    [None, Some((1280, 720)), Some((1920, 1080)), Some((2560, 1440)), Some((3840, 2160))];
+
+pub fn stream_resolution_bounds(preset: i32) -> Option<(u32, u32)> {
+    STREAM_RESOLUTIONS.get(preset as usize).copied().flatten()
+}
+
+pub fn pack_set_resolution(t_host_us: u64, preset: i32) -> [u8; EV] {
+    pack_ev(EV_SET_RESOLUTION, t_host_us, preset, 0)
+}
 
 pub const QUALITY_HIGH_444: i32 = 0;
 pub const QUALITY_BALANCED: i32 = 1;

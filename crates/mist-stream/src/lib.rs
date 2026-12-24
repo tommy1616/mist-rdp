@@ -10,6 +10,12 @@ pub mod capture;
 pub mod d3d11_render;
 #[cfg(windows)]
 pub mod mf_dec;
+#[cfg(windows)]
+mod mf_enc;
+#[cfg(all(test, windows))]
+mod mf_intel_tests;
+#[cfg(windows)]
+mod video_processor;
 pub mod host_config;
 pub mod net;
 pub mod relay_settings;
