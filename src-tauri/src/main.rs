@@ -866,6 +866,15 @@ fn rdp_connect(state: State<'_, AppState>, req: RdpConnectRequest) -> Result<(),
 }
 
 #[tauri::command]
+async fn detect_remote_protocols(
+    host: String,
+    rdp_port: u16,
+    mist_port: u16,
+) -> Result<mist_stream::detect::DetectResult, String> {
+    mist_stream::detect::detect_protocols(&host, rdp_port, mist_port).await
+}
+
+#[tauri::command]
 fn rdp_disconnect(state: State<'_, AppState>, session_id: String) {
     state.rdp.disconnect(&session_id);
 }
@@ -1481,6 +1490,7 @@ fn main() {
             sync_test_connection,
             sync_now,
             rdp_connect,
+            detect_remote_protocols,
             rdp_disconnect,
             rdp_set_audio_enabled,
             rdp_key,

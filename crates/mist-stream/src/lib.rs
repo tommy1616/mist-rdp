@@ -10,6 +10,7 @@ pub mod capture;
 pub mod d3d11_render;
 #[cfg(windows)]
 pub mod mf_dec;
+pub mod detect;
 pub mod host_config;
 pub mod net;
 pub mod relay_settings;

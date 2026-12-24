@@ -700,6 +700,27 @@
       </div>
     </form>
   </dialog>
+  <dialog class="group-dialog quick-proto-dialog" id="quickProtoDialog" aria-labelledby="quickProtoTitle" aria-describedby="quickProtoHint">
+    <div class="gate-form">
+      <h2 data-i18n="quickProtoTitle" id="quickProtoTitle">選擇連線協定</h2>
+      <p class="vault-caption mono" id="quickProtoTarget"></p>
+      <p class="gate-feedback" id="quickProtoHint"></p>
+      <div class="quick-proto-options" role="radiogroup" aria-labelledby="quickProtoTitle">
+        <button type="button" class="quick-proto-option" id="btnQuickProtoRdp" data-protocol="rdp" role="radio" aria-checked="true">
+          <span class="quick-proto-icon" data-proto-icon></span>
+          <span class="quick-proto-text"><strong data-proto-label></strong><small data-proto-meta></small></span>
+        </button>
+        <button type="button" class="quick-proto-option" id="btnQuickProtoMist" data-protocol="mist_stream" role="radio" aria-checked="false">
+          <span class="quick-proto-icon" data-proto-icon></span>
+          <span class="quick-proto-text"><strong data-proto-label></strong><small data-proto-meta></small></span>
+        </button>
+      </div>
+      <div class="gate-actions">
+        <button data-i18n="cancel" type="button" class="btn" id="btnQuickProtoCancel">取消</button>
+      </div>
+    </div>
+  </dialog>
+  <script src="quick-protocol.js"></script>
   <script src="vault-ui.js"></script>
   <script src="mist-ui.js"></script>
   <script src="app.js"></script>

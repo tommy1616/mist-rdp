@@ -463,6 +463,58 @@ details .app-security-form { margin-top: 8px; }
   white-space: nowrap;
 }
 .quick-kind.show { opacity: 1; transform: none; }
+.quick-field.detecting { box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--home-accent) 55%, transparent); }
+.quick-kind[data-protocol="auto"] { color: var(--accent); }
+.quick-kind-spinner {
+  width: 11px;
+  height: 11px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  border: 1.5px solid var(--border-strong);
+  border-top-color: var(--accent);
+  animation: spin 0.75s linear infinite;
+}
+.quick-proto-dialog { width: min(420px, 92vw); }
+.quick-proto-dialog .gate-form { display: flex; flex-direction: column; gap: 10px; }
+.quick-proto-options { display: grid; gap: 8px; margin-top: 2px; }
+.quick-proto-option {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 11px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color .15s, background .15s, box-shadow .15s;
+}
+.quick-proto-option:hover { background: var(--bg-hover); }
+.quick-proto-option:focus-visible,
+.quick-proto-option[aria-checked="true"] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent);
+  outline: none;
+}
+.quick-proto-icon {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  flex: 0 0 auto;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  color: var(--accent);
+}
+.quick-proto-icon svg { width: 17px; height: 17px; }
+.quick-proto-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.quick-proto-text strong { font-size: 13px; font-weight: 650; }
+.quick-proto-text small { color: var(--ink-secondary); font-size: 11px; font-family: var(--font-mono); }
+.quick-proto-dialog .gate-actions { justify-content: flex-end; margin-top: 2px; }
 .quick-connect {
   height: 32px;
   padding: 0 16px;

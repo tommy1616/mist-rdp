@@ -152,12 +152,13 @@ function deviceIcon(name) {
     chev: '<path d="m9 6 6 6-6 6"/>',
     down: '<path d="m7 10 5 5 5-5"/>',
     arrow: '<path d="M5 12h14m-6-6 6 6-6 6"/>',
+    auto: '<path d="M4 12a8 8 0 0 1 13.7-5.6L20 8"/><path d="M20 4v4h-4"/><path d="M20 12a8 8 0 0 1-13.7 5.6L4 16"/><path d="M4 20v-4h4"/>',
   };
   return `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">${paths[name]}</svg>`;
 }
 
 function deviceProtocolIcon(protocol) {
-  return deviceIcon(protocol === 'mist_stream' ? 'bolt' : 'pc');
+  return deviceIcon(protocol === 'mist_stream' ? 'bolt' : protocol === 'auto' ? 'auto' : 'pc');
 }
 
 function selectVault(id, group = null) {
