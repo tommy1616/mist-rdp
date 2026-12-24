@@ -837,10 +837,54 @@ enum CaptureEncoder {
     Cpu { staging: ID3D11Texture2D, sw: SoftwarePipeline },
 }
 
+/// Retries a hardware encoder after transient faults (driver reset, desktop switch),
+/// but skips it for a while once it keeps failing.
+#[derive(Clone, Copy, Default)]
+struct Strikes {
+    count: u32,
+    last: Option<Instant>,
+}
+
+impl Strikes {
+    const LIMIT: u32 = 3;
+    const WINDOW: Duration = Duration::from_secs(60);
+
+    fn recent(&self, now: Instant) -> bool {
+        self.last.is_some_and(|last| now.duration_since(last) < Self::WINDOW)
+    }
+
+    fn blocked(&self, now: Instant) -> bool {
+        self.count >= Self::LIMIT && self.recent(now)
+    }
+
+    fn record(&mut self, now: Instant) {
+        self.count = if self.recent(now) { self.count + 1 } else { 1 };
+        self.last = Some(now);
+    }
+}
+
 #[derive(Default)]
 struct FailedHardware {
-    nvenc: bool,
-    intel: std::collections::HashSet<(u32, i32)>,
+    nvenc: Strikes,
+    intel: std::collections::HashMap<(u32, i32), Strikes>,
+}
+
+impl FailedHardware {
+    fn nvenc_blocked(&self) -> bool {
+        self.nvenc.blocked(Instant::now())
+    }
+
+    fn nvenc_failed(&mut self) {
+        self.nvenc.record(Instant::now());
+    }
+
+    fn intel_blocked(&self, luid: &(u32, i32)) -> bool {
+        self.intel.get(luid).is_some_and(|s| s.blocked(Instant::now()))
+    }
+
+    fn intel_failed(&mut self, luid: (u32, i32)) {
+        self.intel.entry(luid).or_default().record(Instant::now());
+    }
 }
 
 impl CaptureEncoder {
@@ -856,7 +900,7 @@ impl CaptureEncoder {
     ) -> Result<Self> {
         let source = (cap.width, cap.height);
         if !force_sw {
-            if !failures.nvenc {
+            if !failures.nvenc_blocked() {
                 let size = fit_stream_size(source, bounds);
                 match NvencPipeline::try_new(cap, size, kbps, fps, vbv, prefer_444) {
                     Ok(Some((encoder, label))) => {
@@ -867,16 +911,16 @@ impl CaptureEncoder {
                     Ok(None) => hlog!("NVENC unavailable: no NVIDIA adapter"),
                     Err(e) => {
                         herr!("NVENC initialization failed ({e:#}), trying Intel Quick Sync");
-                        failures.nvenc = true;
+                        failures.nvenc_failed();
                     }
                 }
             }
-            if !failures.intel.contains(&cap.adapter_luid) && is_intel(&cap.device).unwrap_or(false) {
+            if !failures.intel_blocked(&cap.adapter_luid) && is_intel(&cap.device).unwrap_or(false) {
                 match IntelPipeline::new(&cap.device, &cap.ctx, source, bounds, kbps, fps, prefer_444) {
                     Ok(encoder) => return Ok(Self::Intel(encoder)),
                     Err(e) => {
                         herr!("Intel Quick Sync initialization failed ({e:#}), using OpenH264");
-                        failures.intel.insert(cap.adapter_luid);
+                        failures.intel_failed(cap.adapter_luid);
                     }
                 }
             }
@@ -915,12 +959,12 @@ impl CaptureEncoder {
     fn hardware_failed(&self, lut: (u32, i32), failures: &mut FailedHardware, error: anyhow::Error) -> Result<()> {
         match self {
             Self::Nvenc(_) => {
-                failures.nvenc = true;
-                herr!("NVENC failed ({error:#}), trying the next encoder");
+                failures.nvenc_failed();
+                herr!("NVENC failed ({error:#}), re-acquiring encoder");
             }
             Self::Intel(_) => {
-                failures.intel.insert(lut);
-                herr!("Intel Quick Sync failed ({error:#}), using OpenH264");
+                failures.intel_failed(lut);
+                herr!("Intel Quick Sync failed ({error:#}), re-acquiring encoder");
             }
             Self::Cpu { .. } => return Err(error),
         }
@@ -950,7 +994,7 @@ impl GdiEncoder {
     ) -> Result<Self> {
         let source = (gdi.width, gdi.height);
         if !force_sw {
-            if !failures.nvenc {
+            if !failures.nvenc_blocked() {
                 let size = fit_stream_size(source, bounds);
                 if let Ok((device, ctx, name)) = create_device("NVIDIA") {
                     match NvencBackend::try_new(&device, size.0, size.1, kbps, fps, vbv, prefer_444) {
@@ -960,18 +1004,18 @@ impl GdiEncoder {
                             return Ok(Self::Nvenc { device, ctx, encoder, scaler, size });
                         }
                         Err(e) => {
-                            failures.nvenc = true;
+                            failures.nvenc_failed();
                             herr!("GDI NVENC initialization failed ({e:#}), trying Intel Quick Sync");
                         }
                     }
                 }
             }
             if let Ok((device, ctx, luid)) = create_intel_device_for_primary() {
-                if !failures.intel.contains(&luid) {
+                if !failures.intel_blocked(&luid) {
                     match IntelPipeline::new(&device, &ctx, source, bounds, kbps, fps, prefer_444) {
                         Ok(encoder) => return Ok(Self::Intel { ctx, encoder, luid }),
                         Err(e) => {
-                            failures.intel.insert(luid);
+                            failures.intel_failed(luid);
                             herr!("GDI Intel Quick Sync initialization failed ({e:#}), using OpenH264");
                         }
                     }
@@ -1019,12 +1063,12 @@ impl GdiEncoder {
     fn hardware_failed(&self, failures: &mut FailedHardware, error: anyhow::Error) -> Result<()> {
         match self {
             Self::Nvenc { .. } => {
-                failures.nvenc = true;
-                herr!("GDI NVENC failed ({error:#}), trying the next encoder");
+                failures.nvenc_failed();
+                herr!("GDI NVENC failed ({error:#}), re-acquiring encoder");
             }
             Self::Intel { luid, .. } => {
-                failures.intel.insert(*luid);
-                herr!("GDI Intel Quick Sync failed ({error:#}), using OpenH264");
+                failures.intel_failed(*luid);
+                herr!("GDI Intel Quick Sync failed ({error:#}), re-acquiring encoder");
             }
             Self::Cpu(_) => return Err(error),
         }
@@ -1376,7 +1420,7 @@ fn run_capture_encode_loop(
                         if last_desk_check.elapsed() >= Duration::from_millis(120) {
                             last_desk_check = Instant::now();
                             if let Some(cur_in) = win_desktop::query_input_desktop_name() {
-                                if cur_in != active_desktop_name {
+                                if !cur_in.eq_ignore_ascii_case(&active_desktop_name) {
                                     hlog!("input desktop changed ({active_desktop_name} -> {cur_in}), re-attaching capture");
                                     break;
                                 }
@@ -1530,7 +1574,7 @@ fn run_capture_encode_loop(
                                 if last_desk_check.elapsed() >= Duration::from_millis(120) {
                                     last_desk_check = Instant::now();
                                     if let Some(cur_in) = win_desktop::query_input_desktop_name() {
-                                        if cur_in != active_desktop_name {
+                                        if !cur_in.eq_ignore_ascii_case(&active_desktop_name) {
                                             hlog!("GDI loop saw desktop switch ({active_desktop_name} -> {cur_in}), upgrading to DXGI");
                                             break;
                                         }
@@ -4172,6 +4216,11 @@ mod tests {
         assert!(matches!(nvenc, GdiEncoder::Nvenc { .. }));
         assert!(nvenc.encode_packet(&gdi, 0, now_us(), true).unwrap().is_some());
         nvenc.hardware_failed(&mut failures, anyhow::anyhow!("injected runtime encoder failure")).unwrap();
+        assert!(!failures.nvenc_blocked(), "one transient fault must not disable NVENC");
+        for _ in 1..Strikes::LIMIT {
+            nvenc.hardware_failed(&mut failures, anyhow::anyhow!("injected runtime encoder failure")).unwrap();
+        }
+        assert!(failures.nvenc_blocked());
         drop(nvenc);
         let mut recovery = GdiEncoder::new(&gdi, bounds, config, false, &mut failures).unwrap();
         assert!(matches!(recovery, GdiEncoder::Cpu(_)));
@@ -4382,5 +4431,20 @@ mod tests {
         assert!(should_open_vdd_session(false, true, Some(false), 0));
         assert!(should_open_vdd_session(false, true, Some(true), 1));
         assert!(should_open_vdd_session(false, true, None, 1));
+    }
+
+    #[test]
+    fn hardware_encoder_strikes_expire() {
+        let now = Instant::now();
+        let mut strikes = Strikes::default();
+        for _ in 0..Strikes::LIMIT {
+            assert!(!strikes.blocked(now));
+            strikes.record(now);
+        }
+        assert!(strikes.blocked(now));
+        let later = now + Strikes::WINDOW;
+        assert!(!strikes.blocked(later));
+        strikes.record(later);
+        assert_eq!(strikes.count, 1);
     }
 }
