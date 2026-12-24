@@ -37,6 +37,7 @@ pub const IDM_HUD_SWITCH_MONITOR: usize = 1012;
 pub const IDM_HUD_CYCLE_QUALITY: usize = 1013;
 pub const IDM_HUD_DISCONNECT: usize = 1014;
 pub const IDM_HUD_SEND_SCREENSHOT: usize = 1015;
+pub const IDM_HUD_RESOLUTION_FIRST: usize = 1020;
 
 const IDT_HUD_COLLAPSE: usize = 91;
 const IDT_HUD_CLIPBOARD_STATUS: usize = 92;
@@ -63,6 +64,7 @@ pub struct HudSnapshot {
     pub monitor_index: u32,
     pub monitor_count: u32,
     pub quality: i32,
+    pub stream_resolution: Option<i32>,
     pub reduced_quality: bool,
     pub grab_keys: bool,
     pub fullscreen: bool,
@@ -81,6 +83,7 @@ impl Default for HudSnapshot {
             monitor_index: 0,
             monitor_count: 1,
             quality: 0,
+            stream_resolution: None,
             reduced_quality: false,
             grab_keys: true,
             fullscreen: false,
@@ -563,6 +566,20 @@ fn show_more_popup_menu(hwnd: HWND, anchor: RECT, snap: &HudSnapshot, owner: HWN
         let Ok(popup) = CreatePopupMenu() else {
             return;
         };
+        if let Some(selected) = snap.stream_resolution {
+            if let Ok(resolutions) = CreatePopupMenu() {
+                let labels = [w!("自動"), w!("720p"), w!("1080p"), w!("1440p"), w!("4K")];
+                for (index, label) in labels.into_iter().enumerate() {
+                    let checked = if index as i32 == selected { MF_CHECKED } else { MF_UNCHECKED };
+                    let _ = AppendMenuW(resolutions, MF_STRING | checked, IDM_HUD_RESOLUTION_FIRST + index, label);
+                }
+                if AppendMenuW(popup, MF_POPUP, resolutions.0 as usize, w!("解析度")).is_err() {
+                    let _ = DestroyMenu(resolutions);
+                }
+            }
+        } else {
+            let _ = AppendMenuW(popup, MF_STRING | MF_GRAYED, 0, w!("解析度（主機版本不支援）"));
+        }
         let ime_flag = if snap.remote_ime {
             MF_CHECKED
         } else {

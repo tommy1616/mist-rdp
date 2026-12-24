@@ -49,6 +49,10 @@ unsafe impl Send for MfDeviceManager {}
 unsafe impl Sync for MfDeviceManager {}
 
 impl MfDeviceManager {
+    pub(crate) fn raw(&self) -> usize {
+        self.mgr.as_raw() as usize
+    }
+
     pub fn new(device: &ID3D11Device) -> Result<Self> {
         ensure_mf_started()?;
         enable_d3d11_multithread(device)?;

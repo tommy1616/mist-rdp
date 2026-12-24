@@ -293,21 +293,12 @@ impl Capture {
             };
 
             let output1: IDXGIOutput1 = output.cast()?;
-            let mut device = None;
-            let mut ctx = None;
-            D3D11CreateDevice(
-                &adapter,
-                D3D_DRIVER_TYPE_UNKNOWN,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                Some(&[D3D_FEATURE_LEVEL_11_0]),
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut ctx),
-            )?;
-            let device = device.context("no device")?;
-            let ctx = ctx.context("no ctx")?;
+            let (device, ctx) = if adapter.GetDesc1()?.VendorId == 0x8086 {
+                open_adapter(&adapter, D3D11_CREATE_DEVICE_VIDEO_SUPPORT)
+                    .or_else(|_| open_adapter(&adapter, D3D11_CREATE_DEVICE_FLAG::default()))?
+            } else {
+                open_adapter(&adapter, D3D11_CREATE_DEVICE_FLAG::default())?
+            };
             let dup = output1.DuplicateOutput(&device).context("DuplicateOutput")?;
             let desc = dup.GetDesc();
             if desc.ModeDesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
@@ -481,6 +472,45 @@ impl Drop for GdiCapture {
     }
 }
 
+/// The GDI fallback captures the primary monitor. Only use an Intel adapter if it owns that output.
+pub(crate) fn create_intel_device_for_primary() -> Result<(ID3D11Device, ID3D11DeviceContext, (u32, i32))> {
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
+        let mut i = 0;
+        while let Ok(adapter) = factory.EnumAdapters1(i) {
+            i += 1;
+            let desc = adapter.GetDesc1()?;
+            if desc.VendorId != 0x8086 { continue; }
+            let mut output_index = 0;
+            while let Ok(output) = adapter.EnumOutputs(output_index) {
+                output_index += 1;
+                let output_desc = output.GetDesc()?;
+                let rect = output_desc.DesktopCoordinates;
+                if output_desc.AttachedToDesktop.as_bool()
+                    && rect.left == 0 && rect.top == 0 && rect.right > 0 && rect.bottom > 0
+                {
+                    let (device, ctx) = open_adapter(&adapter, D3D11_CREATE_DEVICE_VIDEO_SUPPORT)?;
+                    return Ok((device, ctx, (desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart)));
+                }
+            }
+        }
+        bail!("no Intel adapter owns the GDI capture output")
+    }
+}
+
+fn open_adapter(adapter: &IDXGIAdapter1, flags: D3D11_CREATE_DEVICE_FLAG) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+    let mut device = None;
+    let mut ctx = None;
+    unsafe {
+        D3D11CreateDevice(
+            adapter, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | flags, Some(&[D3D_FEATURE_LEVEL_11_0]),
+            D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut ctx),
+        )?;
+    }
+    Ok((device.context("no D3D11 device")?, ctx.context("no D3D11 device context")?))
+}
+
 /// Create a D3D11 device on an adapter whose name contains `hint` (no output needed).
 pub fn create_device(hint: &str) -> Result<(ID3D11Device, ID3D11DeviceContext, String)> {
     unsafe {
@@ -488,24 +518,18 @@ pub fn create_device(hint: &str) -> Result<(ID3D11Device, ID3D11DeviceContext, S
         let mut i = 0;
         while let Ok(a) = f.EnumAdapters1(i) {
             i += 1;
-            let name = wide(&a.GetDesc1()?.Description);
+            let desc = a.GetDesc1()?;
+            let name = wide(&desc.Description);
             if !name.to_lowercase().contains(&hint.to_lowercase()) {
                 continue;
             }
-            let mut device = None;
-            let mut ctx = None;
-            D3D11CreateDevice(
-                &a,
-                D3D_DRIVER_TYPE_UNKNOWN,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                Some(&[D3D_FEATURE_LEVEL_11_0]),
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut ctx),
-            )?;
-            return Ok((device.context("no device")?, ctx.context("no ctx")?, name));
+            let flags = if desc.VendorId == 0x8086 {
+                D3D11_CREATE_DEVICE_VIDEO_SUPPORT
+            } else {
+                D3D11_CREATE_DEVICE_FLAG::default()
+            };
+            let (device, ctx) = open_adapter(&a, flags)?;
+            return Ok((device, ctx, name));
         }
         bail!("no adapter matching {hint}")
     }

@@ -1152,6 +1152,9 @@ pub struct SessionMeta {
     pub monitor_names: Vec<String>,
     pub view_only: bool,
     pub quality: i32,
+    /// Absent on older hosts. Zero is the automatic resolution option.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_resolution: Option<i32>,
 }
 
 impl Default for SessionMeta {
@@ -1162,6 +1165,7 @@ impl Default for SessionMeta {
             monitor_names: Vec::new(),
             view_only: false,
             quality: crate::net::QUALITY_HIGH_444,
+            stream_resolution: None,
         }
     }
 }
@@ -1786,6 +1790,7 @@ mod tests {
             monitor_names: vec!["DISPLAY1".into(), "DISPLAY2".into(), "DISPLAY3".into()],
             view_only: true,
             quality: crate::net::QUALITY_BALANCED,
+            stream_resolution: Some(3),
         };
         let j = serde_json::to_string(&meta).expect("ser");
         let back: SessionMeta = serde_json::from_str(&j).expect("de");
@@ -1793,6 +1798,23 @@ mod tests {
         assert_eq!(back.active_monitor, 1);
         assert!(back.view_only);
         assert_eq!(back.quality, crate::net::QUALITY_BALANCED);
+        assert_eq!(back.stream_resolution, Some(3));
+        #[derive(Deserialize)]
+        struct LegacySessionMeta {
+            monitor_count: u32,
+            active_monitor: u32,
+            monitor_names: Vec<String>,
+            view_only: bool,
+            quality: i32,
+        }
+        let old_reader: LegacySessionMeta = serde_json::from_str(&j).unwrap();
+        assert_eq!(old_reader.monitor_count, meta.monitor_count);
+        assert_eq!(old_reader.active_monitor, meta.active_monitor);
+        assert_eq!(old_reader.monitor_names, meta.monitor_names);
+        assert_eq!(old_reader.view_only, meta.view_only);
+        assert_eq!(old_reader.quality, meta.quality);
+        let old = r#"{"monitor_count":1,"active_monitor":0,"view_only":false,"quality":1}"#;
+        assert_eq!(serde_json::from_str::<SessionMeta>(old).unwrap().stream_resolution, None);
 
         let r1 = generate_random_device_id();
         let r2 = generate_random_device_id();

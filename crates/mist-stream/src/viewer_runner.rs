@@ -468,6 +468,7 @@ fn build_hud_snapshot(ctx: &UiContext) -> HudSnapshot {
         monitor_index: meta.active_monitor,
         monitor_count: meta.monitor_count.max(1),
         quality: meta.quality,
+        stream_resolution: meta.stream_resolution,
         reduced_quality: ctx.shared.reduced_quality.load(Ordering::Relaxed),
         grab_keys: ctx.grab_keys,
         fullscreen: ctx.fullscreen,
@@ -1265,6 +1266,16 @@ fn handle_hud_command(hwnd: HWND, id: usize) {
                     .send(OutEvent::Reliable(pack_switch_monitor_ev(th, -1)));
             });
         }
+        id if (viewer_hud::IDM_HUD_RESOLUTION_FIRST
+            ..viewer_hud::IDM_HUD_RESOLUTION_FIRST + STREAM_RESOLUTIONS.len()).contains(&id) => {
+            let _ = with_ui_ctx(|ctx| {
+                if ctx.connected && ctx.shared.session_meta.lock().unwrap().stream_resolution.is_some() {
+                    let preset = (id - viewer_hud::IDM_HUD_RESOLUTION_FIRST) as i32;
+                    let pkt = pack_set_resolution(ctx.shared.host_now_us(), preset);
+                    let _ = ctx.shared.out_tx.send(OutEvent::Reliable(pkt));
+                }
+            });
+        }
         IDM_HUD_CYCLE_QUALITY => {
             let _ = with_ui_ctx(|ctx| ctx.shared.out_tx.send(OutEvent::CycleQuality));
         }
@@ -1979,10 +1990,14 @@ fn process_encoded_frame(
         if let (Ok(main), Ok(aux_worker)) = (Decoder::new(), AuxCpuDecoderWorker::spawn()) {
             *decoder = VideoDecoder::Cpu { main, aux_worker };
             shared.using_dxva.store(false, Ordering::Relaxed);
+            eprintln!("[viewer] DXVA stopped producing frames, using OpenH264 CPU");
         }
         stats.recovery.request(ctrl_tx, shared.host_now_us());
     }
     if let Some((w, h)) = decoded_dims {
+        if matches!(decoder, VideoDecoder::Gpu { .. }) && !shared.using_dxva.swap(true, Ordering::Relaxed) {
+            eprintln!("[viewer] decoder: confirmed D3D11 DXVA hardware output ({w}x{h})");
+        }
         if shared.out_tx.ready() {
             if let Some((emit, event)) = stats.connected.take() {
                 emit_viewer_status(emit, &event);
@@ -2473,7 +2488,7 @@ async fn run_network(
                                     let _ = c.send_datagram(pkt.to_vec().into());
                                 }
                                 OutEvent::Reliable(pkt) => {
-                                    if matches!(pkt[0], EV_RESIZE | EV_SWITCH_MONITOR) {
+                                    if matches!(pkt[0], EV_RESIZE | EV_SWITCH_MONITOR | EV_SET_RESOLUTION) {
                                         quality.display_changing(Instant::now());
                                     }
                                     if s.write_all(&pkt).await.is_err() { break; }
@@ -2551,8 +2566,7 @@ async fn run_network(
                 })();
                 match try_gpu {
                     Ok(dec) => {
-                        shared.using_dxva.store(true, Ordering::Relaxed);
-                        eprintln!("[viewer] decoder: Media Foundation D3D11 DXVA hardware H.264");
+                        eprintln!("[viewer] decoder: Media Foundation D3D11 DXVA initialized");
                         dec
                     }
                     Err(e) => {
@@ -2564,6 +2578,7 @@ async fn run_network(
                     }
                 }
             } else {
+                eprintln!("[viewer] decoder: OpenH264 CPU (D3D11 DXVA device unavailable)");
                 VideoDecoder::Cpu {
                     main: Decoder::new()?,
                     aux_worker: AuxCpuDecoderWorker::spawn()?,
