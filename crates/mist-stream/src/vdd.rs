@@ -63,7 +63,7 @@ use windows::core::{BOOL, GUID, PCSTR, PCWSTR, w};
 
 use crate::host_log::{herr, hlog};
 
-pub const BUNDLED_VDD_VERSION: &str = "1.0.6.0";
+pub const BUNDLED_VDD_VERSION: &str = "1.0.7.0";
 
 const EMBEDDED_VDD_DLL: &[u8] = include_bytes!("../assets/mist-vdd/MistVdd.dll");
 const EMBEDDED_VDD_INF: &[u8] = include_bytes!("../assets/mist-vdd/MistVdd.inf");
@@ -1416,6 +1416,34 @@ mod tests {
         );
     }
 
+    fn inf_umdf_extension(inf: &str) -> Option<&str> {
+        inf.lines()
+            .map(|line| line.split(';').next().unwrap_or("").trim())
+            .skip_while(|line| !line.eq_ignore_ascii_case("[MistVdd_Service_Install]"))
+            .skip(1)
+            .take_while(|line| !line.starts_with('['))
+            .find_map(|line| {
+                let (lhs, rhs) = line.split_once('=')?;
+                lhs.trim()
+                    .eq_ignore_ascii_case("UmdfExtensions")
+                    .then(|| rhs.trim())
+            })
+    }
+
+    #[test]
+    fn bundled_vdd_inf_uses_registered_iddcx_extension() {
+        // Windows registers IddCx0102 (IddCx 1.2); IddCx0104 leaves the device in Code 31.
+        let asset_inf = std::str::from_utf8(EMBEDDED_VDD_INF).expect("MistVdd.inf must be UTF-8");
+        let source_inf = include_str!("../../../drivers/mist-vdd/MistVdd.inf");
+        for inf in [asset_inf, source_inf] {
+            assert_eq!(inf_umdf_extension(inf), Some("IddCx0102"));
+            assert_eq!(
+                parse_inf_driver_version(inf).as_deref(),
+                Some(BUNDLED_VDD_VERSION)
+            );
+        }
+    }
+
     #[test]
     fn driver_version_parsing_and_comparison() {
         assert_eq!(parse_driver_version("1.0.6.0"), Some([1, 0, 6, 0]));
@@ -1440,6 +1468,6 @@ mod tests {
         assert!(compute_needs_upgrade(true, false, true, Some("1.0.5.0"), "1.0.6.0"));
         assert!(compute_needs_upgrade(true, false, true, None, "1.0.6.0"));
         assert!(!compute_needs_upgrade(true, false, true, Some("1.0.6.0"), "1.0.6.0"));
-        assert!(!compute_needs_upgrade(true, false, true, Some("1.0.7.0"), "1.0.6.0"));
+        assert!(!compute_needs_upgrade(true, false, true, Some("1.0.8.0"), "1.0.6.0"));
     }
 }
