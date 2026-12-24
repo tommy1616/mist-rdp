@@ -16,6 +16,7 @@ mod mf_enc;
 mod mf_intel_tests;
 #[cfg(windows)]
 mod video_processor;
+pub mod detect;
 pub mod host_config;
 pub mod net;
 pub mod relay_settings;

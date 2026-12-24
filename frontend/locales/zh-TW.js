@@ -350,5 +350,12 @@ window.I18N['zh-TW'] = {
   "automationPathCopied": "已複製連線資訊檔路徑",
   "automationRotateToken": "重設 Token",
   "automationTokenRotated": "已重新產生本機自動化 Token",
+  "autoDetectProtocol": "自動偵測",
+  "quickDetecting": "偵測協定中…",
+  "quickProtoTitle": "選擇連線協定",
+  "quickProtoBothHint": "這個位址同時有 RDP 與 MistStream 回應，請選擇要使用的協定",
+  "quickProtoNoneHint": "偵測不到 RDP 或 MistStream 回應（可能被防火牆阻擋），請手動選擇要使用的協定",
+  "quickProtoRdpMeta": "TCP · 連接埠 {port}",
+  "quickProtoMistMeta": "QUIC · 連接埠 {port}",
   "noRecentSessions": "尚無最近連線紀錄"
 };

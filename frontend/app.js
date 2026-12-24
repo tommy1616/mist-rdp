@@ -1459,14 +1459,59 @@ function wireUiEvents() {
   // Quick Connect
   $('btnQuickConnect').onclick = doQuickConnect;
   $('quickAddr').addEventListener('input', () => {
+    cancelQuickDetection();
     updateQuickKind();
     renderHosts();
+  });
+  $('quickPort')?.addEventListener('input', () => {
+    cancelQuickDetection();
+    updateQuickKind();
   });
   $('quickAddr').addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.isComposing) {
       e.preventDefault();
       doQuickConnect();
+    } else if (e.key === 'Escape' && getQuickDetector().isBusy()) {
+      e.preventDefault();
+      cancelQuickDetection();
     }
+  });
+  $('btnQuickProtoCancel').onclick = () => {
+    cancelQuickDetection();
+    $('quickAddr')?.focus();
+  };
+  $('btnQuickProtoRdp').onclick = () => chooseQuickProtocol('rdp');
+  $('btnQuickProtoMist').onclick = () => chooseQuickProtocol('mist_stream');
+  $('btnQuickProtoRdp').addEventListener('focus', () => selectQuickProtoOption('rdp'));
+  $('btnQuickProtoMist').addEventListener('focus', () => selectQuickProtoOption('mist_stream'));
+  $('quickProtoDialog').addEventListener('keydown', (e) => {
+    if (!quickChoice) return;
+    const options = ['rdp', 'mist_stream'];
+    const active = document.activeElement?.closest?.('.quick-proto-option')?.dataset.protocol;
+    const index = options.indexOf(active);
+    let next = null;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowRight') next = (index + 1 + options.length) % options.length;
+    else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') next = (index - 1 + options.length) % options.length;
+    else if (e.key === 'Home') next = 0;
+    else if (e.key === 'End') next = options.length - 1;
+    if (next != null) {
+      e.preventDefault();
+      selectQuickProtoOption(options[next], true);
+    } else if (e.key === 'Enter' || e.key === ' ') {
+      const protocol = document.activeElement?.closest?.('.quick-proto-option')?.dataset.protocol;
+      if (protocol) {
+        e.preventDefault();
+        chooseQuickProtocol(protocol);
+      }
+    }
+  });
+  $('quickProtoDialog').addEventListener('cancel', (e) => {
+    e.preventDefault();
+    cancelQuickDetection();
+    $('quickAddr')?.focus();
+  });
+  $('quickProtoDialog').addEventListener('close', () => {
+    if (!document.querySelector('dialog[open], .modal-backdrop.open')) setModalOpenFlag(false);
   });
   document.querySelectorAll('[data-settings-tab]').forEach((button) => {
     button.onclick = () => {
@@ -1697,37 +1742,7 @@ function formatDeviceAddress(address, protocol, port) {
 }
 
 function parseQuickAddress(raw) {
-  let input = raw.trim();
-  const prefix = input.match(/^(rdp|ms|mist):\/\//i);
-  const forcedMist = prefix && prefix[1].toLowerCase() !== 'rdp';
-  if (prefix) input = input.slice(prefix[0].length).trim();
-
-  const digits = input.replace(/[\s-]/g, '');
-  if ((!prefix || forcedMist) && /^(?:\d{6}|\d{8})$/.test(digits)) {
-    return { protocol: 'mist_stream', address: digits };
-  }
-
-  const bracketed = input.match(/^\[([^\]]+)\](?::(\d+))?$/);
-  const hostPort = input.match(/^([^:]+):(\d+)$/);
-  const host = bracketed?.[1] || hostPort?.[1] || input;
-  const portText = bracketed?.[2] || hostPort?.[2];
-  const port = portText ? Number(portText) : null;
-  if (portText && (!Number.isInteger(port) || port < 1 || port > 65535)) return null;
-  const ipv4 = /^\d+(?:\.\d+){3}$/.test(host) && host.split('.').every((part) => Number(part) <= 255);
-  let ipv6 = false;
-  if (host.includes(':')) {
-    try { new URL('http://[' + host + ']/'); ipv6 = true; } catch (_) {}
-  }
-  if (forcedMist) {
-    if (!ipv4 && !ipv6) return null;
-    return {
-      protocol: 'mist_stream',
-      address: port ? (ipv6 ? '[' + host + ']:' + port : host + ':' + port) : host,
-    };
-  }
-  const hostname = /^(?=.{1,253}$)[a-z\d_](?:[a-z\d_-]*[a-z\d_])?(?:\.[a-z\d_](?:[a-z\d_-]*[a-z\d_])?)*\.?$/i.test(host);
-  if (!ipv6 && (!hostname || (bracketed && !ipv6) || (/^[\d.]+$/.test(host) && host.includes('.') && !ipv4))) return null;
-  return { protocol: 'rdp', address: host, port };
+  return MistQuickProtocol.parseQuickAddress(raw);
 }
 
 function pulseHomeElement(element) {
@@ -1737,20 +1752,61 @@ function pulseHomeElement(element) {
   element.classList.add('pulse');
 }
 
+let quickDetector = null;
+let quickChoice = null;
+
+function getQuickDetector() {
+  if (!quickDetector) {
+    quickDetector = MistQuickProtocol.createQuickDetector({
+      invoke: (cmd, args) => invoke(cmd, args),
+      onStart: () => updateQuickKind(),
+      onResolved: (request, outcome) => handleQuickDetection(request, outcome),
+      onIdle: () => updateQuickKind(),
+    });
+  }
+  return quickDetector;
+}
+
+function closeQuickProtoDialog() {
+  const dialog = $('quickProtoDialog');
+  if (dialog?.open) dialog.close();
+}
+
+function cancelQuickDetection() {
+  const wasBusy = getQuickDetector().cancel();
+  quickChoice = null;
+  closeQuickProtoDialog();
+  updateQuickKind();
+  return wasBusy;
+}
+
 function updateQuickKind() {
   const label = $('quickKind');
   if (!label) return;
+  const detecting = Boolean(quickDetector?.isBusy());
   const parsed = parseQuickAddress($('quickAddr').value);
   const protocol = parsed?.protocol || '';
-  if (protocol && label.dataset.protocol !== protocol) pulseHomeElement($('quickField'));
-  label.dataset.protocol = protocol;
+  const auto = Boolean(parsed?.detect);
+  const kind = detecting ? 'detecting' : auto ? 'auto' : protocol;
+  if (kind && label.dataset.protocol !== kind) pulseHomeElement($('quickField'));
+  label.dataset.protocol = kind;
   label.replaceChildren();
-  if (protocol) {
+  if (detecting) {
+    const spinner = document.createElement('span');
+    spinner.className = 'quick-kind-spinner';
+    spinner.setAttribute('aria-hidden', 'true');
+    label.append(spinner, tr('quickDetecting'));
+  } else if (auto) {
+    const fragment = document.createRange().createContextualFragment(deviceProtocolIcon('auto'));
+    label.append(fragment, tr('autoDetectProtocol'));
+  } else if (protocol) {
     const icon = deviceProtocolIcon(protocol);
     const fragment = document.createRange().createContextualFragment(icon);
     label.append(fragment, tr(protocol === 'mist_stream' ? 'mistStreamLabel' : 'rdpLabel'));
   }
-  label.classList.toggle('show', Boolean(protocol));
+  label.classList.toggle('show', detecting || auto || Boolean(protocol));
+  label.setAttribute('aria-busy', String(detecting));
+  $('quickField')?.classList.toggle('detecting', detecting);
 }
 
 function selectedRdpPort(id) {
@@ -1758,16 +1814,127 @@ function selectedRdpPort(id) {
   return Number.isInteger(port) && port > 0 && port <= 65535 ? port : 3389;
 }
 
+function quickDetectionRequest(parsed) {
+  const targets = MistQuickProtocol.detectionTargets(parsed, selectedRdpPort('quickPort'));
+  if (!targets) return null;
+  const preset = RESOLUTION_PRESETS.find((item) => item.value === $('quickRes')?.value);
+  return {
+    ...targets,
+    parsed,
+    input: $('quickAddr').value.trim(),
+    width: preset?.w || 0,
+    height: preset?.h || 0,
+  };
+}
+
+function quickRequestIsCurrent(request) {
+  if ($('quickAddr').value.trim() !== request.input) return false;
+  const targets = MistQuickProtocol.detectionTargets(parseQuickAddress(request.input), selectedRdpPort('quickPort'));
+  return Boolean(targets && targets.host === request.host
+    && targets.rdpPort === request.rdpPort && targets.mistPort === request.mistPort);
+}
+
+function launchQuickDetected(request, protocol) {
+  const parsed = request.parsed;
+  if (protocol === 'mist_stream') {
+    const target = MistQuickProtocol.addressForProtocol(parsed, protocol);
+    initiateHostConnect({
+      id: 'quick', protocol, name: formatDeviceAddress(target, protocol), address: target,
+      width: request.width, height: request.height,
+    });
+    return;
+  }
+  initiateHostConnect({
+    id: 'quick', protocol, name: formatDeviceAddress(parsed.address, protocol), address: parsed.address,
+    port: request.rdpPort, width: request.width, height: request.height,
+  });
+}
+
+function handleQuickDetection(request, outcome) {
+  if (!quickRequestIsCurrent(request)) { updateQuickKind(); return; }
+  if (outcome.action === 'connect') {
+    launchQuickDetected(request, outcome.protocol);
+    updateQuickKind();
+    return;
+  }
+  openQuickProtoDialog(request, outcome);
+  updateQuickKind();
+}
+
+function selectQuickProtoOption(protocol, focus = false) {
+  for (const [proto, id] of [['rdp', 'btnQuickProtoRdp'], ['mist_stream', 'btnQuickProtoMist']]) {
+    const button = $(id);
+    if (!button) continue;
+    const selected = proto === protocol;
+    button.setAttribute('aria-checked', String(selected));
+    button.tabIndex = 0;
+    if (selected && focus) button.focus();
+  }
+}
+
+function renderQuickProtoDialog() {
+  const choice = quickChoice;
+  if (!choice) return;
+  const { request, outcome } = choice;
+  $('quickProtoTarget').textContent = request.host;
+  $('quickProtoHint').textContent = tr(outcome.both ? 'quickProtoBothHint' : 'quickProtoNoneHint');
+  for (const [protocol, id, metaKey, labelKey, port] of [
+    ['rdp', 'btnQuickProtoRdp', 'quickProtoRdpMeta', 'rdpLabel', request.rdpPort],
+    ['mist_stream', 'btnQuickProtoMist', 'quickProtoMistMeta', 'mistStreamLabel', request.mistPort],
+  ]) {
+    const button = $(id);
+    if (!button) continue;
+    button.dataset.protocol = protocol;
+    button.querySelector('[data-proto-icon]').innerHTML = deviceProtocolIcon(protocol);
+    button.querySelector('[data-proto-label]').textContent = tr(labelKey);
+    button.querySelector('[data-proto-meta]').textContent = tr(metaKey, { port });
+  }
+}
+
+function openQuickProtoDialog(request, outcome) {
+  quickChoice = { request, outcome };
+  const dialog = $('quickProtoDialog');
+  if (!dialog) {
+    quickChoice = null;
+    launchQuickDetected(request, 'rdp');
+    return;
+  }
+  renderQuickProtoDialog();
+  if (!dialog.open) dialog.showModal();
+  setModalOpenFlag(true);
+  selectQuickProtoOption('rdp', true);
+}
+
+function chooseQuickProtocol(protocol) {
+  const choice = quickChoice;
+  if (!choice || !quickRequestIsCurrent(choice.request)) return;
+  quickChoice = null;
+  closeQuickProtoDialog();
+  cancelQuickDetection();
+  launchQuickDetected(choice.request, protocol);
+  $('quickAddr')?.focus();
+}
+
 function doQuickConnect() {
   const input = $('quickAddr').value.trim();
   const parsed = parseQuickAddress(input);
   const saved = matchQuickSavedHost(input, parsed);
-  if (!parsed && !saved) { notify(tr('invalidConnectAddress'), true); return; }
+  if (!parsed && !saved) { cancelQuickDetection(); notify(tr('invalidConnectAddress'), true); return; }
   pulseHomeElement($('quickField'));
   if (saved) {
+    cancelQuickDetection();
     initiateHostConnect(saved.host, saved.protocol);
     return;
   }
+  if (parsed.detect) {
+    const request = quickDetectionRequest(parsed);
+    if (!request) { cancelQuickDetection(); notify(tr('invalidConnectAddress'), true); return; }
+    quickChoice = null;
+    closeQuickProtoDialog();
+    getQuickDetector().run(request);
+    return;
+  }
+  cancelQuickDetection();
   const { protocol, address, port } = parsed;
   const preset = RESOLUTION_PRESETS.find((item) => item.value === $('quickRes')?.value);
   initiateHostConnect({
@@ -2112,6 +2279,7 @@ window.addEventListener('i18n-changed', () => {
   updateAppSecurity({});
   renderVaultWorkspace();
   updateQuickKind();
+  if (quickChoice) renderQuickProtoDialog();
   if (state.automationStatus) renderAutomationStatus(state.automationStatus);
   if (typeof renderMistHostCard === 'function') renderMistHostCard();
   if (typeof renderMistRelayList === 'function') renderMistRelayList();

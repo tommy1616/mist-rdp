@@ -10,7 +10,7 @@ ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
 ClassVer    = 2.0
 Provider    = %ManufacturerName%
 CatalogFile = MistVdd.cat
-DriverVer   = 12/17/2026,1.0.6.0
+DriverVer   = 12/24/2026,1.0.7.0
 PnpLockdown = 1
 
 [Manufacturer]
@@ -62,7 +62,7 @@ UmdfImpersonationLevel     = Identification
 [MistVdd_Service_Install]
 UmdfLibraryVersion = 2.27.0
 ServiceBinary      = %13%\MistVdd.dll
-UmdfExtensions     = IddCx0104
+UmdfExtensions     = IddCx0102
 
 [Strings]
 ManufacturerName = "MistStream"

@@ -350,5 +350,12 @@ window.I18N['en'] = {
   "automationPathCopied": "Copied token file path",
   "automationRotateToken": "Rotate token",
   "automationTokenRotated": "Local automation token rotated",
+  "autoDetectProtocol": "Auto-detect",
+  "quickDetecting": "Detecting protocol…",
+  "quickProtoTitle": "Choose connection protocol",
+  "quickProtoBothHint": "This address responds to both RDP and MistStream. Choose which protocol to use.",
+  "quickProtoNoneHint": "No RDP or MistStream response was detected (a firewall may be blocking detection). Choose a protocol manually.",
+  "quickProtoRdpMeta": "TCP · port {port}",
+  "quickProtoMistMeta": "QUIC · port {port}",
   "noRecentSessions": "No recent connections"
 };
