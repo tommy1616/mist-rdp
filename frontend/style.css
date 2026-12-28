@@ -912,8 +912,11 @@ details .app-security-form { margin-top: 8px; }
   cursor: pointer;
 }
 .hud-sep { width: 1px; height: 16px; background: var(--border-strong); }
-.hud-stat { font-family: var(--font-mono); font-size: 11px; color: var(--ink-secondary); padding: 0 4px; font-variant-numeric: tabular-nums; white-space: nowrap; flex: 1 1 auto; text-align: center; }
+.hud-stat { font-family: var(--font-mono); font-size: 11px; color: var(--ink-secondary); padding: 0 4px; font-variant-numeric: tabular-nums; white-space: nowrap; flex: 1 1 auto; }
 
+/* Keep window controls against the right edge, like the MistStream toolbar. */
+.hud-stat + .hud-sep,
+.rdp-hud.hud-hide-separators #btnHudMinimize { margin-left: auto; }
 /* RDP HUD move / edge-resize states. These are independent of #hudShareBadge.hidden. */
 .rdp-hud.hud-edge-left,
 .rdp-hud.hud-edge-right { cursor: ew-resize; }
