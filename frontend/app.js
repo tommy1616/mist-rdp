@@ -46,6 +46,7 @@ const state = {
   hudPinned: localStorage.getItem('mistrdp.hudPinned') === '1',
   hudHovering: false,
   hudFocusInside: false,
+  hudDragging: false,
   autostartStatus: null,
   automationStatus: null
 };
@@ -257,9 +258,10 @@ function toggleActiveHookMode() {
 // ── HUD Auto-Hide & Pin ───────────────────────────────────────────────────────
 
 let hudHideTimer = null;
+let hudLayout = null;
 
 function shouldAllowHudCollapse() {
-  if (state.hudPinned || state.hudHovering || state.hudFocusInside) return false;
+  if (state.hudPinned || state.hudHovering || state.hudFocusInside || state.hudDragging) return false;
   if (state.activeTabId === 'home') return false;
   const sess = state.sessions.get(state.activeTabId);
   return Boolean(sess && sess.state === 'connected');
@@ -379,6 +381,19 @@ async function bootstrap() {
   wireUiEvents();
   wireAppSecurity();
   wireHudAutoHide();
+  if (typeof MistHudLayout !== 'undefined') {
+    hudLayout = MistHudLayout.mount({
+      onDragStart: () => {
+        state.hudDragging = true;
+        showHud();
+      },
+      onDragEnd: ({ hovered } = {}) => {
+        state.hudDragging = false;
+        state.hudHovering = Boolean(hovered);
+        scheduleHudCollapse(850);
+      }
+    });
+  }
   wireFullscreenSync();
   setupAutoResizeObserver();
   syncHudPinUi();
@@ -795,6 +810,7 @@ function applyFullscreenUi(fs) {
   $('btnHudFullscreen').classList.toggle('on', state.isFullscreen);
   $('btnHudFullscreen').title = state.isFullscreen ? tr('exitFullscreen') : tr('fullscreen');
   if (typeof syncMistEmbedLayout === 'function') syncMistEmbedLayout();
+  hudLayout?.refresh();
 }
 
 async function toggleFullscreen() {
@@ -911,6 +927,7 @@ function selectTab(id) {
     }
   }
   if (typeof syncMistEmbedLayout === 'function') syncMistEmbedLayout();
+  hudLayout?.refresh();
 }
 
 function renderActiveRdpChrome(sess) {
@@ -954,6 +971,7 @@ function renderActiveRdpChrome(sess) {
       : (isAuthError ? (sess.message || tr('badCredentials')) : tr('connectionLost'));
     $('overlayMsg').textContent = isAuthError ? `${sess.params.host}${sess.params.port !== 3389 ? ':' + sess.params.port : ''}` : (sess.message || '');
   }
+  hudLayout?.refresh();
 }
 
 function initiateHostConnect(host, protocol = host.protocol || 'rdp') {
@@ -2285,6 +2303,7 @@ window.addEventListener('i18n-changed', () => {
   if (typeof renderMistRelayList === 'function') renderMistRelayList();
   const sess = state.sessions.get(state.activeTabId);
   if (sess) renderActiveRdpChrome(sess);
+  hudLayout?.refresh();
 });
 
 bootstrap().catch(error => notify(String(error),true));
