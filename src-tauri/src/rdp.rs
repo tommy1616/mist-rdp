@@ -2250,7 +2250,7 @@ async fn run_session(
         keyboard_subtype: 0,
         keyboard_layout: 0,
         keyboard_functional_keys_count: 12,
-        connection_type: ConnectionType::Lan,
+        connection_type: ConnectionType::Autodetect,
         ime_file_name: String::new(),
         dig_product_id: String::new(),
         desktop_size: DesktopSize { width, height },
@@ -2896,10 +2896,11 @@ async fn run_session(
                 };
 
                 let payload_len = payload.len();
+                let received_at = reader.last_read_at();
                 // Decode serially to preserve bulk-compression and graphics state. The socket
                 // remains owned here, so input writes can finish while one server PDU decodes.
                 let mut decode = tokio::task::spawn_blocking(move || {
-                    let outputs = active_stage.process(&mut image, action, &payload, None);
+                    let outputs = active_stage.process(&mut image, action, &payload, received_at);
                     (active_stage, image, outputs)
                 });
                 let (stage, decoded_image, outputs) = loop {
@@ -3140,6 +3141,14 @@ async fn run_session(
                                 .unwrap_or_else(|| format!("session {}", redir.session_id));
                             warn!(session_id = %sid, %target, "Server sent post-activation ServerRedirection");
                             return Err(anyhow!("伺服器要求導向至 {target}"));
+                        }
+                        ActiveStageOutput::AutoDetect(
+                            ironrdp_pdu::rdp::autodetect::AutoDetectRequest::NetworkCharacteristicsResult {
+                                base_rtt_ms, bandwidth_kbps, average_rtt_ms, ..
+                            },
+                        ) => {
+                            debug!(session_id = %sid, ?base_rtt_ms, ?bandwidth_kbps, average_rtt_ms,
+                                "Server reported RDP network measurements");
                         }
                         ActiveStageOutput::WindowingOrders(orders) => {
                             debug!(session_id = %sid, count = orders.len(), "Received WindowingOrders (unused in desktop mode)");
