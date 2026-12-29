@@ -9,3 +9,8 @@ Without that flag Windows Server 2012 completes the logon but never sends a sing
 graphics update (permanent black screen). Newer Windows versions do not care.
 Wired in through `[patch.crates-io]` in `src-tauri/Cargo.toml`; drop this copy once
 upstream IronRDP sets the flag itself.
+
+## ironrdp-egfx 0.5.0
+
+Copy of the crates.io release. The client selects and releases AVC decoder
+contexts per surface, and reports failed AVC updates so MistRDP can fall back.

@@ -38,7 +38,7 @@ ironrdp-core = "0.3"
 ironrdp-pdu = "0.11"
 ironrdp-svc = "0.10"
 ironrdp-dvc = "0.10"
-ironrdp-egfx = "0.5"
+ironrdp-egfx = { version = "0.5", features = ["openh264-bundled"] }
 ironrdp-connector = "0.12"
 ironrdp-session = "0.13"
 ironrdp-graphics = "0.11"
@@ -80,3 +80,4 @@ strip = true
 [patch.crates-io]
 ironrdp-connector = { path = "vendor/ironrdp-connector" }
 ironrdp-cliprdr = { path = "vendor/ironrdp-cliprdr" }
+ironrdp-egfx = { path = "vendor/ironrdp-egfx" }

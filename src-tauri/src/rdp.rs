@@ -6,9 +6,10 @@ use ironrdp_connector::{BitmapConfig, ClientConnector, ConnectionOutcome, Creden
 use ironrdp_displaycontrol::client::DisplayControlClient;
 use ironrdp_dvc::DrdynvcClient;
 use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler};
+use ironrdp_egfx::decode::{DecodedFrame, DecoderResult, H264Decoder, OpenH264Decoder, Yuv420Frame};
 use ironrdp_egfx::pdu::{
     CapabilitiesV103Flags, CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilitiesV10Flags,
-    CapabilitiesV8Flags, CapabilitySet as EgfxCapabilitySet,
+    CapabilitiesV81Flags, CapabilitiesV8Flags, CapabilitySet as EgfxCapabilitySet,
 };
 use ironrdp_graphics::image_processing::PixelFormat;
 use ironrdp_pdu::gcc::{ConnectionType, KeyboardType};
@@ -536,55 +537,97 @@ fn spawn_win_clipboard(
     Ok((backend, WinClipboardThreadGuard { thread_id }, hwnd_raw))
 }
 
-/// MS-RDPEGFX client handler advertising V10.7 down to V8 without AVC/H.264 so servers that
-/// mandate the Graphics Pipeline (such as GNOME Remote Desktop) as well as modern Windows hosts
-/// negotiate ClearCodec / RFX Progressive / Uncompressed surfaces seamlessly into `DecodedImage`.
+/// AVC444's two views share one stream on each surface, in wire order.
+#[derive(Default)]
+struct SurfaceDecoders {
+    surface: u16,
+    decoders: HashMap<u16, OpenH264Decoder>,
+}
+
+impl SurfaceDecoders {
+    fn current(&mut self) -> DecoderResult<&mut OpenH264Decoder> {
+        use std::collections::hash_map::Entry;
+        match self.decoders.entry(self.surface) {
+            Entry::Occupied(entry) => Ok(entry.into_mut()),
+            Entry::Vacant(entry) => Ok(entry.insert(OpenH264Decoder::new()?)),
+        }
+    }
+}
+
+impl H264Decoder for SurfaceDecoders {
+    fn select_surface(&mut self, surface_id: u16) {
+        self.surface = surface_id;
+    }
+
+    fn forget_surface(&mut self, surface_id: u16) {
+        self.decoders.remove(&surface_id);
+    }
+
+    fn decode(&mut self, data: &[u8]) -> DecoderResult<DecodedFrame> {
+        self.current()?.decode(data)
+    }
+
+    fn decode_yuv420(&mut self, data: &[u8]) -> DecoderResult<Yuv420Frame> {
+        self.current()?.decode_yuv420(data)
+    }
+
+    fn supports_yuv420(&self) -> bool {
+        true
+    }
+
+    fn reset(&mut self) {
+        self.decoders.clear();
+    }
+}
+
 struct MistGfxHandler {
     session_id: String,
+    allow_avc: bool,
+    avc_failed: Arc<AtomicBool>,
 }
 
 impl MistGfxHandler {
-    fn new(session_id: String) -> Self {
-        Self { session_id }
-    }
-
-    fn advertised_capabilities() -> Vec<EgfxCapabilitySet> {
-        vec![
-            EgfxCapabilitySet::V10_7 {
-                flags: CapabilitiesV107Flags::AVC_DISABLED | CapabilitiesV107Flags::SMALL_CACHE,
-            },
-            EgfxCapabilitySet::V10_6 {
-                flags: CapabilitiesV104Flags::AVC_DISABLED | CapabilitiesV104Flags::SMALL_CACHE,
-            },
-            EgfxCapabilitySet::V10_5 {
-                flags: CapabilitiesV104Flags::AVC_DISABLED | CapabilitiesV104Flags::SMALL_CACHE,
-            },
-            EgfxCapabilitySet::V10_4 {
-                flags: CapabilitiesV104Flags::AVC_DISABLED | CapabilitiesV104Flags::SMALL_CACHE,
-            },
-            EgfxCapabilitySet::V10_3 {
-                flags: CapabilitiesV103Flags::AVC_DISABLED,
-            },
-            EgfxCapabilitySet::V10_2 {
-                flags: CapabilitiesV10Flags::AVC_DISABLED | CapabilitiesV10Flags::SMALL_CACHE,
-            },
-            EgfxCapabilitySet::V10 {
-                flags: CapabilitiesV10Flags::AVC_DISABLED | CapabilitiesV10Flags::SMALL_CACHE,
-            },
-            EgfxCapabilitySet::V8 {
-                flags: CapabilitiesV8Flags::SMALL_CACHE,
-            },
-        ]
+    fn advertised_capabilities(allow_avc: bool) -> Vec<EgfxCapabilitySet> {
+        let mut v107 = CapabilitiesV107Flags::SMALL_CACHE;
+        let mut v104 = CapabilitiesV104Flags::SMALL_CACHE;
+        let mut v103 = CapabilitiesV103Flags::empty();
+        let mut v10 = CapabilitiesV10Flags::SMALL_CACHE;
+        if !allow_avc {
+            v107 |= CapabilitiesV107Flags::AVC_DISABLED;
+            v104 |= CapabilitiesV104Flags::AVC_DISABLED;
+            v103 |= CapabilitiesV103Flags::AVC_DISABLED;
+            v10 |= CapabilitiesV10Flags::AVC_DISABLED;
+        }
+        let mut caps = vec![
+            EgfxCapabilitySet::V10_7 { flags: v107 },
+            EgfxCapabilitySet::V10_6 { flags: v104 },
+            EgfxCapabilitySet::V10_5 { flags: v104 },
+            EgfxCapabilitySet::V10_4 { flags: v104 },
+            EgfxCapabilitySet::V10_3 { flags: v103 },
+            EgfxCapabilitySet::V10_2 { flags: v10 },
+            EgfxCapabilitySet::V10 { flags: v10 },
+        ];
+        if allow_avc {
+            caps.push(EgfxCapabilitySet::V8_1 {
+                flags: CapabilitiesV81Flags::AVC420_ENABLED | CapabilitiesV81Flags::SMALL_CACHE,
+            });
+        }
+        caps.push(EgfxCapabilitySet::V8 { flags: CapabilitiesV8Flags::SMALL_CACHE });
+        caps
     }
 }
 
 impl GraphicsPipelineHandler for MistGfxHandler {
     fn capabilities(&self) -> Vec<EgfxCapabilitySet> {
-        Self::advertised_capabilities()
+        Self::advertised_capabilities(self.allow_avc)
     }
 
     fn on_capabilities_confirmed(&mut self, caps: &EgfxCapabilitySet) {
         info!(session_id = %self.session_id, ?caps, "EGFX Graphics Pipeline capabilities confirmed");
+    }
+
+    fn on_avc_decode_error(&mut self) {
+        self.avc_failed.store(true, Ordering::Release);
     }
 }
 
@@ -2214,10 +2257,15 @@ async fn run_session(
     let mut connector = ClientConnector::new(config, client_addr);
     let mut drdynvc = DrdynvcClient::new()
         .with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())));
+    let avc_failed = Arc::new(AtomicBool::new(false));
     if enable_egfx {
         drdynvc = drdynvc.with_dynamic_channel(GraphicsPipelineClient::new(
-            Box::new(MistGfxHandler::new(sid.clone())),
-            None,
+            Box::new(MistGfxHandler {
+                session_id: sid.clone(),
+                allow_avc: !params.lossless_quality,
+                avc_failed: avc_failed.clone(),
+            }),
+            Some(Box::new(SurfaceDecoders::default())),
         ));
     }
     drdynvc = drdynvc.with_dynamic_channel(ironrdp_rdpsnd::client::RdpsndDvc::new(Box::new(
@@ -2826,6 +2874,11 @@ async fn run_session(
                             info!(session_id = %sid, "CLIPRDR channel left ready state");
                         }
                     }
+                }
+
+                if avc_failed.swap(false, Ordering::AcqRel) {
+                    warn!(session_id = %sid, "AVC decode failed; falling back to classic graphics");
+                    return Err(anyhow!("{NO_GRAPHICS_MARK} AVC decode failed"));
                 }
 
                 // If IronRDP discarded a malformed/truncated Fast-Path bitmap, immediately request
@@ -3666,16 +3719,96 @@ mod tests {
         assert!(tmp.encode_utf16().count() <= 259);
     }
 
+    fn feed_gfx(gfx: &mut GraphicsPipelineClient, pdu: ironrdp_egfx::pdu::GfxPdu) {
+        use ironrdp_dvc::DvcProcessor as _;
+        let packet = ironrdp_core::encode_vec(&pdu).unwrap();
+        gfx.process(1, &ironrdp_graphics::zgfx::wrap_uncompressed(&packet)).unwrap();
+    }
+
+    #[test]
+    fn egfx_decodes_avc420_and_avc444_and_reports_failed_updates() {
+        use ironrdp_dvc::DvcProcessor as _;
+        use ironrdp_egfx::encode::{EncodeFrame, H264Encoder, OpenH264Encoder};
+        use ironrdp_egfx::pdu::{
+            Avc420BitmapStream, Avc444BitmapStream, CapabilitiesConfirmPdu, Codec1Type,
+            CreateSurfacePdu, Encoding, EndFramePdu, GfxPdu, MapSurfaceToOutputPdu, QuantQuality,
+            StartFramePdu, Timestamp,
+            ResetGraphicsPdu, WireToSurface1Pdu, annex_b_to_avc,
+        };
+        use ironrdp_pdu::geometry::ExclusiveRectangle;
+
+        let mut encoder = OpenH264Encoder::new().unwrap();
+        let pixels = [170; 64 * 64 * 4];
+        let make_frame = || EncodeFrame { data: &pixels, width: 64, height: 64 };
+        let annex_b = encoder.encode(make_frame()).unwrap();
+        let avc = annex_b_to_avc(&annex_b);
+        let fail = Arc::new(AtomicBool::new(false));
+        let mut gfx = GraphicsPipelineClient::new(Box::new(MistGfxHandler {
+            session_id: "test-avc".to_string(),
+            allow_avc: true,
+            avc_failed: fail.clone(),
+        }), Some(Box::new(SurfaceDecoders::default())));
+        gfx.start(1).unwrap();
+        feed_gfx(&mut gfx, GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu::from_typed(
+            &MistGfxHandler::advertised_capabilities(true)[0],
+        )));
+        feed_gfx(&mut gfx, GfxPdu::ResetGraphics(ResetGraphicsPdu {
+            width: 64, height: 64, monitors: Vec::new(),
+        }));
+        let rect = ExclusiveRectangle { left: 0, top: 0, right: 64, bottom: 64 };
+        let stream = |data| Avc420BitmapStream {
+            rectangles: vec![rect.clone()],
+            quant_qual_vals: vec![QuantQuality { quantization_parameter: 24, progressive: false, quality: 100 }],
+            data,
+        };
+        for (surface_id, codec_id, bitmap_data) in [
+            (1, Codec1Type::Avc420, ironrdp_core::encode_vec(&stream(&avc)).unwrap()),
+            (2, Codec1Type::Avc444v2, ironrdp_core::encode_vec(&Avc444BitmapStream {
+                encoding: Encoding::LUMA_AND_CHROMA,
+                stream1: stream(&annex_b),
+                stream2: Some(stream(&annex_b)),
+            }).unwrap()),
+        ] {
+            feed_gfx(&mut gfx, GfxPdu::CreateSurface(CreateSurfacePdu {
+                surface_id, width: 64, height: 64, pixel_format: ironrdp_egfx::pdu::PixelFormat::XRgb,
+            }));
+            feed_gfx(&mut gfx, GfxPdu::MapSurfaceToOutput(MapSurfaceToOutputPdu {
+                surface_id, output_origin_x: 0, output_origin_y: 0,
+            }));
+            let _ = gfx.drain_output();
+            let wire = |bitmap_data| GfxPdu::WireToSurface1(WireToSurface1Pdu {
+                surface_id, codec_id, destination_rectangle: rect.clone(),
+                pixel_format: ironrdp_egfx::pdu::PixelFormat::XRgb, bitmap_data,
+            });
+            let frame_id = u32::from(surface_id);
+            feed_gfx(&mut gfx, GfxPdu::StartFrame(StartFramePdu {
+                timestamp: Timestamp { hours: 0, minutes: 0, seconds: 0, milliseconds: 0 },
+                frame_id,
+            }));
+            feed_gfx(&mut gfx, wire(bitmap_data));
+            feed_gfx(&mut gfx, GfxPdu::EndFrame(EndFramePdu { frame_id }));
+            assert!(!fail.load(Ordering::Acquire));
+            assert!(!gfx.drain_output().is_empty());
+            feed_gfx(&mut gfx, wire(vec![0xff]));
+            assert!(fail.swap(false, Ordering::AcqRel));
+            assert!(gfx.is_active());
+        }
+    }
+
     #[test]
     fn egfx_handler_advertises_non_avc_capabilities_and_disconnect_ultimatum_is_classified() {
         use ironrdp_dvc::DvcProcessor as _;
         let mut gfx = GraphicsPipelineClient::new(
-            Box::new(MistGfxHandler::new("test-egfx".to_string())),
+            Box::new(MistGfxHandler {
+                session_id: "test-egfx".to_string(),
+                allow_avc: false,
+                avc_failed: Arc::new(AtomicBool::new(false)),
+            }),
             None,
         );
         let msgs = gfx.start(1).expect("EGFX start must emit CapabilitiesAdvertise");
         assert!(!msgs.is_empty());
-        assert_eq!(MistGfxHandler::advertised_capabilities().len(), 8);
+        assert_eq!(MistGfxHandler::advertised_capabilities(false).len(), 8);
 
         let (code, msg) = classify_error_text(
             "Error { context: \"decode error\", kind: Decode(Error { context: \"decode_send_data_indication\", kind: Other { description: \"received disconnect provider ultimatum\" }, source: None }), source: None }",
