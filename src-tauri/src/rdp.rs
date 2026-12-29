@@ -11,7 +11,14 @@ use ironrdp_egfx::pdu::{
     CapabilitiesV103Flags, CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilitiesV10Flags,
     CapabilitiesV81Flags, CapabilitiesV8Flags, CapabilitySet as EgfxCapabilitySet,
 };
+#[cfg(windows)]
+use ironrdp_egfx::{
+    decode::DecoderError,
+    pdu::{avc_to_annex_b_into, is_avc_format},
+};
 use ironrdp_graphics::image_processing::PixelFormat;
+#[cfg(windows)]
+use mist_stream::mf_dec::{MfHardwareContext, MfNv12Decoder, MfNv12Frame};
 use ironrdp_pdu::gcc::{ConnectionType, KeyboardType, MultiTransportFlags};
 use ironrdp_pdu::input::fast_path::{FastPathInput, FastPathInputEvent, KeyboardFlags, SynchronizeFlags};
 use ironrdp_pdu::input::mouse::PointerFlags;
@@ -537,21 +544,195 @@ fn spawn_win_clipboard(
     Ok((backend, WinClipboardThreadGuard { thread_id }, hwnd_raw))
 }
 
+#[cfg(not(windows))]
+type SurfaceDecoder = OpenH264Decoder;
+
+#[cfg(windows)]
+enum SurfaceDecoder {
+    Software(OpenH264Decoder),
+    Hardware {
+        decoder: MfNv12Decoder,
+        frames_decoded: usize,
+    },
+    Failed,
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+enum RdpHardware {
+    #[default]
+    Uninitialized,
+    Available(MfHardwareContext),
+    Disabled,
+}
+
 /// AVC444's two views share one stream on each surface, in wire order.
 #[derive(Default)]
 struct SurfaceDecoders {
     surface: u16,
-    decoders: HashMap<u16, OpenH264Decoder>,
+    decoders: HashMap<u16, SurfaceDecoder>,
+    #[cfg(windows)]
+    hardware: RdpHardware,
+    #[cfg(windows)]
+    annex_b: Vec<u8>,
 }
 
 impl SurfaceDecoders {
-    fn current(&mut self) -> DecoderResult<&mut OpenH264Decoder> {
+    #[cfg(not(windows))]
+    fn current(&mut self) -> DecoderResult<&mut SurfaceDecoder> {
         use std::collections::hash_map::Entry;
         match self.decoders.entry(self.surface) {
             Entry::Occupied(entry) => Ok(entry.into_mut()),
             Entry::Vacant(entry) => Ok(entry.insert(OpenH264Decoder::new()?)),
         }
     }
+
+    #[cfg(windows)]
+    fn open_hardware() -> RdpHardware {
+        if std::env::var("MISTRDP_RDP_SW_DECODE").as_deref() == Ok("1") {
+            return RdpHardware::Disabled;
+        }
+        let hint = std::env::var("MISTRDP_HWDEC_ADAPTER").ok();
+        match MfHardwareContext::new_for_adapter(hint.as_deref()) {
+            Ok(hardware) => {
+                info!(
+                    adapter = hardware.adapter_name(),
+                    "RDP H.264 D3D11 decoder initialized"
+                );
+                RdpHardware::Available(hardware)
+            }
+            Err(err) => {
+                warn!(error = %format_args!("{err:#}"), "RDP H.264 D3D11 initialization failed; using OpenH264");
+                RdpHardware::Disabled
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn decode_frame<T>(
+        &mut self,
+        data: &[u8],
+        dxva: impl FnOnce(&mut MfNv12Decoder, &[u8]) -> Result<Option<DecoderResult<T>>>,
+        software: impl FnOnce(&mut OpenH264Decoder, &[u8]) -> DecoderResult<T>,
+    ) -> DecoderResult<T> {
+        use std::collections::hash_map::Entry;
+        let slot = match self.decoders.entry(self.surface) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                if matches!(self.hardware, RdpHardware::Uninitialized) {
+                    self.hardware = Self::open_hardware();
+                }
+                let hardware = match &self.hardware {
+                    RdpHardware::Available(hardware) => match MfNv12Decoder::new(hardware) {
+                        Ok(decoder) => Some(decoder),
+                        Err(err) => {
+                            self.hardware = RdpHardware::Disabled;
+                            warn!(surface = self.surface, error = %format_args!("{err:#}"), "RDP H.264 surface initialization failed; using OpenH264");
+                            None
+                        }
+                    },
+                    _ => None,
+                };
+                entry.insert(match hardware {
+                    Some(decoder) => SurfaceDecoder::Hardware {
+                        decoder,
+                        frames_decoded: 0,
+                    },
+                    None => SurfaceDecoder::Software(OpenH264Decoder::new()?),
+                })
+            }
+        };
+
+        match slot {
+            SurfaceDecoder::Software(decoder) => software(decoder, data),
+            SurfaceDecoder::Failed => {
+                Err(DecoderError::msg("RDP H.264 surface awaits graphics reset"))
+            }
+            SurfaceDecoder::Hardware {
+                decoder,
+                frames_decoded,
+            } => {
+                let annex_b = if is_avc_format(data) {
+                    avc_to_annex_b_into(data, &mut self.annex_b);
+                    &self.annex_b
+                } else {
+                    data
+                };
+
+                let err = match dxva(decoder, annex_b) {
+                    Ok(Some(Ok(frame))) => {
+                        *frames_decoded += 1;
+                        return Ok(frame);
+                    }
+                    Ok(Some(Err(err))) => err,
+                    Ok(None) => DecoderError::msg("D3D11 decoder returned no current picture"),
+                    Err(err) => DecoderError::msg(format!("D3D11 decode failed: {err:#}")),
+                };
+                if *frames_decoded == 0 {
+                    warn!(surface = self.surface, error = %err, "RDP H.264 first hardware frame failed; retrying with OpenH264");
+                    // Record the transition even if the same access unit also fails in software.
+                    *slot = SurfaceDecoder::Failed;
+                    let mut decoder = OpenH264Decoder::new()?;
+                    let frame = software(&mut decoder, data);
+                    *slot = SurfaceDecoder::Software(decoder);
+                    frame
+                } else {
+                    warn!(surface = self.surface, error = %err, "RDP H.264 hardware stream failed; disabling hardware for new streams");
+                    self.hardware = RdpHardware::Disabled;
+                    *slot = SurfaceDecoder::Failed;
+                    Err(err)
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn nv12_to_rgba(frame: MfNv12Frame<'_>) -> DecoderResult<DecodedFrame> {
+    use yuv::{YuvBiPlanarImage, YuvConversionMode, YuvRange, YuvStandardMatrix};
+    let image = YuvBiPlanarImage {
+        y_plane: frame.y,
+        uv_plane: frame.uv,
+        y_stride: frame.row_pitch,
+        uv_stride: frame.row_pitch,
+        width: frame.width,
+        height: frame.height,
+    };
+    let stride = frame.width * 4;
+    let mut rgba = vec![0; stride as usize * frame.height as usize];
+    yuv::yuv_nv12_to_rgba(
+        &image,
+        &mut rgba,
+        stride,
+        YuvRange::Full,
+        YuvStandardMatrix::Bt709,
+        YuvConversionMode::Balanced,
+    )
+    .map_err(|err| DecoderError::new("NV12 to RGBA conversion", err))?;
+    Ok(DecodedFrame::new(rgba, frame.width, frame.height))
+}
+
+#[cfg(windows)]
+fn nv12_to_yuv420(frame: MfNv12Frame<'_>) -> DecoderResult<Yuv420Frame> {
+    let width = u16::try_from(frame.width).map_err(|err| DecoderError::new("NV12 width", err))?;
+    let height =
+        u16::try_from(frame.height).map_err(|err| DecoderError::new("NV12 height", err))?;
+    let pitch = frame.row_pitch as usize;
+    let luma_width = usize::from(width);
+    let chroma_width = usize::from(width.div_ceil(2));
+    let mut y = Vec::with_capacity(luma_width * usize::from(height));
+    let mut u = Vec::with_capacity(chroma_width * usize::from(height.div_ceil(2)));
+    let mut v = Vec::with_capacity(u.capacity());
+    for row in frame.y.chunks_exact(pitch) {
+        y.extend_from_slice(&row[..luma_width]);
+    }
+    for row in frame.uv.chunks_exact(pitch) {
+        for uv in row[..chroma_width * 2].chunks_exact(2) {
+            u.push(uv[0]);
+            v.push(uv[1]);
+        }
+    }
+    Yuv420Frame::new(width, height, y, luma_width, u, v, chroma_width)
 }
 
 impl H264Decoder for SurfaceDecoders {
@@ -564,16 +745,28 @@ impl H264Decoder for SurfaceDecoders {
     }
 
     fn decode(&mut self, data: &[u8]) -> DecoderResult<DecodedFrame> {
-        self.current()?.decode(data)
+        self.decode_egfx_avc420(data)
     }
 
     fn decode_egfx_avc420(&mut self, data: &[u8]) -> DecoderResult<DecodedFrame> {
-        // OpenH264 already converts its borrowed planes through yuv's BT.709 SIMD path.
-        // AVC420 therefore does not need owned copies of those three planes.
-        self.decode(data)
+        #[cfg(windows)]
+        return self.decode_frame(
+            data,
+            |decoder, annex_b| decoder.decode_nv12(annex_b, nv12_to_rgba),
+            OpenH264Decoder::decode,
+        );
+        #[cfg(not(windows))]
+        self.current()?.decode(data)
     }
 
     fn decode_yuv420(&mut self, data: &[u8]) -> DecoderResult<Yuv420Frame> {
+        #[cfg(windows)]
+        return self.decode_frame(
+            data,
+            |decoder, annex_b| decoder.decode_nv12(annex_b, nv12_to_yuv420),
+            OpenH264Decoder::decode_yuv420,
+        );
+        #[cfg(not(windows))]
         self.current()?.decode_yuv420(data)
     }
 
@@ -3613,6 +3806,9 @@ fn should_flush_dirty_batch(
 ) -> bool {
     area <= 180_000 || (recent_kbd && area <= 350_000) || elapsed >= max_coalesce
 }
+
+#[cfg(all(test, windows))]
+mod hwdec_tests;
 
 #[cfg(test)]
 mod tests {
