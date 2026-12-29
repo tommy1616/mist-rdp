@@ -317,6 +317,15 @@ pub trait H264Decoder: Send {
     /// macroblock alignment (16x16). The caller crops to fit.
     fn decode(&mut self, data: &[u8]) -> DecoderResult<DecodedFrame>;
 
+    /// Decode an AVC420 update to full-range BT.709 RGBA for the graphics pipeline.
+    fn decode_egfx_avc420(&mut self, data: &[u8]) -> DecoderResult<DecodedFrame> {
+        if self.supports_yuv420() {
+            self.decode_yuv420(data).map(|picture| picture.to_rgba())
+        } else {
+            self.decode(data)
+        }
+    }
+
     /// Decode H.264 NAL units like [`H264Decoder::decode`], into the planes of the picture.
     ///
     /// The graphics pipeline converts these itself with the color transform MS-RDPEGFX

@@ -567,6 +567,12 @@ impl H264Decoder for SurfaceDecoders {
         self.current()?.decode(data)
     }
 
+    fn decode_egfx_avc420(&mut self, data: &[u8]) -> DecoderResult<DecodedFrame> {
+        // OpenH264 already converts its borrowed planes through yuv's BT.709 SIMD path.
+        // AVC420 therefore does not need owned copies of those three planes.
+        self.decode(data)
+    }
+
     fn decode_yuv420(&mut self, data: &[u8]) -> DecoderResult<Yuv420Frame> {
         self.current()?.decode_yuv420(data)
     }
@@ -2571,6 +2577,7 @@ async fn run_session(
     // Watchdog for Windows Server hosts that hold back the initial (or post-DeactivateAll)
     // desktop paint until the client nudges with SuppressOutput toggle / RefreshRectangle.
     let mut graphics_updates_since_activate: u64 = 0;
+    let mut framebuffer_ready = false;
     let mut redraw_stage: u8 = 0;
     let mut redraw_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
 
@@ -2873,7 +2880,7 @@ async fn run_session(
                     return Err(anyhow!("{NO_GRAPHICS_MARK} non-AVC reset produced no graphics"));
                 }
             }
-            _ = frame_flush_tick.tick(), if !is_auto && current_quality.is_some() && graphics_updates_since_activate > 0 => {
+            _ = frame_flush_tick.tick(), if !is_auto && current_quality.is_some() && framebuffer_ready => {
                 let area = dirty_batch.total_area();
                 let recent_kbd = last_kbd_input_at
                     .is_some_and(|t| t.elapsed() < Duration::from_millis(250));
@@ -2959,6 +2966,8 @@ async fn run_session(
                     fb_w = image.width();
                     fb_h = image.height();
                     dirty_batch.clear();
+                    dirty_batch.displayed_peer = None;
+                    framebuffer_ready = false;
                     dirty_since = None;
                     info!(session_id = %sid, fb_w, fb_h, "EGFX ResetGraphics resized framebuffer");
                     if let Some(ref obs) = params.observer {
@@ -3050,6 +3059,7 @@ async fn run_session(
                             }
                         }
                         ActiveStageOutput::GraphicsUpdate(region) => {
+                            framebuffer_ready = true;
                             graphics_updates_since_activate = graphics_updates_since_activate.saturating_add(1);
                             if is_auto {
                                 frame_seq.fetch_add(1, Ordering::Release);
@@ -3159,6 +3169,8 @@ async fn run_session(
                         ActiveStageOutput::DeactivateAll => {
                             info!(session_id = %sid, "Received Server DeactivateAll; starting reactivation");
                             dirty_batch.clear();
+                            dirty_batch.displayed_peer = None;
+                            framebuffer_ready = false;
                             dirty_since = None;
                             cached_pointer = None;
                             pointer_visible = true;
@@ -3625,6 +3637,58 @@ mod tests {
         // Large window drag waits to coalesce until 12ms window elapses
         assert!(!should_flush_dirty_batch(900_000, false, Duration::from_millis(4), max_w));
         assert!(should_flush_dirty_batch(900_000, false, Duration::from_millis(12), max_w));
+    }
+
+    #[tokio::test]
+    async fn dirty_batch_coalesces_behind_credit_and_refreshes_a_new_socket() {
+        use futures_util::{SinkExt as _, StreamExt as _};
+        use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let hub = StreamHub::start().await.unwrap();
+            let url = format!("ws://127.0.0.1:{}/?token={}", hub.port, hub.token);
+            let (mut socket, _) = connect_async(&url).await.unwrap();
+            let first = loop {
+                if let Some(peer) = hub.display_ready("s") {
+                    break peer;
+                }
+                tokio::task::yield_now().await;
+            };
+            let mut batch = DirtyBatch::default();
+            let image = DecodedImage::new(PixelFormat::RgbA32, 16, 16);
+            assert!(batch.flush(&hub, "s", &image));
+            let initial = socket.next().await.unwrap().unwrap().into_data();
+            assert_eq!(&initial[18..22], &[16, 0, 16, 0]);
+
+            batch.push(2, 3, 5, 3);
+            assert!(!batch.flush(&hub, "s", &image));
+            batch.push(2, 4, 5, 4);
+            assert!(!batch.flush(&hub, "s", &image));
+            assert_eq!(batch.rects, vec![(2, 3, 5, 4)]);
+
+            hub.send_pointer_default("s");
+            assert_eq!(socket.next().await.unwrap().unwrap().into_data()[0], 0x04);
+            let mut ack = vec![0x13, 1, 0, b's'];
+            ack.extend_from_slice(&initial[10..14]);
+            socket.send(Message::Binary(ack.into())).await.unwrap();
+            while hub.display_ready("s").is_none() {
+                tokio::task::yield_now().await;
+            }
+            assert!(batch.flush(&hub, "s", &image));
+            let delta = socket.next().await.unwrap().unwrap().into_data();
+            assert_eq!(&delta[14..22], &[2, 0, 3, 0, 4, 0, 2, 0]);
+            assert!(batch.is_empty());
+
+            let (mut next_socket, _) = connect_async(&url).await.unwrap();
+            while !hub.display_ready("s").is_some_and(|peer| peer != first) {
+                tokio::task::yield_now().await;
+            }
+            assert!(batch.flush(&hub, "s", &image));
+            let fresh = next_socket.next().await.unwrap().unwrap().into_data();
+            assert_eq!(&fresh[14..22], &[0, 0, 0, 0, 16, 0, 16, 0]);
+        })
+        .await
+        .expect("loopback presentation test timed out");
     }
 
     #[test]

@@ -1266,14 +1266,8 @@ impl GraphicsPipelineClient {
 
         decoder.select_surface(surface_id);
 
-        // A decoder returning YUV planes is converted with the transform MS-RDPEGFX
-        // specifies, whatever matrix it would convert with itself.
-        let frame = if decoder.supports_yuv420() {
-            decoder.decode_yuv420(stream.data).map(|picture| picture.to_rgba())
-        } else {
-            decoder.decode(stream.data)
-        }
-        .map_err(|e| pdu_other_err!("H.264 decode", source: e))?;
+        let frame = decoder.decode_egfx_avc420(stream.data)
+            .map_err(|e| pdu_other_err!("H.264 decode", source: e))?;
 
         // MS-RDPEGFX 2.2.1.4.1: RDPGFX_RECT16 right/bottom are exclusive (one-past-end),
         // so dimensions are right-left / bottom-top despite the parsed type's name.

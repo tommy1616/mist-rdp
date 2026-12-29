@@ -447,10 +447,7 @@ async function bootstrap() {
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
       releaseActiveSessionModifiers();
-      for (const sess of state.sessions.values()) {
-        if (sess.presentRaf) cancelAnimationFrame(sess.presentRaf);
-        presentSession(sess);
-      }
+      presentHiddenRdpFrames();
     }
   });
 
@@ -658,6 +655,7 @@ function connectStreamWs() {
   state.ws = ws;
 
   ws.onmessage = (ev) => {
+    if (state.ws !== ws) return;
     const buf = ev.data;
     if (!(buf instanceof ArrayBuffer) || buf.byteLength < 1) return;
     const view = new DataView(buf);
@@ -771,6 +769,13 @@ function schedulePresent(sess) {
     presentSession(sess);
   } else {
     sess.presentRaf = requestAnimationFrame(() => presentSession(sess));
+  }
+}
+
+function presentHiddenRdpFrames() {
+  for (const sess of state.sessions.values()) {
+    if (sess.presentRaf) cancelAnimationFrame(sess.presentRaf);
+    presentSession(sess);
   }
 }
 

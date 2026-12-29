@@ -28,6 +28,7 @@ function startApp(invoke) {
     WebSocket,
     ImageData: class {},
     requestAnimationFrame(callback) { raf = callback; return 1; },
+    cancelAnimationFrame() { raf = undefined; },
   });
   vm.runInContext(app, context);
   return { context, calls, document, paint: () => raf() };
@@ -55,10 +56,16 @@ test('RDP frame acknowledgement follows presentation even when the document is h
   assert.equal(frames, 1);
   assert.deepEqual(calls[0], [0x13, 1, 0, 115, 1, 0, 0, 0]);
 
-  document.hidden = true;
   socket.onmessage({ data: packet(2) });
+  assert.equal(frames, 1);
+  document.hidden = true;
+  context.presentHiddenRdpFrames();
   assert.equal(frames, 2);
   assert.deepEqual(calls[1], [0x13, 1, 0, 115, 2, 0, 0, 0]);
+
+  socket.onmessage({ data: packet(3) });
+  assert.equal(frames, 3);
+  assert.deepEqual(calls[2], [0x13, 1, 0, 115, 3, 0, 0, 0]);
 });
 
 test('rapid quality toggles serialize negotiation and skip a superseded reconnect', async () => {
