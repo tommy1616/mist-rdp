@@ -2820,11 +2820,13 @@ async fn run_session(
                                 // signals a complete remote frame boundary; flush immediately for lowest latency!
                                 if !dirty_batch.is_empty() {
                                     if !is_auto {
-                                        dirty_batch.flush(&hub, &sid, &image);
+                                        if dirty_batch.flush(&hub, &sid, &image) {
+                                            dirty_since = None;
+                                        }
                                     } else {
                                         dirty_batch.clear();
+                                        dirty_since = None;
                                     }
-                                    dirty_since = None;
                                 }
                             }
                         }
@@ -3102,13 +3104,15 @@ async fn run_session(
                 warn!(session_id = %sid, enable_egfx, lossless = params.lossless_quality, "No graphics from server; asking caller to retry in classic lossless mode without EGFX");
                 return Err(anyhow!("{NO_GRAPHICS_MARK} server sent no graphics"));
             }
-            _ = frame_flush_tick.tick(), if !dirty_batch.is_empty() => {
+            _ = frame_flush_tick.tick(), if !is_auto && graphics_updates_since_activate > 0 => {
                 let area = dirty_batch.total_area();
                 let recent_kbd = last_kbd_input_at
                     .is_some_and(|t| t.elapsed() < Duration::from_millis(250));
                 let elapsed = dirty_since.map_or(max_coalesce, |t| t.elapsed());
-                if should_flush_dirty_batch(area, recent_kbd, elapsed, max_coalesce) {
-                    dirty_batch.flush(&hub, &sid, &image);
+                if (dirty_batch.is_empty()
+                    || should_flush_dirty_batch(area, recent_kbd, elapsed, max_coalesce))
+                    && dirty_batch.flush(&hub, &sid, &image)
+                {
                     dirty_since = None;
                 }
             }
@@ -3235,6 +3239,7 @@ async fn run_session(
 #[derive(Default)]
 struct DirtyBatch {
     rects: Vec<(u16, u16, u16, u16)>, // inclusive (left, top, right, bottom)
+    displayed_peer: Option<u64>,
 }
 
 impl DirtyBatch {
@@ -3318,39 +3323,27 @@ impl DirtyBatch {
         }
     }
 
-    fn flush(&mut self, hub: &StreamHub, sid: &str, image: &DecodedImage) {
-        if self.rects.is_empty() {
-            return;
+    fn flush(&mut self, hub: &StreamHub, sid: &str, image: &DecodedImage) -> bool {
+        let Some(peer) = hub.display_ready(sid) else { return false };
+        let (width, height) = (image.width(), image.height());
+        if width == 0 || height == 0 {
+            return false;
         }
-        let fb_w = image.width();
-        let fb_h = image.height();
-        let stride = usize::from(fb_w) * 4;
-        let src = image.data();
-
-        let mut packed_rects: Vec<(u16, u16, u16, u16, Vec<u8>)> = Vec::with_capacity(self.rects.len());
-        for &(left, top, right, bottom) in &self.rects {
-            if left >= fb_w || top >= fb_h || right < left || bottom < top {
-                continue;
-            }
-            let clamped_r = right.min(fb_w - 1);
-            let clamped_b = bottom.min(fb_h - 1);
-            let rw = clamped_r - left + 1;
-            let rh = clamped_b - top + 1;
-            let row_bytes = usize::from(rw) * 4;
-            let mut packed = Vec::with_capacity(row_bytes * usize::from(rh));
-            for y in top..=clamped_b {
-                let start = usize::from(y) * stride + usize::from(left) * 4;
-                let end = start + row_bytes;
-                if end <= src.len() {
-                    packed.extend_from_slice(&src[start..end]);
-                }
-            }
-            packed_rects.push((left, top, rw, rh, packed));
+        if self.displayed_peer != Some(peer) {
+            self.rects.clear();
+            self.rects.push((0, 0, width - 1, height - 1));
         }
-        self.rects.clear();
-
-        if !packed_rects.is_empty() {
-            hub.send_rgba_batch(sid, fb_w, fb_h, &packed_rects);
+        self.rects.retain(|&(left, top, _, _)| left < width && top < height);
+        for (_, _, right, bottom) in &mut self.rects {
+            *right = (*right).min(width - 1);
+            *bottom = (*bottom).min(height - 1);
+        }
+        if hub.send_rgba_batch(peer, sid, (width, height), &self.rects, image.data()) {
+            self.rects.clear();
+            self.displayed_peer = Some(peer);
+            true
+        } else {
+            false
         }
     }
 }
