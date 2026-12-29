@@ -12,7 +12,7 @@ use ironrdp_egfx::pdu::{
 };
 use ironrdp_graphics::image_processing::PixelFormat;
 use ironrdp_pdu::gcc::{ConnectionType, KeyboardType};
-use ironrdp_pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags, SynchronizeFlags};
+use ironrdp_pdu::input::fast_path::{FastPathInput, FastPathInputEvent, KeyboardFlags, SynchronizeFlags};
 use ironrdp_pdu::input::mouse::PointerFlags;
 use ironrdp_pdu::input::mouse_x::PointerXFlags;
 use ironrdp_pdu::input::{MousePdu, MouseXPdu};
@@ -2047,6 +2047,42 @@ fn blend_pointer_onto_rgba(
     }
 }
 
+fn track_input(
+    events: &[FastPathInputEvent],
+    keyboard_at: &mut Option<Instant>,
+    cursor: &mut Option<(i32, i32)>,
+) {
+    for event in events {
+        match event {
+            FastPathInputEvent::KeyboardEvent(..) | FastPathInputEvent::UnicodeKeyboardEvent(..) => {
+                *keyboard_at = Some(Instant::now());
+            }
+            FastPathInputEvent::MouseEvent(m) => {
+                *cursor = Some((i32::from(m.x_position), i32::from(m.y_position)));
+            }
+            FastPathInputEvent::MouseEventEx(m) => {
+                *cursor = Some((i32::from(m.x_position), i32::from(m.y_position)));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn encode_fastpath(events: &[FastPathInputEvent]) -> impl Iterator<Item = Result<Vec<u8>>> + '_ {
+    events.chunks(FastPathInput::MAX_EVENTS).map(|chunk| {
+        let input = FastPathInput::new(chunk.to_vec()).context("Invalid RDP input batch")?;
+        Ok(ironrdp_core::encode_vec(&input).context("Could not encode RDP input")?)
+    })
+}
+
+async fn write_fastpath(writer: &mut impl FramedWrite, events: &[FastPathInputEvent]) -> Result<()> {
+    // MistRDP renders the server pointer separately, so input needs no framebuffer access.
+    for frame in encode_fastpath(events) {
+        writer.write_all(&frame?).await?;
+    }
+    Ok(())
+}
+
 async fn run_session(
     mut params: ConnectParams,
     session_gen: u64,
@@ -2449,12 +2485,18 @@ async fn run_session(
     let mut frame_flush_tick = tokio::time::interval(Duration::from_millis(4));
     frame_flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    let mut deferred_input = None;
     'outer: loop {
         tokio::select! {
             biased;
 
             // Highest priority: local keyboard & mouse input must never starve behind incoming bitmaps.
-            maybe_input = input_rx.recv() => {
+            maybe_input = async {
+                match deferred_input.take() {
+                    Some(input) => Some(input),
+                    None => input_rx.recv().await,
+                }
+            } => {
                 let Some(first_input) = maybe_input else { break 'outer; };
                 let mut batch_inputs = Vec::with_capacity(8);
                 batch_inputs.push(first_input);
@@ -2469,37 +2511,14 @@ async fn run_session(
                 for input in batch_inputs {
                     match input {
                         SessionInput::FastPath(events) => {
-                            for ev in &events {
-                                match ev {
-                                    FastPathInputEvent::KeyboardEvent(..)
-                                    | FastPathInputEvent::UnicodeKeyboardEvent(..) => {
-                                        last_kbd_input_at = Some(Instant::now());
-                                    }
-                                    FastPathInputEvent::MouseEvent(m) => {
-                                        last_cursor_pos = Some((m.x_position as i32, m.y_position as i32));
-                                    }
-                                    FastPathInputEvent::MouseEventEx(m) => {
-                                        last_cursor_pos = Some((m.x_position as i32, m.y_position as i32));
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            // Filter against the live server input flags, including updates
-                            // received during reactivation.
+                            track_input(&events, &mut last_kbd_input_at, &mut last_cursor_pos);
                             let events = filter_supported_fastpath_events(events, input_flags);
                             pending_fp.extend(events);
                         }
                         other => {
                             if !pending_fp.is_empty() {
-                                let outputs = active_stage.process_fastpath_input(&mut image, &pending_fp)?;
+                                write_fastpath(&mut writer, &pending_fp).await?;
                                 pending_fp.clear();
-                                for out in outputs {
-                                    if let ActiveStageOutput::ResponseFrame(frame) = out {
-                                        if !frame.is_empty() {
-                                            writer.write_all(&frame).await?;
-                                        }
-                                    }
-                                }
                             }
                             match other {
                                 SessionInput::Disconnect => {
@@ -2711,16 +2730,7 @@ async fn run_session(
                         }
                     }
                 }
-                if !pending_fp.is_empty() {
-                    let outputs = active_stage.process_fastpath_input(&mut image, &pending_fp)?;
-                    for out in outputs {
-                        if let ActiveStageOutput::ResponseFrame(frame) = out {
-                            if !frame.is_empty() {
-                                writer.write_all(&frame).await?;
-                            }
-                        }
-                    }
-                }
+                write_fastpath(&mut writer, &pending_fp).await?;
             }
 
             frame_res = reader.read_pdu() => {
@@ -2732,9 +2742,34 @@ async fn run_session(
                     }
                 };
 
-                let outputs = active_stage
-                    .process(&mut image, action, &payload, None)
-                    .context("RDP 資料處理失敗")?;
+                let payload_len = payload.len();
+                // Decode serially to preserve bulk-compression and graphics state. The socket
+                // remains owned here, so input writes can finish while one server PDU decodes.
+                let mut decode = tokio::task::spawn_blocking(move || {
+                    let outputs = active_stage.process(&mut image, action, &payload, None);
+                    (active_stage, image, outputs)
+                });
+                let (stage, decoded_image, outputs) = loop {
+                    tokio::select! {
+                        biased;
+                        result = &mut decode => break result.context("RDP decoder worker failed")?,
+                        Some(input) = input_rx.recv(), if deferred_input.is_none() => {
+                            match input {
+                                SessionInput::FastPath(events) => {
+                                    track_input(&events, &mut last_kbd_input_at, &mut last_cursor_pos);
+                                    let events = filter_supported_fastpath_events(events, input_flags);
+                                    write_fastpath(&mut writer, &events).await?;
+                                }
+                                // A control or clipboard message is an ordering barrier.
+                                // Leave everything after it in the input queue.
+                                other => deferred_input = Some(other),
+                            }
+                        }
+                    }
+                };
+                active_stage = stage;
+                image = decoded_image;
+                let outputs = outputs.context("RDP PDU processing failed")?;
                 // EGFX ResetGraphics resizes `image` in-place without a DeactivateAll cycle.
                 if image.width() != fb_w || image.height() != fb_h {
                     fb_w = image.width();
@@ -2760,7 +2795,7 @@ async fn run_session(
                         });
                     }
                 }
-                stat_bytes += payload.len() as u64;
+                stat_bytes += payload_len as u64;
                 if matches!(action, ironrdp_pdu::Action::FastPath) {
                     stat_fastpath += 1;
                 } else {
@@ -2771,7 +2806,7 @@ async fn run_session(
                     info!(
                         session_id = %sid,
                         action = ?action,
-                        payload_len = payload.len(),
+                        payload_len,
                         outputs = outputs.len(),
                         "PDU received"
                     );
@@ -3866,6 +3901,28 @@ mod tests {
             false
         });
         assert!(saw_error, "expected RDP task to report TCP connect error over StreamHub");
+    }
+
+    #[test]
+    fn fastpath_wire_keeps_mixed_input_in_order_across_packets() {
+        use ironrdp_core::ReadCursor;
+        let events: Vec<_> = (0..FastPathInput::MAX_EVENTS + 2).map(|i| match i % 3 {
+            0 => FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x1e),
+            1 => FastPathInputEvent::MouseEvent(MousePdu {
+                flags: PointerFlags::MOVE,
+                number_of_wheel_rotation_units: 0,
+                x_position: i as u16,
+                y_position: 17,
+            }),
+            _ => FastPathInputEvent::KeyboardEvent(KeyboardFlags::RELEASE, 0x1e),
+        }).collect();
+        let frames: Vec<_> = encode_fastpath(&events).collect::<Result<_>>().unwrap();
+        assert_eq!(frames.len(), 2);
+        let decoded: Vec<_> = frames.iter().flat_map(|frame| {
+            use ironrdp_core::Decode as _;
+            FastPathInput::decode(&mut ReadCursor::new(frame)).unwrap().input_events().to_vec()
+        }).collect();
+        assert_eq!(decoded, events);
     }
 
     #[test]
