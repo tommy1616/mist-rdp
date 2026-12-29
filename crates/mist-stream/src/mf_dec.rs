@@ -6,28 +6,38 @@
 use anyhow::{Context, Result, bail};
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
-use std::sync::Once;
+use std::sync::OnceLock;
 use windows::Win32::Graphics::Direct3D10::ID3D10Multithread;
-use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
+use windows::Win32::Foundation::HMODULE;
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND, IDXGIFactory1,
+};
 use windows::Win32::Media::MediaFoundation::*;
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, CoCreateInstance, CoDecrementMTAUsage, CoIncrementMTAUsage,
+};
 use windows::core::Interface;
 
-static MF_INIT: Once = Once::new();
+static MF_INIT: OnceLock<windows::core::Result<()>> = OnceLock::new();
 const MFSTARTUP_NOSOCKET_FLAG: u32 = 1;
 
 fn ensure_mf_started() -> Result<()> {
-    let mut init_err: Option<String> = None;
-    MF_INIT.call_once(|| unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        if let Err(e) = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET_FLAG) {
-            init_err = Some(format!("MFStartup failed: {e}"));
-        }
-    });
-    if let Some(e) = init_err {
-        bail!("{e}");
-    }
-    Ok(())
+    MF_INIT
+        .get_or_init(|| unsafe {
+            // Keep the MTA alive for Media Foundation's process lifetime. Tokio workers
+            // without an explicit COM apartment then share the implicit MTA.
+            let mta = CoIncrementMTAUsage()?;
+            if let Err(e) = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET_FLAG) {
+                let _ = CoDecrementMTAUsage(mta);
+                return Err(e);
+            }
+            Ok(())
+        })
+        .clone()
+        .context("initialize COM MTA and Media Foundation")
 }
 
 /// Enable D3D11 multithread protection (required when DXVA decoder threads share the renderer's D3D11 device).
@@ -67,6 +77,214 @@ impl MfDeviceManager {
     }
 }
 
+/// Shared D3D11 device and Media Foundation device manager for NV12 readback.
+pub struct MfHardwareContext {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    manager: MfDeviceManager,
+    adapter_name: String,
+}
+
+impl MfHardwareContext {
+    pub fn new_for_adapter(hint: Option<&str>) -> Result<Self> {
+        let hint = hint.map(str::to_lowercase);
+        let factory: IDXGIFactory1 =
+            unsafe { CreateDXGIFactory1() }.context("CreateDXGIFactory1")?;
+        let mut last_error = None;
+        for index in 0.. {
+            let adapter = match unsafe { factory.EnumAdapters1(index) } {
+                Ok(adapter) => adapter,
+                Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+                Err(e) => return Err(e).context("EnumAdapters1"),
+            };
+            let desc = unsafe { adapter.GetDesc1() }.context("GetDesc1")?;
+            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                continue;
+            }
+            let name = String::from_utf16_lossy(&desc.Description);
+            let name = name.trim_end_matches('\0');
+            if hint
+                .as_ref()
+                .is_some_and(|hint| !name.to_lowercase().contains(hint))
+            {
+                continue;
+            }
+
+            let open = |flags| {
+                let mut device = None;
+                let mut context = None;
+                unsafe {
+                    D3D11CreateDevice(
+                        &adapter,
+                        D3D_DRIVER_TYPE_UNKNOWN,
+                        HMODULE::default(),
+                        flags | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                        Some(&[D3D_FEATURE_LEVEL_11_0]),
+                        D3D11_SDK_VERSION,
+                        Some(&mut device),
+                        None,
+                        Some(&mut context),
+                    )
+                }
+                .context("D3D11CreateDevice with video support")?;
+                Ok::<_, anyhow::Error>((
+                    device.context("no D3D11 device")?,
+                    context.context("no D3D11 immediate context")?,
+                ))
+            };
+            let probe = || -> Result<Self> {
+                let (device, context) = open(D3D11_CREATE_DEVICE_BGRA_SUPPORT)
+                    .or_else(|_| open(D3D11_CREATE_DEVICE_FLAG::default()))?;
+                let manager = MfDeviceManager::new(&device)?;
+                MfH264Decoder::new(manager.clone())?;
+                Ok(Self {
+                    device,
+                    context,
+                    manager,
+                    adapter_name: name.to_owned(),
+                })
+            };
+            match probe() {
+                Ok(hardware) => return Ok(hardware),
+                Err(e) => last_error = Some(e.context(format!("DXVA on {name}"))),
+            }
+        }
+        Err(last_error
+            .unwrap_or_else(|| anyhow::anyhow!("no hardware DXGI adapter matching {hint:?}")))
+    }
+
+    pub fn adapter_name(&self) -> &str {
+        &self.adapter_name
+    }
+}
+
+/// A view of a mapped NV12 texture, valid only for the readback callback.
+pub struct MfNv12Frame<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub row_pitch: u32,
+    pub y: &'a [u8],
+    pub uv: &'a [u8],
+}
+
+pub struct MfNv12Decoder {
+    decoder: MfH264Decoder,
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    staging: Option<(D3D11_TEXTURE2D_DESC, ID3D11Texture2D)>,
+}
+
+impl MfNv12Decoder {
+    pub fn new(hardware: &MfHardwareContext) -> Result<Self> {
+        Ok(Self {
+            decoder: MfH264Decoder::new(hardware.manager.clone())?,
+            device: hardware.device.clone(),
+            context: hardware.context.clone(),
+            staging: None,
+        })
+    }
+
+    pub fn decode_nv12<T>(
+        &mut self,
+        annex_b: &[u8],
+        read: impl FnOnce(MfNv12Frame<'_>) -> T,
+    ) -> Result<Option<T>> {
+        let Some(gpu) = self.decoder.decode_impl(annex_b, true)? else {
+            return Ok(None);
+        };
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { gpu.tex.GetDesc(&mut desc) };
+        if desc.Format != DXGI_FORMAT_NV12
+            || desc.Height % 2 != 0
+            || gpu.width == 0
+            || gpu.width > desc.Width
+            || gpu.height == 0
+            || gpu.height > desc.Height
+        {
+            bail!(
+                "invalid DXVA NV12 surface for {}x{} picture: {desc:?}",
+                gpu.width,
+                gpu.height
+            );
+        }
+        if !self.staging.as_ref().is_some_and(|(old, _)| {
+            (old.Width, old.Height, old.Format) == (desc.Width, desc.Height, desc.Format)
+        }) {
+            let staging_desc = D3D11_TEXTURE2D_DESC {
+                MipLevels: 1,
+                ArraySize: 1,
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+                ..desc
+            };
+            let mut texture = None;
+            unsafe {
+                self.device
+                    .CreateTexture2D(&staging_desc, None, Some(&mut texture))
+            }
+            .context("create NV12 staging texture")?;
+            self.staging = Some((staging_desc, texture.context("no NV12 staging texture")?));
+        }
+
+        let (_, staging) = self.staging.as_ref().expect("staging texture was created");
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            self.context.CopySubresourceRegion(
+                staging,
+                0,
+                0,
+                0,
+                0,
+                &gpu.tex,
+                gpu.subresource,
+                None,
+            );
+            self.context
+                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+        }
+        .context("map NV12 staging texture")?;
+        let _unmap = UnmapTexture {
+            context: &self.context,
+            texture: staging,
+        };
+        let pitch = mapped.RowPitch as usize;
+        if mapped.pData.is_null() || pitch < desc.Width as usize {
+            bail!("invalid mapped NV12 texture");
+        }
+
+        // Chroma follows the entire allocated luma plane, including macroblock padding.
+        let uv_offset = pitch * desc.Height as usize;
+        let pixels = mapped.pData.cast::<u8>();
+        let y = unsafe { std::slice::from_raw_parts(pixels, pitch * gpu.height as usize) };
+        let uv = unsafe {
+            std::slice::from_raw_parts(
+                pixels.add(uv_offset),
+                pitch * gpu.height.div_ceil(2) as usize,
+            )
+        };
+        Ok(Some(read(MfNv12Frame {
+            width: gpu.width,
+            height: gpu.height,
+            row_pitch: mapped.RowPitch,
+            y,
+            uv,
+        })))
+    }
+}
+
+struct UnmapTexture<'a> {
+    context: &'a ID3D11DeviceContext,
+    texture: &'a ID3D11Texture2D,
+}
+
+impl Drop for UnmapTexture<'_> {
+    fn drop(&mut self) {
+        unsafe { self.context.Unmap(self.texture, 0) };
+    }
+}
+
 /// A hardware-decoded NV12 frame living directly in GPU VRAM.
 /// Keeping `_sample` alive pins the DXVA decoder surface until copied by `CopySubresourceRegion`.
 pub struct MfGpuFrame {
@@ -95,7 +313,6 @@ impl MfH264Decoder {
     pub fn new(mgr: MfDeviceManager) -> Result<Self> {
         ensure_mf_started()?;
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let mft: IMFTransform = CoCreateInstance(&CMSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)
                 .context("CoCreateInstance CMSH264DecoderMFT")?;
 
@@ -104,9 +321,8 @@ impl MfH264Decoder {
             if d3d11_aware == 0 {
                 bail!("CMSH264DecoderMFT is not D3D11 aware on this system");
             }
-            // Ultra-low-latency 0-frame-reordering mode + explicit H.264 DXVA acceleration.
+            let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
             let _ = attrs.SetUINT32(&CODECAPI_AVLowLatencyMode, 1);
-            let _ = attrs.SetUINT32(&CODECAPI_AVDecVideoAcceleration_H264, 1);
 
             mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr.mgr.as_raw() as usize)
                 .context("MFT_MESSAGE_SET_D3D_MANAGER")?;
@@ -205,6 +421,10 @@ impl MfH264Decoder {
 
     /// Feed one Annex-B H.264 access unit and immediately drain any decoded GPU NV12 frame.
     pub fn decode(&mut self, annex_b: &[u8]) -> Result<Option<MfGpuFrame>> {
+        self.decode_impl(annex_b, false)
+    }
+
+    fn decode_impl(&mut self, annex_b: &[u8], require_current: bool) -> Result<Option<MfGpuFrame>> {
         if annex_b.is_empty() {
             return Ok(None);
         }
@@ -217,21 +437,25 @@ impl MfH264Decoder {
             buf.Unlock()?;
             buf.SetCurrentLength(annex_b.len() as u32)?;
             sample.AddBuffer(&buf)?;
-            sample.SetSampleTime(self.pts_100ns)?;
+            let pts = self.pts_100ns;
+            sample.SetSampleTime(pts)?;
             sample.SetSampleDuration(83_333)?; // 120 fps nominal step
             self.pts_100ns += 83_333;
 
             // Submit input (if MFT refuses because an old output is still pending, drain once and retry).
             if let Err(e) = self.mft.ProcessInput(0, &sample, 0) {
-                let _ = self.drain_latest();
+                if require_current {
+                    return Err(e).context("ProcessInput");
+                }
+                let _ = self.drain_latest(None);
                 self.mft.ProcessInput(0, &sample, 0).with_context(|| format!("ProcessInput failed: {e}"))?;
             }
 
-            self.drain_latest()
+            self.drain_latest(require_current.then_some(pts))
         }
     }
 
-    unsafe fn drain_latest(&mut self) -> Result<Option<MfGpuFrame>> {
+    unsafe fn drain_latest(&mut self, expected_pts: Option<i64>) -> Result<Option<MfGpuFrame>> {
         let mut latest: Option<MfGpuFrame> = None;
         for _ in 0..8 {
             let pre_sample = if self.provides_samples {
@@ -260,7 +484,13 @@ impl MfH264Decoder {
             match res {
                 Ok(()) => {
                     if let Some(sample) = sample_opt {
-                        if let Ok(frame) = unsafe { self.extract_gpu_frame(sample) } {
+                        if let Some(expected) = expected_pts {
+                            let actual = unsafe { sample.GetSampleTime() }.context("DXVA output timestamp")?;
+                            if actual != expected || latest.is_some() {
+                                bail!("DXVA output does not match the current H.264 access unit (expected {expected}, got {actual})");
+                            }
+                            latest = Some(unsafe { self.extract_gpu_frame(sample) }?);
+                        } else if let Ok(frame) = unsafe { self.extract_gpu_frame(sample) } {
                             latest = Some(frame);
                         }
                     }
