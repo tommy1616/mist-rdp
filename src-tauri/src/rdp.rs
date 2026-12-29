@@ -6,13 +6,14 @@ use ironrdp_connector::{BitmapConfig, ClientConnector, ConnectionOutcome, Creden
 use ironrdp_displaycontrol::client::DisplayControlClient;
 use ironrdp_dvc::DrdynvcClient;
 use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler};
+use ironrdp_egfx::decode::{DecodedFrame, DecoderResult, H264Decoder, OpenH264Decoder, Yuv420Frame};
 use ironrdp_egfx::pdu::{
     CapabilitiesV103Flags, CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilitiesV10Flags,
-    CapabilitiesV8Flags, CapabilitySet as EgfxCapabilitySet,
+    CapabilitiesV81Flags, CapabilitiesV8Flags, CapabilitySet as EgfxCapabilitySet,
 };
 use ironrdp_graphics::image_processing::PixelFormat;
 use ironrdp_pdu::gcc::{ConnectionType, KeyboardType};
-use ironrdp_pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags, SynchronizeFlags};
+use ironrdp_pdu::input::fast_path::{FastPathInput, FastPathInputEvent, KeyboardFlags, SynchronizeFlags};
 use ironrdp_pdu::input::mouse::PointerFlags;
 use ironrdp_pdu::input::mouse_x::PointerXFlags;
 use ironrdp_pdu::input::{MousePdu, MouseXPdu};
@@ -536,55 +537,103 @@ fn spawn_win_clipboard(
     Ok((backend, WinClipboardThreadGuard { thread_id }, hwnd_raw))
 }
 
-/// MS-RDPEGFX client handler advertising V10.7 down to V8 without AVC/H.264 so servers that
-/// mandate the Graphics Pipeline (such as GNOME Remote Desktop) as well as modern Windows hosts
-/// negotiate ClearCodec / RFX Progressive / Uncompressed surfaces seamlessly into `DecodedImage`.
+/// AVC444's two views share one stream on each surface, in wire order.
+#[derive(Default)]
+struct SurfaceDecoders {
+    surface: u16,
+    decoders: HashMap<u16, OpenH264Decoder>,
+}
+
+impl SurfaceDecoders {
+    fn current(&mut self) -> DecoderResult<&mut OpenH264Decoder> {
+        use std::collections::hash_map::Entry;
+        match self.decoders.entry(self.surface) {
+            Entry::Occupied(entry) => Ok(entry.into_mut()),
+            Entry::Vacant(entry) => Ok(entry.insert(OpenH264Decoder::new()?)),
+        }
+    }
+}
+
+impl H264Decoder for SurfaceDecoders {
+    fn select_surface(&mut self, surface_id: u16) {
+        self.surface = surface_id;
+    }
+
+    fn forget_surface(&mut self, surface_id: u16) {
+        self.decoders.remove(&surface_id);
+    }
+
+    fn decode(&mut self, data: &[u8]) -> DecoderResult<DecodedFrame> {
+        self.current()?.decode(data)
+    }
+
+    fn decode_egfx_avc420(&mut self, data: &[u8]) -> DecoderResult<DecodedFrame> {
+        // OpenH264 already converts its borrowed planes through yuv's BT.709 SIMD path.
+        // AVC420 therefore does not need owned copies of those three planes.
+        self.decode(data)
+    }
+
+    fn decode_yuv420(&mut self, data: &[u8]) -> DecoderResult<Yuv420Frame> {
+        self.current()?.decode_yuv420(data)
+    }
+
+    fn supports_yuv420(&self) -> bool {
+        true
+    }
+
+    fn reset(&mut self) {
+        self.decoders.clear();
+    }
+}
+
 struct MistGfxHandler {
     session_id: String,
+    allow_avc: Arc<AtomicBool>,
+    avc_failed: Arc<AtomicBool>,
 }
 
 impl MistGfxHandler {
-    fn new(session_id: String) -> Self {
-        Self { session_id }
-    }
-
-    fn advertised_capabilities() -> Vec<EgfxCapabilitySet> {
-        vec![
-            EgfxCapabilitySet::V10_7 {
-                flags: CapabilitiesV107Flags::AVC_DISABLED | CapabilitiesV107Flags::SMALL_CACHE,
-            },
-            EgfxCapabilitySet::V10_6 {
-                flags: CapabilitiesV104Flags::AVC_DISABLED | CapabilitiesV104Flags::SMALL_CACHE,
-            },
-            EgfxCapabilitySet::V10_5 {
-                flags: CapabilitiesV104Flags::AVC_DISABLED | CapabilitiesV104Flags::SMALL_CACHE,
-            },
-            EgfxCapabilitySet::V10_4 {
-                flags: CapabilitiesV104Flags::AVC_DISABLED | CapabilitiesV104Flags::SMALL_CACHE,
-            },
-            EgfxCapabilitySet::V10_3 {
-                flags: CapabilitiesV103Flags::AVC_DISABLED,
-            },
-            EgfxCapabilitySet::V10_2 {
-                flags: CapabilitiesV10Flags::AVC_DISABLED | CapabilitiesV10Flags::SMALL_CACHE,
-            },
-            EgfxCapabilitySet::V10 {
-                flags: CapabilitiesV10Flags::AVC_DISABLED | CapabilitiesV10Flags::SMALL_CACHE,
-            },
-            EgfxCapabilitySet::V8 {
-                flags: CapabilitiesV8Flags::SMALL_CACHE,
-            },
-        ]
+    fn advertised_capabilities(allow_avc: bool) -> Vec<EgfxCapabilitySet> {
+        let mut v107 = CapabilitiesV107Flags::SMALL_CACHE;
+        let mut v104 = CapabilitiesV104Flags::SMALL_CACHE;
+        let mut v103 = CapabilitiesV103Flags::empty();
+        let mut v10 = CapabilitiesV10Flags::SMALL_CACHE;
+        if !allow_avc {
+            v107 |= CapabilitiesV107Flags::AVC_DISABLED;
+            v104 |= CapabilitiesV104Flags::AVC_DISABLED;
+            v103 |= CapabilitiesV103Flags::AVC_DISABLED;
+            v10 |= CapabilitiesV10Flags::AVC_DISABLED;
+        }
+        let mut caps = vec![
+            EgfxCapabilitySet::V10_7 { flags: v107 },
+            EgfxCapabilitySet::V10_6 { flags: v104 },
+            EgfxCapabilitySet::V10_5 { flags: v104 },
+            EgfxCapabilitySet::V10_4 { flags: v104 },
+            EgfxCapabilitySet::V10_3 { flags: v103 },
+            EgfxCapabilitySet::V10_2 { flags: v10 },
+            EgfxCapabilitySet::V10 { flags: v10 },
+        ];
+        if allow_avc {
+            caps.push(EgfxCapabilitySet::V8_1 {
+                flags: CapabilitiesV81Flags::AVC420_ENABLED | CapabilitiesV81Flags::SMALL_CACHE,
+            });
+        }
+        caps.push(EgfxCapabilitySet::V8 { flags: CapabilitiesV8Flags::SMALL_CACHE });
+        caps
     }
 }
 
 impl GraphicsPipelineHandler for MistGfxHandler {
     fn capabilities(&self) -> Vec<EgfxCapabilitySet> {
-        Self::advertised_capabilities()
+        Self::advertised_capabilities(self.allow_avc.load(Ordering::Acquire))
     }
 
     fn on_capabilities_confirmed(&mut self, caps: &EgfxCapabilitySet) {
         info!(session_id = %self.session_id, ?caps, "EGFX Graphics Pipeline capabilities confirmed");
+    }
+
+    fn on_avc_decode_error(&mut self) {
+        self.avc_failed.store(true, Ordering::Release);
     }
 }
 
@@ -986,6 +1035,7 @@ fn normalize_desktop_scale(scale: u32) -> u32 {
 
 #[derive(Debug)]
 pub enum SessionInput {
+    Quality { lossless: bool, reply: oneshot::Sender<bool> },
     FastPath(Vec<FastPathInputEvent>),
     Clipboard(ClipboardMessage),
     CancelPaste,
@@ -1897,6 +1947,17 @@ impl RdpManager {
         self.send_fastpath(session_id, events);
     }
 
+    pub async fn set_quality(&self, session_id: &str, lossless: bool) -> bool {
+        let tx = self.sessions.lock().unwrap_or_else(|e| e.into_inner())
+            .get(session_id).map(|session| session.tx.clone());
+        let Some(tx) = tx else { return false };
+        let (reply, result) = oneshot::channel();
+        if tx.send(SessionInput::Quality { lossless, reply }).is_err() {
+            return false;
+        }
+        result.await.unwrap_or(false)
+    }
+
     pub fn resize(&self, session_id: &str, width: u16, height: u16, scale: u32) {
         if let Ok(map) = self.sessions.lock() {
             if let Some(h) = map.get(session_id) {
@@ -2047,6 +2108,83 @@ fn blend_pointer_onto_rgba(
     }
 }
 
+fn track_input(
+    events: &[FastPathInputEvent],
+    keyboard_at: &mut Option<Instant>,
+    cursor: &mut Option<(i32, i32)>,
+) {
+    for event in events {
+        match event {
+            FastPathInputEvent::KeyboardEvent(..) | FastPathInputEvent::UnicodeKeyboardEvent(..) => {
+                *keyboard_at = Some(Instant::now());
+            }
+            FastPathInputEvent::MouseEvent(m) => {
+                *cursor = Some((i32::from(m.x_position), i32::from(m.y_position)));
+            }
+            FastPathInputEvent::MouseEventEx(m) => {
+                *cursor = Some((i32::from(m.x_position), i32::from(m.y_position)));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn encode_fastpath(events: &[FastPathInputEvent]) -> impl Iterator<Item = Result<Vec<u8>>> + '_ {
+    events.chunks(FastPathInput::MAX_EVENTS).map(|chunk| {
+        let input = FastPathInput::new(chunk.to_vec()).context("Invalid RDP input batch")?;
+        Ok(ironrdp_core::encode_vec(&input).context("Could not encode RDP input")?)
+    })
+}
+
+async fn write_fastpath(writer: &mut impl FramedWrite, events: &[FastPathInputEvent]) -> Result<()> {
+    // MistRDP renders the server pointer separately, so input needs no framebuffer access.
+    for frame in encode_fastpath(events) {
+        writer.write_all(&frame?).await?;
+    }
+    Ok(())
+}
+
+struct QualityReset {
+    lossless: bool,
+    recovery: bool,
+    deadline: tokio::time::Instant,
+    reply: Option<oneshot::Sender<bool>>,
+}
+
+impl QualityReset {
+    fn new(lossless: bool, reply: Option<oneshot::Sender<bool>>) -> Self {
+        Self { lossless, recovery: false, deadline: tokio::time::Instant::now() + Duration::from_secs(4), reply }
+    }
+
+    fn accepts_frame(&self, gfx: &GraphicsPipelineClient) -> bool {
+        gfx.is_active() && gfx.total_frames_decoded() > 0
+            && (!self.lossless || (!gfx.codec_capabilities().avc420 && !gfx.codec_capabilities().avc444))
+    }
+}
+
+fn quality_reset_pdu(gfx: &mut GraphicsPipelineClient, lossless: bool) -> Option<ironrdp_egfx::pdu::GfxPdu> {
+    let current = gfx.negotiated_capabilities()?;
+    let mut caps = current.clone();
+    match &mut caps {
+        EgfxCapabilitySet::V10_3 { flags } => flags.set(CapabilitiesV103Flags::AVC_DISABLED, lossless),
+        EgfxCapabilitySet::V10_4 { flags }
+        | EgfxCapabilitySet::V10_5 { flags }
+        | EgfxCapabilitySet::V10_6 { flags }
+        | EgfxCapabilitySet::V10_6Err { flags } => flags.set(CapabilitiesV104Flags::AVC_DISABLED, lossless),
+        EgfxCapabilitySet::V10_7 { flags } => flags.set(CapabilitiesV107Flags::AVC_DISABLED, lossless),
+        _ => return None,
+    }
+    gfx.request_protocol_reset_with_capabilities(caps)
+}
+
+fn encode_quality_reset(stage: &mut ironrdp_session::ActiveStage, lossless: bool) -> Result<Option<Vec<u8>>> {
+    let Some(mut channel) = stage.get_dvc_mut::<GraphicsPipelineClient>() else { return Ok(None) };
+    let id = channel.channel_id();
+    let Some(reset) = quality_reset_pdu(channel.processor_mut(), lossless) else { return Ok(None) };
+    let messages = ironrdp_dvc::encode_dvc_messages(id, vec![Box::new(reset)], ironrdp_svc::ChannelFlags::empty())?;
+    Ok(Some(stage.encode_dvc_messages(messages)?))
+}
+
 async fn run_session(
     mut params: ConnectParams,
     session_gen: u64,
@@ -2118,7 +2256,7 @@ async fn run_session(
         keyboard_subtype: 0,
         keyboard_layout: 0,
         keyboard_functional_keys_count: 12,
-        connection_type: ConnectionType::Lan,
+        connection_type: ConnectionType::Autodetect,
         ime_file_name: String::new(),
         dig_product_id: String::new(),
         desktop_size: DesktopSize { width, height },
@@ -2178,10 +2316,16 @@ async fn run_session(
     let mut connector = ClientConnector::new(config, client_addr);
     let mut drdynvc = DrdynvcClient::new()
         .with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())));
+    let avc_failed = Arc::new(AtomicBool::new(false));
+    let advertise_avc = Arc::new(AtomicBool::new(!params.lossless_quality));
     if enable_egfx {
         drdynvc = drdynvc.with_dynamic_channel(GraphicsPipelineClient::new(
-            Box::new(MistGfxHandler::new(sid.clone())),
-            None,
+            Box::new(MistGfxHandler {
+                session_id: sid.clone(),
+                allow_avc: advertise_avc.clone(),
+                avc_failed: avc_failed.clone(),
+            }),
+            Some(Box::new(SurfaceDecoders::default())),
         ));
     }
     drdynvc = drdynvc.with_dynamic_channel(ironrdp_rdpsnd::client::RdpsndDvc::new(Box::new(
@@ -2433,6 +2577,7 @@ async fn run_session(
     // Watchdog for Windows Server hosts that hold back the initial (or post-DeactivateAll)
     // desktop paint until the client nudges with SuppressOutput toggle / RefreshRectangle.
     let mut graphics_updates_since_activate: u64 = 0;
+    let mut framebuffer_ready = false;
     let mut redraw_stage: u8 = 0;
     let mut redraw_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
 
@@ -2449,12 +2594,38 @@ async fn run_session(
     let mut frame_flush_tick = tokio::time::interval(Duration::from_millis(4));
     frame_flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    let mut deferred_input = None;
+    let mut current_quality = Some(params.lossless_quality);
+    let mut quality_reset: Option<QualityReset> = None;
+    let mut queued_quality: Option<(bool, oneshot::Sender<bool>)> = None;
+    // The host confirmed an in-place reset but never rebuilt its surfaces. The UI has been told
+    // to reconnect, so stray graphics errors must not end this session with an error first.
+    let mut reset_abandoned = false;
     'outer: loop {
+        if quality_reset.is_none() && let Some((lossless, reply)) = queued_quality.take() {
+            if current_quality == Some(lossless) {
+                let _ = reply.send(true);
+            } else if let Some(packet) = encode_quality_reset(&mut active_stage, lossless)? {
+                writer.write_all(&packet).await?;
+                advertise_avc.store(!lossless, Ordering::Release);
+                current_quality = None;
+                quality_reset = Some(QualityReset::new(lossless, Some(reply)));
+                dirty_batch.clear();
+            } else {
+                let _ = reply.send(false);
+            }
+        }
+        let quality_deadline = quality_reset.as_ref().map(|reset| reset.deadline);
         tokio::select! {
             biased;
 
             // Highest priority: local keyboard & mouse input must never starve behind incoming bitmaps.
-            maybe_input = input_rx.recv() => {
+            maybe_input = async {
+                match deferred_input.take() {
+                    Some(input) => Some(input),
+                    None => input_rx.recv().await,
+                }
+            } => {
                 let Some(first_input) = maybe_input else { break 'outer; };
                 let mut batch_inputs = Vec::with_capacity(8);
                 batch_inputs.push(first_input);
@@ -2469,39 +2640,21 @@ async fn run_session(
                 for input in batch_inputs {
                     match input {
                         SessionInput::FastPath(events) => {
-                            for ev in &events {
-                                match ev {
-                                    FastPathInputEvent::KeyboardEvent(..)
-                                    | FastPathInputEvent::UnicodeKeyboardEvent(..) => {
-                                        last_kbd_input_at = Some(Instant::now());
-                                    }
-                                    FastPathInputEvent::MouseEvent(m) => {
-                                        last_cursor_pos = Some((m.x_position as i32, m.y_position as i32));
-                                    }
-                                    FastPathInputEvent::MouseEventEx(m) => {
-                                        last_cursor_pos = Some((m.x_position as i32, m.y_position as i32));
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            // Filter against the live server input flags, including updates
-                            // received during reactivation.
+                            track_input(&events, &mut last_kbd_input_at, &mut last_cursor_pos);
                             let events = filter_supported_fastpath_events(events, input_flags);
                             pending_fp.extend(events);
                         }
                         other => {
                             if !pending_fp.is_empty() {
-                                let outputs = active_stage.process_fastpath_input(&mut image, &pending_fp)?;
+                                write_fastpath(&mut writer, &pending_fp).await?;
                                 pending_fp.clear();
-                                for out in outputs {
-                                    if let ActiveStageOutput::ResponseFrame(frame) = out {
-                                        if !frame.is_empty() {
-                                            writer.write_all(&frame).await?;
-                                        }
-                                    }
-                                }
                             }
                             match other {
+                                SessionInput::Quality { lossless, reply } => {
+                                    if let Some((_, superseded)) = queued_quality.replace((lossless, reply)) {
+                                        let _ = superseded.send(true);
+                                    }
+                                }
                                 SessionInput::Disconnect => {
                                     if let Ok(frames) = active_stage.graceful_shutdown() {
                                         for out in frames {
@@ -2711,15 +2864,36 @@ async fn run_session(
                         }
                     }
                 }
-                if !pending_fp.is_empty() {
-                    let outputs = active_stage.process_fastpath_input(&mut image, &pending_fp)?;
-                    for out in outputs {
-                        if let ActiveStageOutput::ResponseFrame(frame) = out {
-                            if !frame.is_empty() {
-                                writer.write_all(&frame).await?;
-                            }
-                        }
-                    }
+                write_fastpath(&mut writer, &pending_fp).await?;
+            }
+
+            _ = async {
+                if let Some(deadline) = quality_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                let reset = quality_reset.take().unwrap();
+                warn!(session_id = %sid, "No graphics after EGFX quality reset");
+                if let Some(reply) = reset.reply {
+                    let _ = reply.send(reset.recovery);
+                }
+                if reset.recovery {
+                    return Err(anyhow!("{NO_GRAPHICS_MARK} non-AVC reset produced no graphics"));
+                }
+                reset_abandoned = true;
+            }
+            _ = frame_flush_tick.tick(), if !is_auto && current_quality.is_some() && framebuffer_ready => {
+                let area = dirty_batch.total_area();
+                let recent_kbd = last_kbd_input_at
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(250));
+                let elapsed = dirty_since.map_or(max_coalesce, |t| t.elapsed());
+                if (dirty_batch.is_empty()
+                    || should_flush_dirty_batch(area, recent_kbd, elapsed, max_coalesce))
+                    && dirty_batch.flush(&hub, &sid, &image)
+                {
+                    dirty_since = None;
                 }
             }
 
@@ -2732,14 +2906,75 @@ async fn run_session(
                     }
                 };
 
-                let outputs = active_stage
-                    .process(&mut image, action, &payload, None)
-                    .context("RDP 資料處理失敗")?;
+                let payload_len = payload.len();
+                let received_at = reader.last_read_at();
+                // Decode serially to preserve bulk-compression and graphics state. The socket
+                // remains owned here, so input writes can finish while one server PDU decodes.
+                let mut decode = tokio::task::spawn_blocking(move || {
+                    let outputs = active_stage.process(&mut image, action, &payload, received_at);
+                    (active_stage, image, outputs)
+                });
+                let (stage, decoded_image, outputs) = loop {
+                    tokio::select! {
+                        biased;
+                        result = &mut decode => break result.context("RDP decoder worker failed")?,
+                        Some(input) = input_rx.recv(), if deferred_input.is_none() => {
+                            match input {
+                                SessionInput::FastPath(events) => {
+                                    track_input(&events, &mut last_kbd_input_at, &mut last_cursor_pos);
+                                    let events = filter_supported_fastpath_events(events, input_flags);
+                                    write_fastpath(&mut writer, &events).await?;
+                                }
+                                // A control or clipboard message is an ordering barrier.
+                                // Leave everything after it in the input queue.
+                                other => deferred_input = Some(other),
+                            }
+                        }
+                    }
+                };
+                active_stage = stage;
+                image = decoded_image;
+                let outputs = match outputs {
+                    Ok(outputs) => outputs,
+                    Err(error) => {
+                        if let Some(reset) = quality_reset.take() {
+                            warn!(session_id = %sid, %error, "EGFX quality reset failed");
+                            if let Some(reply) = reset.reply {
+                                let _ = reply.send(reset.recovery);
+                            }
+                            if reset.recovery {
+                                return Err(anyhow!("{NO_GRAPHICS_MARK} non-AVC reset failed"));
+                            }
+                            reset_abandoned = true;
+                        }
+                        if reset_abandoned {
+                            continue 'outer;
+                        }
+                        return Err(error).context("RDP PDU processing failed");
+                    }
+                };
+                let failed_avc = avc_failed.swap(false, Ordering::AcqRel);
+                if !failed_avc && matches!(action, ironrdp_pdu::Action::X224)
+                    && outputs.iter().any(|out| matches!(out, ActiveStageOutput::GraphicsUpdate(_)))
+                    && quality_reset.as_ref().is_some_and(|reset| {
+                        active_stage.get_dvc::<GraphicsPipelineClient>()
+                            .is_some_and(|gfx| reset.accepts_frame(gfx.processor()))
+                    })
+                {
+                    let reset = quality_reset.take().unwrap();
+                    current_quality = Some(reset.lossless);
+                    dirty_batch.displayed_peer = None;
+                    if let Some(reply) = reset.reply {
+                        let _ = reply.send(true);
+                    }
+                }
                 // EGFX ResetGraphics resizes `image` in-place without a DeactivateAll cycle.
                 if image.width() != fb_w || image.height() != fb_h {
                     fb_w = image.width();
                     fb_h = image.height();
                     dirty_batch.clear();
+                    dirty_batch.displayed_peer = None;
+                    framebuffer_ready = false;
                     dirty_since = None;
                     info!(session_id = %sid, fb_w, fb_h, "EGFX ResetGraphics resized framebuffer");
                     if let Some(ref obs) = params.observer {
@@ -2760,7 +2995,7 @@ async fn run_session(
                         });
                     }
                 }
-                stat_bytes += payload.len() as u64;
+                stat_bytes += payload_len as u64;
                 if matches!(action, ironrdp_pdu::Action::FastPath) {
                     stat_fastpath += 1;
                 } else {
@@ -2771,7 +3006,7 @@ async fn run_session(
                     info!(
                         session_id = %sid,
                         action = ?action,
-                        payload_len = payload.len(),
+                        payload_len,
                         outputs = outputs.len(),
                         "PDU received"
                     );
@@ -2819,16 +3054,19 @@ async fn run_session(
                                 // A non-empty response frame right after graphics updates (e.g. FrameMarker::End -> FrameAck)
                                 // signals a complete remote frame boundary; flush immediately for lowest latency!
                                 if !dirty_batch.is_empty() {
-                                    if !is_auto {
-                                        dirty_batch.flush(&hub, &sid, &image);
+                                    if !is_auto && current_quality.is_some() && !failed_avc {
+                                        if dirty_batch.flush(&hub, &sid, &image) {
+                                            dirty_since = None;
+                                        }
                                     } else {
                                         dirty_batch.clear();
+                                        dirty_since = None;
                                     }
-                                    dirty_since = None;
                                 }
                             }
                         }
                         ActiveStageOutput::GraphicsUpdate(region) => {
+                            framebuffer_ready = true;
                             graphics_updates_since_activate = graphics_updates_since_activate.saturating_add(1);
                             if is_auto {
                                 frame_seq.fetch_add(1, Ordering::Release);
@@ -2844,7 +3082,7 @@ async fn run_session(
                                     "First graphics update received"
                                 );
                             }
-                            if !is_auto {
+                            if !is_auto && current_quality.is_some() && !failed_avc {
                                 if dirty_batch.is_empty() {
                                     dirty_since = Some(Instant::now());
                                 }
@@ -2921,6 +3159,14 @@ async fn run_session(
                             warn!(session_id = %sid, %target, "Server sent post-activation ServerRedirection");
                             return Err(anyhow!("伺服器要求導向至 {target}"));
                         }
+                        ActiveStageOutput::AutoDetect(
+                            ironrdp_pdu::rdp::autodetect::AutoDetectRequest::NetworkCharacteristicsResult {
+                                base_rtt_ms, bandwidth_kbps, average_rtt_ms, ..
+                            },
+                        ) => {
+                            debug!(session_id = %sid, ?base_rtt_ms, ?bandwidth_kbps, average_rtt_ms,
+                                "Server reported RDP network measurements");
+                        }
                         ActiveStageOutput::WindowingOrders(orders) => {
                             debug!(session_id = %sid, count = orders.len(), "Received WindowingOrders (unused in desktop mode)");
                         }
@@ -2930,6 +3176,8 @@ async fn run_session(
                         ActiveStageOutput::DeactivateAll => {
                             info!(session_id = %sid, "Received Server DeactivateAll; starting reactivation");
                             dirty_batch.clear();
+                            dirty_batch.displayed_peer = None;
+                            framebuffer_ready = false;
                             dirty_since = None;
                             cached_pointer = None;
                             pointer_visible = true;
@@ -3047,6 +3295,26 @@ async fn run_session(
                         _ => {}
                     }
                 }
+                if failed_avc {
+                    let previous = quality_reset.take();
+                    let already_recovering = previous.as_ref().is_some_and(|reset| reset.lossless);
+                    let reply = previous.and_then(|reset| reset.reply);
+                    warn!(session_id = %sid, "AVC decode failed; requesting non-AVC graphics");
+                    let packet = if already_recovering { None } else {
+                        encode_quality_reset(&mut active_stage, true)?
+                    };
+                    let Some(packet) = packet else {
+                        if let Some(reply) = reply {
+                            let _ = reply.send(true);
+                        }
+                        return Err(anyhow!("{NO_GRAPHICS_MARK} AVC decode failed"));
+                    };
+                    writer.write_all(&packet).await?;
+                    advertise_avc.store(false, Ordering::Release);
+                    current_quality = None;
+                    quality_reset = Some(QualityReset { recovery: true, ..QualityReset::new(true, reply) });
+                    dirty_batch.clear();
+                }
             }
 
             _ = tokio::time::sleep_until(redraw_deadline), if graphics_updates_since_activate == 0 && redraw_stage < 2 => {
@@ -3102,17 +3370,6 @@ async fn run_session(
                 warn!(session_id = %sid, enable_egfx, lossless = params.lossless_quality, "No graphics from server; asking caller to retry in classic lossless mode without EGFX");
                 return Err(anyhow!("{NO_GRAPHICS_MARK} server sent no graphics"));
             }
-            _ = frame_flush_tick.tick(), if !dirty_batch.is_empty() => {
-                let area = dirty_batch.total_area();
-                let recent_kbd = last_kbd_input_at
-                    .is_some_and(|t| t.elapsed() < Duration::from_millis(250));
-                let elapsed = dirty_since.map_or(max_coalesce, |t| t.elapsed());
-                if should_flush_dirty_batch(area, recent_kbd, elapsed, max_coalesce) {
-                    dirty_batch.flush(&hub, &sid, &image);
-                    dirty_since = None;
-                }
-            }
-
             _ = stat_tick.tick(), if stat_budget > 0 => {
                 stat_budget -= 1;
                 #[cfg(windows)]
@@ -3235,6 +3492,7 @@ async fn run_session(
 #[derive(Default)]
 struct DirtyBatch {
     rects: Vec<(u16, u16, u16, u16)>, // inclusive (left, top, right, bottom)
+    displayed_peer: Option<u64>,
 }
 
 impl DirtyBatch {
@@ -3318,39 +3576,27 @@ impl DirtyBatch {
         }
     }
 
-    fn flush(&mut self, hub: &StreamHub, sid: &str, image: &DecodedImage) {
-        if self.rects.is_empty() {
-            return;
+    fn flush(&mut self, hub: &StreamHub, sid: &str, image: &DecodedImage) -> bool {
+        let Some(peer) = hub.display_ready(sid) else { return false };
+        let (width, height) = (image.width(), image.height());
+        if width == 0 || height == 0 {
+            return false;
         }
-        let fb_w = image.width();
-        let fb_h = image.height();
-        let stride = usize::from(fb_w) * 4;
-        let src = image.data();
-
-        let mut packed_rects: Vec<(u16, u16, u16, u16, Vec<u8>)> = Vec::with_capacity(self.rects.len());
-        for &(left, top, right, bottom) in &self.rects {
-            if left >= fb_w || top >= fb_h || right < left || bottom < top {
-                continue;
-            }
-            let clamped_r = right.min(fb_w - 1);
-            let clamped_b = bottom.min(fb_h - 1);
-            let rw = clamped_r - left + 1;
-            let rh = clamped_b - top + 1;
-            let row_bytes = usize::from(rw) * 4;
-            let mut packed = Vec::with_capacity(row_bytes * usize::from(rh));
-            for y in top..=clamped_b {
-                let start = usize::from(y) * stride + usize::from(left) * 4;
-                let end = start + row_bytes;
-                if end <= src.len() {
-                    packed.extend_from_slice(&src[start..end]);
-                }
-            }
-            packed_rects.push((left, top, rw, rh, packed));
+        if self.displayed_peer != Some(peer) {
+            self.rects.clear();
+            self.rects.push((0, 0, width - 1, height - 1));
         }
-        self.rects.clear();
-
-        if !packed_rects.is_empty() {
-            hub.send_rgba_batch(sid, fb_w, fb_h, &packed_rects);
+        self.rects.retain(|&(left, top, _, _)| left < width && top < height);
+        for (_, _, right, bottom) in &mut self.rects {
+            *right = (*right).min(width - 1);
+            *bottom = (*bottom).min(height - 1);
+        }
+        if hub.send_rgba_batch(peer, sid, (width, height), &self.rects, image.data()) {
+            self.rects.clear();
+            self.displayed_peer = Some(peer);
+            true
+        } else {
+            false
         }
     }
 }
@@ -3398,6 +3644,61 @@ mod tests {
         // Large window drag waits to coalesce until 12ms window elapses
         assert!(!should_flush_dirty_batch(900_000, false, Duration::from_millis(4), max_w));
         assert!(should_flush_dirty_batch(900_000, false, Duration::from_millis(12), max_w));
+    }
+
+    #[tokio::test]
+    async fn dirty_batch_coalesces_behind_credit_and_refreshes_a_new_socket() {
+        use futures_util::{SinkExt as _, StreamExt as _};
+        use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let hub = StreamHub::start().await.unwrap();
+            let url = format!("ws://127.0.0.1:{}/?token={}", hub.port, hub.token);
+            let (mut socket, _) = connect_async(&url).await.unwrap();
+            let first = loop {
+                if let Some(peer) = hub.display_ready("s") {
+                    break peer;
+                }
+                tokio::task::yield_now().await;
+            };
+            let mut batch = DirtyBatch::default();
+            let image = DecodedImage::new(PixelFormat::RgbA32, 16, 16);
+            assert!(batch.flush(&hub, "s", &image));
+            let initial = socket.next().await.unwrap().unwrap().into_data();
+            assert_eq!(&initial[18..22], &[16, 0, 16, 0]);
+
+            batch.push(0, 0, 0, 0);
+            assert!(batch.flush(&hub, "s", &image));
+            socket.next().await.unwrap().unwrap();
+            batch.push(2, 3, 5, 3);
+            assert!(!batch.flush(&hub, "s", &image));
+            batch.push(2, 4, 5, 4);
+            assert!(!batch.flush(&hub, "s", &image));
+            assert_eq!(batch.rects, vec![(2, 3, 5, 4)]);
+
+            hub.send_pointer_default("s");
+            assert_eq!(socket.next().await.unwrap().unwrap().into_data()[0], 0x04);
+            let mut ack = vec![0x13, 1, 0, b's'];
+            ack.extend_from_slice(&initial[10..14]);
+            socket.send(Message::Binary(ack.into())).await.unwrap();
+            while hub.display_ready("s").is_none() {
+                tokio::task::yield_now().await;
+            }
+            assert!(batch.flush(&hub, "s", &image));
+            let delta = socket.next().await.unwrap().unwrap().into_data();
+            assert_eq!(&delta[14..22], &[2, 0, 3, 0, 4, 0, 2, 0]);
+            assert!(batch.is_empty());
+
+            let (mut next_socket, _) = connect_async(&url).await.unwrap();
+            while !hub.display_ready("s").is_some_and(|peer| peer != first) {
+                tokio::task::yield_now().await;
+            }
+            assert!(batch.flush(&hub, "s", &image));
+            let fresh = next_socket.next().await.unwrap().unwrap().into_data();
+            assert_eq!(&fresh[14..22], &[0, 0, 0, 0, 16, 0, 16, 0]);
+        })
+        .await
+        .expect("loopback presentation test timed out");
     }
 
     #[test]
@@ -3638,16 +3939,138 @@ mod tests {
         assert!(tmp.encode_utf16().count() <= 259);
     }
 
+    fn feed_gfx(gfx: &mut GraphicsPipelineClient, pdu: ironrdp_egfx::pdu::GfxPdu) {
+        use ironrdp_dvc::DvcProcessor as _;
+        let packet = ironrdp_core::encode_vec(&pdu).unwrap();
+        gfx.process(1, &ironrdp_graphics::zgfx::wrap_uncompressed(&packet)).unwrap();
+    }
+
+    #[test]
+    fn egfx_decodes_avc420_and_avc444_and_reports_failed_updates() {
+        use ironrdp_dvc::DvcProcessor as _;
+        use ironrdp_egfx::encode::{EncodeFrame, H264Encoder, OpenH264Encoder};
+        use ironrdp_egfx::pdu::{
+            Avc420BitmapStream, Avc444BitmapStream, CapabilitiesConfirmPdu, Codec1Type,
+            CreateSurfacePdu, Encoding, EndFramePdu, GfxPdu, MapSurfaceToOutputPdu, QuantQuality,
+            StartFramePdu, Timestamp,
+            ResetGraphicsPdu, WireToSurface1Pdu, annex_b_to_avc,
+        };
+        use ironrdp_pdu::geometry::ExclusiveRectangle;
+
+        let mut encoder = OpenH264Encoder::new().unwrap();
+        let pixels = [170; 64 * 64 * 4];
+        let make_frame = || EncodeFrame { data: &pixels, width: 64, height: 64 };
+        let annex_b = encoder.encode(make_frame()).unwrap();
+        let avc = annex_b_to_avc(&annex_b);
+        let fail = Arc::new(AtomicBool::new(false));
+        let mut gfx = GraphicsPipelineClient::new(Box::new(MistGfxHandler {
+            session_id: "test-avc".to_string(),
+            allow_avc: Arc::new(AtomicBool::new(true)),
+            avc_failed: fail.clone(),
+        }), Some(Box::new(SurfaceDecoders::default())));
+        gfx.start(1).unwrap();
+        feed_gfx(&mut gfx, GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu::from_typed(
+            &MistGfxHandler::advertised_capabilities(true)[0],
+        )));
+        feed_gfx(&mut gfx, GfxPdu::ResetGraphics(ResetGraphicsPdu {
+            width: 64, height: 64, monitors: Vec::new(),
+        }));
+        let rect = ExclusiveRectangle { left: 0, top: 0, right: 64, bottom: 64 };
+        let stream = |data| Avc420BitmapStream {
+            rectangles: vec![rect.clone()],
+            quant_qual_vals: vec![QuantQuality { quantization_parameter: 24, progressive: false, quality: 100 }],
+            data,
+        };
+        for (surface_id, codec_id, bitmap_data) in [
+            (1, Codec1Type::Avc420, ironrdp_core::encode_vec(&stream(&avc)).unwrap()),
+            (2, Codec1Type::Avc444v2, ironrdp_core::encode_vec(&Avc444BitmapStream {
+                encoding: Encoding::LUMA_AND_CHROMA,
+                stream1: stream(&annex_b),
+                stream2: Some(stream(&annex_b)),
+            }).unwrap()),
+        ] {
+            feed_gfx(&mut gfx, GfxPdu::CreateSurface(CreateSurfacePdu {
+                surface_id, width: 64, height: 64, pixel_format: ironrdp_egfx::pdu::PixelFormat::XRgb,
+            }));
+            feed_gfx(&mut gfx, GfxPdu::MapSurfaceToOutput(MapSurfaceToOutputPdu {
+                surface_id, output_origin_x: 0, output_origin_y: 0,
+            }));
+            let _ = gfx.drain_output();
+            let wire = |bitmap_data| GfxPdu::WireToSurface1(WireToSurface1Pdu {
+                surface_id, codec_id, destination_rectangle: rect.clone(),
+                pixel_format: ironrdp_egfx::pdu::PixelFormat::XRgb, bitmap_data,
+            });
+            let frame_id = u32::from(surface_id);
+            feed_gfx(&mut gfx, GfxPdu::StartFrame(StartFramePdu {
+                timestamp: Timestamp { hours: 0, minutes: 0, seconds: 0, milliseconds: 0 },
+                frame_id,
+            }));
+            feed_gfx(&mut gfx, wire(bitmap_data));
+            feed_gfx(&mut gfx, GfxPdu::EndFrame(EndFramePdu { frame_id }));
+            assert!(!fail.load(Ordering::Acquire));
+            assert!(!gfx.drain_output().is_empty());
+            feed_gfx(&mut gfx, wire(vec![0xff]));
+            assert!(fail.swap(false, Ordering::AcqRel));
+            assert!(gfx.is_active());
+        }
+    }
+
+    #[test]
+    fn egfx_quality_reset_changes_wire_flags_and_waits_for_new_frames() {
+        use ironrdp_dvc::DvcProcessor as _;
+        use ironrdp_egfx::pdu::{CapabilitiesConfirmPdu, GfxPdu};
+        let mut gfx = GraphicsPipelineClient::new(Box::new(MistGfxHandler {
+            session_id: "test-reset".to_string(),
+            allow_avc: Arc::new(AtomicBool::new(false)),
+            avc_failed: Arc::new(AtomicBool::new(false)),
+        }), Some(Box::new(SurfaceDecoders::default())));
+        gfx.start(1).unwrap();
+        assert!(quality_reset_pdu(&mut gfx, false).is_none());
+        let initial = EgfxCapabilitySet::V10_6Err {
+            flags: CapabilitiesV104Flags::AVC_DISABLED | CapabilitiesV104Flags::SMALL_CACHE,
+        };
+        feed_gfx(&mut gfx, GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu::from_typed(&initial)));
+        assert!(!gfx.codec_capabilities().avc420);
+        let smooth = EgfxCapabilitySet::V10_6Err { flags: CapabilitiesV104Flags::SMALL_CACHE };
+        let Some(GfxPdu::CapabilitiesAdvertise(offer)) = quality_reset_pdu(&mut gfx, false)
+            else { panic!("expected an EGFX reset") };
+        assert_eq!(offer.0[0].parsed().unwrap().unwrap(), smooth);
+        let reset = QualityReset::new(false, None);
+        assert!(!reset.accepts_frame(&gfx));
+        assert!(quality_reset_pdu(&mut gfx, true).is_none());
+        feed_gfx(&mut gfx, GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu::from_typed(&smooth)));
+        assert!(gfx.codec_capabilities().avc420 && gfx.codec_capabilities().avc444);
+        assert!(!reset.accepts_frame(&gfx));
+        let Some(GfxPdu::CapabilitiesAdvertise(offer)) = quality_reset_pdu(&mut gfx, true)
+            else { panic!("expected a non-AVC EGFX reset") };
+        assert_eq!(offer.0[0].parsed().unwrap().unwrap(), initial);
+
+        let mut legacy = GraphicsPipelineClient::new(Box::new(MistGfxHandler {
+            session_id: "test-legacy".to_string(),
+            allow_avc: Arc::new(AtomicBool::new(false)),
+            avc_failed: Arc::new(AtomicBool::new(false)),
+        }), None);
+        legacy.start(1).unwrap();
+        feed_gfx(&mut legacy, GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu::from_typed(
+            &EgfxCapabilitySet::V8 { flags: CapabilitiesV8Flags::SMALL_CACHE },
+        )));
+        assert!(quality_reset_pdu(&mut legacy, false).is_none());
+    }
+
     #[test]
     fn egfx_handler_advertises_non_avc_capabilities_and_disconnect_ultimatum_is_classified() {
         use ironrdp_dvc::DvcProcessor as _;
         let mut gfx = GraphicsPipelineClient::new(
-            Box::new(MistGfxHandler::new("test-egfx".to_string())),
+            Box::new(MistGfxHandler {
+                session_id: "test-egfx".to_string(),
+                allow_avc: Arc::new(AtomicBool::new(false)),
+                avc_failed: Arc::new(AtomicBool::new(false)),
+            }),
             None,
         );
         let msgs = gfx.start(1).expect("EGFX start must emit CapabilitiesAdvertise");
         assert!(!msgs.is_empty());
-        assert_eq!(MistGfxHandler::advertised_capabilities().len(), 8);
+        assert_eq!(MistGfxHandler::advertised_capabilities(false).len(), 8);
 
         let (code, msg) = classify_error_text(
             "Error { context: \"decode error\", kind: Decode(Error { context: \"decode_send_data_indication\", kind: Other { description: \"received disconnect provider ultimatum\" }, source: None }), source: None }",
@@ -3873,6 +4296,28 @@ mod tests {
             false
         });
         assert!(saw_error, "expected RDP task to report TCP connect error over StreamHub");
+    }
+
+    #[test]
+    fn fastpath_wire_keeps_mixed_input_in_order_across_packets() {
+        use ironrdp_core::ReadCursor;
+        let events: Vec<_> = (0..FastPathInput::MAX_EVENTS + 2).map(|i| match i % 3 {
+            0 => FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x1e),
+            1 => FastPathInputEvent::MouseEvent(MousePdu {
+                flags: PointerFlags::MOVE,
+                number_of_wheel_rotation_units: 0,
+                x_position: i as u16,
+                y_position: 17,
+            }),
+            _ => FastPathInputEvent::KeyboardEvent(KeyboardFlags::RELEASE, 0x1e),
+        }).collect();
+        let frames: Vec<_> = encode_fastpath(&events).collect::<Result<_>>().unwrap();
+        assert_eq!(frames.len(), 2);
+        let decoded: Vec<_> = frames.iter().flat_map(|frame| {
+            use ironrdp_core::Decode as _;
+            FastPathInput::decode(&mut ReadCursor::new(frame)).unwrap().input_events().to_vec()
+        }).collect();
+        assert_eq!(decoded, events);
     }
 
     #[test]

@@ -962,6 +962,11 @@ fn rdp_release_modifiers(state: State<'_, AppState>, session_id: String) {
 }
 
 #[tauri::command]
+async fn rdp_set_quality(state: State<'_, AppState>, session_id: String, lossless: bool) -> Result<bool, String> {
+    Ok(state.rdp.set_quality(&session_id, lossless).await)
+}
+
+#[tauri::command]
 fn rdp_resize(state: State<'_, AppState>, session_id: String, width: u16, height: u16, scale: Option<u32>) {
     state.rdp.resize(&session_id, width, height, scale.unwrap_or(100));
 }
@@ -1502,6 +1507,7 @@ fn main() {
             rdp_remote_action,
             rdp_release_modifiers,
             rdp_resize,
+            rdp_set_quality,
             set_active_rdp_tab,
             set_canvas_focused,
             set_keyboard_hook,

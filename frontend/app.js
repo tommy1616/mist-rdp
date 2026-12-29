@@ -221,18 +221,39 @@ async function toggleActiveLosslessMode() {
   sess.losslessQuality = !sess.losslessQuality;
   syncLosslessToggleUi(sess);
 
-  // Persist as default preference in vault settings
-  const owner = getVault(sess.params.vault_id || LOCAL_VAULT);
-  if (owner?.data) {
-    try {
-      const next = { ...owner.data.settings, lossless_quality: sess.losslessQuality };
-      const data = await invoke('vault_update_settings', { ...vaultArgs(owner.id), settings: next });
-      applyVaultData(data,owner.id);
-    } catch (_) {}
-  }
+  if (sess.qualitySwitchRunning) return;
+  sess.qualitySwitchRunning = true;
+  try {
+    let requested;
+    do {
+      requested = sess.losslessQuality;
+      let changedInPlace = false;
+      try {
+        changedInPlace = await invoke('rdp_set_quality', { sessionId: sess.id, lossless: requested });
+      } catch (_) {}
+      if (state.sessions.get(sess.id) !== sess) return;
+      if (sess.losslessQuality !== requested) continue;
 
-  notify(sess.losslessQuality ? tr('losslessOn') : tr('lossyOn'));
-  await reconnectSessionInPlace(sess);
+      if (changedInPlace) {
+        notify(requested ? tr('losslessOn') : tr('lossyOn'));
+      } else {
+        notify(tr('rdpQualityReconnect'));
+        await reconnectSessionInPlace(sess);
+      }
+      if (sess.losslessQuality !== requested || state.sessions.get(sess.id) !== sess) continue;
+
+      const owner = getVault(sess.params.vault_id || LOCAL_VAULT);
+      if (owner?.data) {
+        try {
+          const next = { ...owner.data.settings, lossless_quality: requested };
+          const data = await invoke('vault_update_settings', { ...vaultArgs(owner.id), settings: next });
+          applyVaultData(data, owner.id);
+        } catch (_) {}
+      }
+    } while (state.sessions.get(sess.id) === sess && sess.losslessQuality !== requested);
+  } finally {
+    sess.qualitySwitchRunning = false;
+  }
 }
 
 function toggleActiveAudio() {
@@ -424,7 +445,10 @@ async function bootstrap() {
     }
   });
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) releaseActiveSessionModifiers();
+    if (document.hidden) {
+      releaseActiveSessionModifiers();
+      presentHiddenRdpFrames();
+    }
   });
 
   if (!invoke) return;
@@ -631,21 +655,32 @@ function connectStreamWs() {
   state.ws = ws;
 
   ws.onmessage = (ev) => {
+    if (state.ws !== ws) return;
     const buf = ev.data;
     if (!(buf instanceof ArrayBuffer) || buf.byteLength < 1) return;
     const view = new DataView(buf);
     const kind = view.getUint8(0);
 
-    if (kind === 0x01 || kind === 0x02) {
+    if (kind === 0x02) {
+      if (buf.byteLength < 13) return;
       const sidLen = view.getUint16(1, true);
+      if (buf.byteLength < 13 + sidLen) return;
       const sidBytes = new Uint8Array(buf, 3, sidLen);
       const sid = wsTextDecoder.decode(sidBytes);
       let off = 3 + sidLen;
       const fbW = view.getUint16(off, true); off += 2;
       const fbH = view.getUint16(off, true); off += 2;
 
+      const rectCount = view.getUint16(off, true); off += 2;
+      const ack = new Uint8Array(buf, off, 4); off += 4;
+      const acknowledge = () => {
+        if (state.ws === ws) sendInputFrame(0x13, sid, ack);
+      };
       const sess = state.sessions.get(sid);
-      if (!sess) return;
+      if (!sess) {
+        acknowledge();
+        return;
+      }
       if (sess.backCanvas.width !== fbW || sess.backCanvas.height !== fbH) {
         sess.backCanvas.width = fbW;
         sess.backCanvas.height = fbH;
@@ -655,9 +690,6 @@ function connectStreamWs() {
         sess.fbH = fbH;
         markDirtyRect(sess, 0, 0, fbW, fbH);
       }
-
-      const rectCount = kind === 0x02 ? view.getUint16(off, true) : 1;
-      if (kind === 0x02) off += 2;
 
       let updated = false;
       for (let i = 0; i < rectCount; i++) {
@@ -677,7 +709,10 @@ function connectStreamWs() {
         off += expected;
       }
       if (updated) {
+        sess.acknowledgeFrame = acknowledge;
         schedulePresent(sess);
+      } else {
+        acknowledge();
       }
     } else if (kind === 0x03) {
       const jsonBytes = new Uint8Array(buf, 1);
@@ -722,24 +757,42 @@ function connectStreamWs() {
   };
 
   ws.onclose = () => {
-    setTimeout(connectStreamWs, 1000);
+    setTimeout(() => {
+      if (state.ws === ws) connectStreamWs();
+    }, 1000);
   };
 }
 
 function schedulePresent(sess) {
   if (!sess.dirty || sess.presentRaf) return;
-  sess.presentRaf = requestAnimationFrame(() => {
-    sess.presentRaf = 0;
-    if (!sess.dirty) return;
-    const x = sess.dirtyMinX;
-    const y = sess.dirtyMinY;
-    const w = sess.dirtyMaxX - x;
-    const h = sess.dirtyMaxY - y;
-    sess.dirty = false;
-    if (w > 0 && h > 0) {
-      sess.ctx.drawImage(sess.backCanvas, x, y, w, h, x, y, w, h);
-    }
-  });
+  if (document.hidden) {
+    presentSession(sess);
+  } else {
+    sess.presentRaf = requestAnimationFrame(() => presentSession(sess));
+  }
+}
+
+function presentHiddenRdpFrames() {
+  for (const sess of state.sessions.values()) {
+    if (sess.presentRaf) cancelAnimationFrame(sess.presentRaf);
+    presentSession(sess);
+  }
+}
+
+function presentSession(sess) {
+  sess.presentRaf = 0;
+  if (!sess.dirty) return;
+  const x = sess.dirtyMinX;
+  const y = sess.dirtyMinY;
+  const w = sess.dirtyMaxX - x;
+  const h = sess.dirtyMaxY - y;
+  sess.dirty = false;
+  if (w > 0 && h > 0) {
+    sess.ctx.drawImage(sess.backCanvas, x, y, w, h, x, y, w, h);
+  }
+  const acknowledge = sess.acknowledgeFrame;
+  sess.acknowledgeFrame = null;
+  acknowledge?.();
 }
 
 function handleSessionStatus(payload) {
