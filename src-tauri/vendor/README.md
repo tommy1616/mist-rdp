@@ -14,3 +14,5 @@ upstream IronRDP sets the flag itself.
 
 Copy of the crates.io release. The client selects and releases AVC decoder
 contexts per surface, and reports failed AVC updates so MistRDP can fall back.
+The reset API permits changing codec flags while retaining the negotiated
+protocol version, including the alternate V10.6 wire value.

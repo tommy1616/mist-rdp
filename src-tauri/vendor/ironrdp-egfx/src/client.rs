@@ -571,11 +571,22 @@ impl GraphicsPipelineClient {
     /// [MS-RDPEGFX 2.2.2.13]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/0241e258-77ef-4a58-b426-5039ed6296ce
     #[must_use]
     pub fn request_protocol_reset(&mut self) -> Option<GfxPdu> {
+        self.request_protocol_reset_with_capabilities(self.negotiated_caps.as_ref()?.clone())
+    }
+
+    /// Reset the channel with changed capability flags for the already negotiated version.
+    #[must_use]
+    pub fn request_protocol_reset_with_capabilities(&mut self, mut caps: CapabilitySet) -> Option<GfxPdu> {
         if !self.is_active() {
             return None;
         }
-        let caps = self.negotiated_caps.as_ref()?;
-        if !matches!(
+        let negotiated = self.negotiated_caps.as_ref()?;
+        if matches!(negotiated, CapabilitySet::V10_6Err { .. })
+            && let CapabilitySet::V10_6 { flags } = caps
+        {
+            caps = CapabilitySet::V10_6Err { flags };
+        }
+        if negotiated.version() != caps.version() || !matches!(
             caps,
             CapabilitySet::V10_3 { .. }
                 | CapabilitySet::V10_4 { .. }
@@ -586,7 +597,13 @@ impl GraphicsPipelineClient {
         ) {
             return None;
         }
-        let pdu = GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(core::slice::from_ref(caps)));
+        let codecs = CodecCapabilities::from_capability_set(&caps);
+        if (codecs.avc420 && self.h264_decoder.is_none())
+            || (codecs.avc444 && !self.h264_decoder.as_ref().is_some_and(|d| d.supports_yuv420()))
+        {
+            return None;
+        }
+        let pdu = GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(&[caps]));
         self.state = ClientState::Resetting;
         self.surfaces.clear();
         // The compositor reset below drops their budget charge with everything else.

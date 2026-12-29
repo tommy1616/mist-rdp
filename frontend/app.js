@@ -221,18 +221,39 @@ async function toggleActiveLosslessMode() {
   sess.losslessQuality = !sess.losslessQuality;
   syncLosslessToggleUi(sess);
 
-  // Persist as default preference in vault settings
-  const owner = getVault(sess.params.vault_id || LOCAL_VAULT);
-  if (owner?.data) {
-    try {
-      const next = { ...owner.data.settings, lossless_quality: sess.losslessQuality };
-      const data = await invoke('vault_update_settings', { ...vaultArgs(owner.id), settings: next });
-      applyVaultData(data,owner.id);
-    } catch (_) {}
-  }
+  if (sess.qualitySwitchRunning) return;
+  sess.qualitySwitchRunning = true;
+  try {
+    let requested;
+    do {
+      requested = sess.losslessQuality;
+      let changedInPlace = false;
+      try {
+        changedInPlace = await invoke('rdp_set_quality', { sessionId: sess.id, lossless: requested });
+      } catch (_) {}
+      if (state.sessions.get(sess.id) !== sess) return;
+      if (sess.losslessQuality !== requested) continue;
 
-  notify(sess.losslessQuality ? tr('losslessOn') : tr('lossyOn'));
-  await reconnectSessionInPlace(sess);
+      if (changedInPlace) {
+        notify(requested ? tr('losslessOn') : tr('lossyOn'));
+      } else {
+        notify(tr('rdpQualityReconnect'));
+        await reconnectSessionInPlace(sess);
+      }
+      if (sess.losslessQuality !== requested || state.sessions.get(sess.id) !== sess) continue;
+
+      const owner = getVault(sess.params.vault_id || LOCAL_VAULT);
+      if (owner?.data) {
+        try {
+          const next = { ...owner.data.settings, lossless_quality: requested };
+          const data = await invoke('vault_update_settings', { ...vaultArgs(owner.id), settings: next });
+          applyVaultData(data, owner.id);
+        } catch (_) {}
+      }
+    } while (state.sessions.get(sess.id) === sess && sess.losslessQuality !== requested);
+  } finally {
+    sess.qualitySwitchRunning = false;
+  }
 }
 
 function toggleActiveAudio() {
