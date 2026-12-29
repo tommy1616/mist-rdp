@@ -66,6 +66,14 @@ test('RDP frame acknowledgement follows presentation even when the document is h
   socket.onmessage({ data: packet(3) });
   assert.equal(frames, 3);
   assert.deepEqual(calls[2], [0x13, 1, 0, 115, 3, 0, 0, 0]);
+
+  // Two frames may arrive before one paint; the newest acknowledgement covers both.
+  document.hidden = false;
+  socket.onmessage({ data: packet(4) });
+  socket.onmessage({ data: packet(5) });
+  paint();
+  assert.equal(frames, 4);
+  assert.deepEqual(calls.slice(3), [[0x13, 1, 0, 115, 5, 0, 0, 0]]);
 });
 
 test('rapid quality toggles serialize negotiation and skip a superseded reconnect', async () => {

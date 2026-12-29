@@ -89,7 +89,7 @@ window.I18N['en'] = {
   "lockVault": "Lock vault",
   "lockedShort": "Locked",
   "lockedState": "Locked",
-  "lossless32BitQuality": "Lossless 32-bit quality; click to switch to RemoteFX low-bandwidth mode",
+  "lossless32BitQuality": "Lossless 32-bit quality; click to switch to smooth mode",
   "losslessOn": "Switched to lossless quality",
   "losslessQuality": "Lossless quality",
   "lossyOn": "Switched to smooth mode",

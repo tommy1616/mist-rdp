@@ -2598,6 +2598,9 @@ async fn run_session(
     let mut current_quality = Some(params.lossless_quality);
     let mut quality_reset: Option<QualityReset> = None;
     let mut queued_quality: Option<(bool, oneshot::Sender<bool>)> = None;
+    // The host confirmed an in-place reset but never rebuilt its surfaces. The UI has been told
+    // to reconnect, so stray graphics errors must not end this session with an error first.
+    let mut reset_abandoned = false;
     'outer: loop {
         if quality_reset.is_none() && let Some((lossless, reply)) = queued_quality.take() {
             if current_quality == Some(lossless) {
@@ -2879,6 +2882,7 @@ async fn run_session(
                 if reset.recovery {
                     return Err(anyhow!("{NO_GRAPHICS_MARK} non-AVC reset produced no graphics"));
                 }
+                reset_abandoned = true;
             }
             _ = frame_flush_tick.tick(), if !is_auto && current_quality.is_some() && framebuffer_ready => {
                 let area = dirty_batch.total_area();
@@ -2941,6 +2945,9 @@ async fn run_session(
                             if reset.recovery {
                                 return Err(anyhow!("{NO_GRAPHICS_MARK} non-AVC reset failed"));
                             }
+                            reset_abandoned = true;
+                        }
+                        if reset_abandoned {
                             continue 'outer;
                         }
                         return Err(error).context("RDP PDU processing failed");
@@ -3660,6 +3667,9 @@ mod tests {
             let initial = socket.next().await.unwrap().unwrap().into_data();
             assert_eq!(&initial[18..22], &[16, 0, 16, 0]);
 
+            batch.push(0, 0, 0, 0);
+            assert!(batch.flush(&hub, "s", &image));
+            socket.next().await.unwrap().unwrap();
             batch.push(2, 3, 5, 3);
             assert!(!batch.flush(&hub, "s", &image));
             batch.push(2, 4, 5, 4);

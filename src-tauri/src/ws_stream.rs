@@ -2,7 +2,7 @@ use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use rand::RngCore;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -38,7 +38,8 @@ struct DisplayPeer {
     frames: mpsc::UnboundedSender<Bytes>,
     _stop: oneshot::Sender<()>,
     next_frame: u32,
-    pending: HashMap<String, (u32, Instant)>,
+    /// Frames sent but not yet presented, oldest first.
+    pending: HashMap<String, VecDeque<(u32, Instant)>>,
 }
 
 impl DisplayPeer {
@@ -47,12 +48,17 @@ impl DisplayPeer {
         let end = 3 + usize::from(u16::from_le_bytes([len[0], len[1]]));
         let Some(sid) = bytes.get(3..end).and_then(|s| std::str::from_utf8(s).ok()) else { return };
         let Some(id) = bytes.get(end..).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes) else { return };
-        if self.pending.get(sid).is_some_and(|(pending, _)| *pending == id) {
-            self.pending.remove(sid);
+        // The UI presents the newest frame it has, so one acknowledgement covers older ones too.
+        if let Some(pending) = self.pending.get_mut(sid) {
+            if let Some(at) = pending.iter().position(|(sent, _)| *sent == id) {
+                pending.drain(..=at);
+            }
         }
     }
 }
 
+/// One frame being drawn and one ready behind it: full frame rate without a growing queue.
+const MAX_IN_FLIGHT: usize = 2;
 const ACK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Receives raw input frames sent by the WebView over the same ordered loopback socket.
@@ -240,7 +246,7 @@ impl StreamHub {
     pub fn display_ready(&self, session_id: &str) -> Option<u64> {
         let mut display = self.display.lock().unwrap();
         let peer = display.as_ref()?;
-        match peer.pending.get(session_id) {
+        match peer.pending.get(session_id).and_then(|p| p.front().map(|(_, sent)| (p.len(), sent))) {
             None => Some(peer.id),
             Some((_, sent)) if sent.elapsed() >= ACK_TIMEOUT => {
                 // Drop the loopback connection so queued bytes from a stuck consumer
@@ -248,7 +254,7 @@ impl StreamHub {
                 *display = None;
                 None
             }
-            Some(_) => None,
+            Some((queued, _)) => (queued < MAX_IN_FLIGHT).then_some(peer.id),
         }
     }
 
@@ -295,7 +301,7 @@ impl StreamHub {
         let Some(peer) = display.as_mut().filter(|peer| peer.id == peer_id) else {
             return false;
         };
-        if peer.pending.contains_key(session_id) {
+        if peer.pending.get(session_id).is_some_and(|p| p.len() >= MAX_IN_FLIGHT) {
             return false;
         }
         let frame_id = peer.next_frame;
@@ -304,7 +310,7 @@ impl StreamHub {
         if peer.frames.send(buf.into()).is_err() {
             return false;
         }
-        peer.pending.insert(session_id.to_owned(), (frame_id, Instant::now()));
+        peer.pending.entry(session_id.to_owned()).or_default().push_back((frame_id, Instant::now()));
         true
     }
 
@@ -385,23 +391,28 @@ mod tests {
         let rects = [(0, 0, 0, 0)];
         let pixels = [1, 2, 3, 4];
         assert!(hub.send_rgba_batch(1, "s", (1, 1), &rects, &pixels));
+        assert_eq!(hub.display_ready("s"), Some(1));
+        assert!(hub.send_rgba_batch(1, "s", (1, 1), &rects, &pixels));
+        assert_eq!(hub.display_ready("s"), None);
         assert!(!hub.send_rgba_batch(1, "s", (1, 1), &rects, &pixels));
         assert_eq!(hub.display_ready("other"), Some(1));
         let packet = rx.try_recv().unwrap();
         assert_eq!(&packet[10..14], &[0; 4]);
         assert_eq!(&packet[22..], &pixels);
+        assert_eq!(&rx.try_recv().unwrap()[10..14], &[1, 0, 0, 0]);
         assert!(rx.try_recv().is_err());
 
         {
             let mut display = hub.display.lock().unwrap();
             let peer = display.as_mut().unwrap();
+            peer.acknowledge(&[0x13, 1, 0, b's', 9, 0, 0, 0]);
+            assert_eq!(peer.pending["s"].len(), 2);
             peer.acknowledge(&[0x13, 1, 0, b's', 1, 0, 0, 0]);
-            assert!(peer.pending.contains_key("s"));
-            peer.acknowledge(&[0x13, 1, 0, b's', 0, 0, 0, 0]);
+            assert!(peer.pending["s"].is_empty());
         }
         assert_eq!(hub.display_ready("s"), Some(1));
         assert!(hub.send_rgba_batch(1, "s", (1, 1), &rects, &[5; 4]));
-        hub.display.lock().unwrap().as_mut().unwrap().pending.get_mut("s").unwrap().1 =
+        hub.display.lock().unwrap().as_mut().unwrap().pending.get_mut("s").unwrap()[0].1 =
             Instant::now() - ACK_TIMEOUT;
         assert_eq!(hub.display_ready("s"), None);
         assert!(replaced.await.is_err());

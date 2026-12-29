@@ -89,7 +89,7 @@ window.I18N['zh-TW'] = {
   "lockVault": "鎖定保管庫",
   "lockedShort": "鎖定",
   "lockedState": "已鎖定",
-  "lossless32BitQuality": "無損 32-bit 清晰畫質，點擊切換為 RemoteFX 省頻寬模式",
+  "lossless32BitQuality": "無損 32-bit 清晰畫質，點擊切換為流暢模式",
   "losslessOn": "已切換為無損畫質",
   "losslessQuality": "無損畫質",
   "lossyOn": "已切換為流暢模式",
