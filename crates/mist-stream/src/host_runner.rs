@@ -290,6 +290,11 @@ impl SoftwarePipeline {
         let bs = self.encoder.encode(&self.yuv).map_err(|e| anyhow::anyhow!("openh264 encode: {e:?}"))?;
         Ok(bs.to_vec())
     }
+
+    fn encode_packet(&mut self, n: u64, t_cap: u64, key: bool) -> Result<Option<Vec<u8>>> {
+        let data = self.encode(key)?;
+        Ok((!data.is_empty()).then(|| pack(n, t_cap, now_us(), key, &data)))
+    }
 }
 
 fn read_texture(
@@ -369,81 +374,108 @@ impl CpuSynthetic {
     }
 }
 
-enum AuxReq {
-    Encode { n: u64, force_key: bool },
-    Reconfigure { kbps: u32, fps: u32, vbv_frames: f32 },
+/// `(quality generation, packet)` for the sender task. A reserved slot travels with each frame,
+/// so frames inside the encoder count against the same limit as frames waiting to be sent.
+type PacketSlot = tokio::sync::mpsc::OwnedPermit<(u64, Vec<u8>)>;
+
+/// One frame inside NVENC, on its way to the sender.
+struct EncodeJob {
+    n: u64,
+    t_cap: u64,
+    key: bool,
+    quality_gen: u64,
+    main: Pending,
+    aux: Option<Pending>,
+    slot: PacketSlot,
 }
 
-struct AuxEncWorker {
-    req_tx: Option<std::sync::mpsc::SyncSender<AuxReq>>,
-    res_rx: std::sync::mpsc::Receiver<Result<Vec<u8>>>,
-    join: Option<std::thread::JoinHandle<()>>,
-}
-
-impl AuxEncWorker {
-    fn spawn(mut enc: Encoder, reg: Registered) -> Result<Self> {
-        let (req_tx, req_rx) = std::sync::mpsc::sync_channel::<AuxReq>(1);
-        let (res_tx, res_rx) = std::sync::mpsc::sync_channel::<Result<Vec<u8>>>(1);
-        let join = std::thread::Builder::new()
-            .name("mist-aux-nvenc".into())
-            .spawn(move || {
-                while let Ok(req) = req_rx.recv() {
-                    let out = match req {
-                        AuxReq::Encode { n, force_key } => {
-                            enc.encode(&reg, n, force_key).map(|(bs, _)| bs)
-                        }
-                        AuxReq::Reconfigure { kbps, fps, vbv_frames } => {
-                            enc.reconfigure(kbps, fps, vbv_frames).map(|()| Vec::new())
-                        }
-                    };
-                    if res_tx.send(out).is_err() {
-                        break;
-                    }
-                }
-            })?;
-        Ok(Self {
-            req_tx: Some(req_tx),
-            res_rx,
-            join: Some(join),
-        })
-    }
-
-    fn reconfigure(&self, kbps: u32, fps: u32, vbv_frames: f32) -> Result<()> {
-        if let Some(ref tx) = self.req_tx {
-            tx.send(AuxReq::Reconfigure { kbps, fps, vbv_frames })
-                .map_err(|_| anyhow::anyhow!("aux nvenc worker gone"))?;
-            self.res_rx
-                .recv()
-                .map_err(|_| anyhow::anyhow!("aux nvenc worker stopped"))??;
-        }
+impl EncodeJob {
+    fn finish(self) -> Result<()> {
+        let main = self.main.collect();
+        let aux = self.aux.map(Pending::collect).transpose();
+        let (main, aux) = (main?, aux?);
+        let packet = match aux {
+            Some(aux) => pack_avc444(self.n, self.t_cap, now_us(), self.key, &main, &aux),
+            None => pack(self.n, self.t_cap, now_us(), self.key, &main),
+        };
+        self.slot.send((self.quality_gen, packet));
         Ok(())
     }
 }
 
-impl Drop for AuxEncWorker {
+/// Waits for bitstreams on its own thread so capture can already prepare the next frame.
+struct Collector {
+    jobs: Option<std::sync::mpsc::Sender<EncodeJob>>,
+    done: std::sync::mpsc::Receiver<Result<()>>,
+    in_flight: usize,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Collector {
+    fn spawn() -> Result<Self> {
+        let (jobs, job_rx) = std::sync::mpsc::channel::<EncodeJob>();
+        let (done_tx, done) = std::sync::mpsc::channel();
+        let join = std::thread::Builder::new()
+            .name("mist-nvenc-collect".into())
+            .spawn(move || {
+                for job in job_rx {
+                    if done_tx.send(job.finish()).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self { jobs: Some(jobs), done, in_flight: 0, join: Some(join) })
+    }
+
+    /// Wait until at most `limit` frames are still being encoded, reporting any that failed.
+    fn wait_for(&mut self, limit: usize) -> Result<()> {
+        while self.in_flight > limit {
+            let done = self.done.recv().context("NVENC collector stopped")?;
+            self.in_flight -= 1;
+            done?;
+        }
+        Ok(())
+    }
+
+    fn push(&mut self, job: EncodeJob) -> Result<()> {
+        self.jobs
+            .as_ref()
+            .and_then(|jobs| jobs.send(job).ok())
+            .context("NVENC collector stopped")?;
+        self.in_flight += 1;
+        Ok(())
+    }
+}
+
+impl Drop for Collector {
     fn drop(&mut self) {
-        self.req_tx.take();
-        if let Some(j) = self.join.take() {
-            let _ = j.join();
+        self.jobs.take();
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
         }
     }
 }
 
-enum NvencBackend {
+enum NvencMode {
     Avc444 {
-        in_tex: ID3D11Texture2D,
         in_srv: ID3D11ShaderResourceView,
-        splitter: Avc444Splitter,
+        slots: Vec<(Avc444Splitter, Registered, Registered)>,
         enc_main: Encoder,
-        reg_main: Registered,
-        aux_worker: AuxEncWorker,
+        enc_aux: Encoder,
         active_444: bool,
     },
     Yuv420 {
-        in_tex: ID3D11Texture2D,
+        slots: Vec<(ID3D11Texture2D, Registered)>,
         enc: Encoder,
-        reg: Registered,
     },
+}
+
+struct NvencBackend {
+    // Dropped first: it must finish with the encoders' output before they go away.
+    collector: Collector,
+    in_tex: ID3D11Texture2D,
+    mode: NvencMode,
+    next_slot: usize,
 }
 
 impl NvencBackend {
@@ -458,10 +490,10 @@ impl NvencBackend {
     ) -> Result<(Self, &'static str)> {
         let _ = enable_d3d11_multithread(device);
         let in_tex = create_bgra_texture(device, w, h)?;
+        let collector = Collector::spawn()?;
         if prefer_444 && (w & 1) == 0 && (h & 1) == 0 {
-            let try_444 = (|| -> Result<Self> {
+            let try_444 = (|| -> Result<NvencMode> {
                 let in_srv = Avc444Splitter::create_src_srv(device, &in_tex)?;
-                let splitter = Avc444Splitter::new(device, w, h)?;
                 let aux_kbps = (kbps / 2).max(4000);
                 let mut main_st = Settings::low_latency_nv12(Codec::H264, w, h, kbps, fps);
                 main_st.vbv_frames = vbv_frames;
@@ -469,21 +501,23 @@ impl NvencBackend {
                 aux_st.vbv_frames = vbv_frames;
                 let enc_main = Encoder::new(device, main_st)?;
                 let enc_aux = Encoder::new(device, aux_st)?;
-                let reg_main = enc_main.register_nv12(&splitter.main_nv12)?;
-                let reg_aux = enc_aux.register_nv12(&splitter.aux_nv12)?;
-                let aux_worker = AuxEncWorker::spawn(enc_aux, reg_aux)?;
-                Ok(Self::Avc444 {
-                    in_tex: in_tex.clone(),
-                    in_srv,
-                    splitter,
-                    enc_main,
-                    reg_main,
-                    aux_worker,
-                    active_444: true,
-                })
+                let slots = (0..IN_FLIGHT)
+                    .map(|_| {
+                        let splitter = Avc444Splitter::new(device, w, h)?;
+                        let main = enc_main.register_nv12(&splitter.main_nv12)?;
+                        let aux = enc_aux.register_nv12(&splitter.aux_nv12)?;
+                        Ok((splitter, main, aux))
+                    })
+                    .collect::<Result<_>>()?;
+                Ok(NvencMode::Avc444 { in_srv, slots, enc_main, enc_aux, active_444: true })
             })();
             match try_444 {
-                Ok(b) => return Ok((b, "AVC444v2 4:4:4 Parallel-NVENC P4 VBR BT.709")),
+                Ok(mode) => {
+                    return Ok((
+                        Self { collector, in_tex, mode, next_slot: 0 },
+                        "AVC444v2 4:4:4 Parallel-NVENC P4 VBR BT.709",
+                    ));
+                }
                 Err(e) => herr!("AVC444 init failed ({e}), falling back to 4:2:0 NVENC"),
             }
         }
@@ -492,8 +526,15 @@ impl NvencBackend {
         st.fps = fps;
         st.vbv_frames = vbv_frames;
         let enc = Encoder::new(device, st)?;
-        let reg = enc.register(&in_tex)?;
-        Ok((Self::Yuv420 { in_tex, enc, reg }, "H.264 4:2:0 P4 VBR BT.709"))
+        let slots = (0..IN_FLIGHT)
+            .map(|_| {
+                let tex = create_bgra_texture(device, w, h)?;
+                let reg = enc.register(&tex)?;
+                Ok((tex, reg))
+            })
+            .collect::<Result<_>>()?;
+        let mode = NvencMode::Yuv420 { slots, enc };
+        Ok((Self { collector, in_tex, mode, next_slot: 0 }, "H.264 4:2:0 P4 VBR BT.709"))
     }
 
     /// Switch quality preset in-place (< 1 ms) without tearing down DXGI capture or D3D11 resources.
@@ -507,87 +548,66 @@ impl NvencBackend {
         vbv_frames: f32,
         want_444: bool,
     ) -> Result<&'static str> {
-        match self {
-            Self::Avc444 {
-                enc_main,
-                aux_worker,
-                active_444,
-                ..
-            } => {
+        self.collector.wait_for(0)?;
+        match &mut self.mode {
+            NvencMode::Avc444 { enc_main, enc_aux, active_444, .. } => {
                 enc_main.reconfigure(kbps, fps, vbv_frames)?;
                 if want_444 {
-                    let aux_kbps = (kbps / 2).max(4000);
-                    aux_worker.reconfigure(aux_kbps, fps, vbv_frames)?;
-                    *active_444 = true;
-                    Ok("AVC444v2 4:4:4 Parallel-NVENC (live)")
-                } else {
-                    *active_444 = false;
-                    Ok("H.264 4:2:0 Main-NVENC (live)")
+                    enc_aux.reconfigure((kbps / 2).max(4000), fps, vbv_frames)?;
                 }
+                *active_444 = want_444;
+                Ok(if want_444 {
+                    "AVC444v2 4:4:4 Parallel-NVENC (live)"
+                } else {
+                    "H.264 4:2:0 Main-NVENC (live)"
+                })
             }
-            Self::Yuv420 { enc, .. } => {
-                if !want_444 {
-                    enc.reconfigure(kbps, fps, vbv_frames)?;
-                    Ok("H.264 4:2:0 NVENC (live)")
-                } else {
-                    let (next, label) = Self::try_new(device, w, h, kbps, fps, vbv_frames, true)?;
-                    *self = next;
-                    Ok(label)
-                }
+            NvencMode::Yuv420 { enc, .. } if !want_444 => {
+                enc.reconfigure(kbps, fps, vbv_frames)?;
+                Ok("H.264 4:2:0 NVENC (live)")
+            }
+            NvencMode::Yuv420 { .. } => {
+                let (next, label) = Self::try_new(device, w, h, kbps, fps, vbv_frames, true)?;
+                *self = next;
+                Ok(label)
             }
         }
     }
 
+    /// Where the captured picture goes. It can be overwritten freely between `submit` calls.
     fn input_texture(&self) -> &ID3D11Texture2D {
-        match self {
-            Self::Avc444 { in_tex, .. } | Self::Yuv420 { in_tex, .. } => in_tex,
-        }
+        &self.in_tex
     }
 
-    fn encode_packet(
+    /// Start encoding the input texture. The packet reaches the sender once NVENC finishes it.
+    fn submit(
         &mut self,
         ctx: &ID3D11DeviceContext,
         n: u64,
         t_cap: u64,
-        force_key: bool,
-    ) -> Result<Vec<u8>> {
-        match self {
-            Self::Avc444 {
-                in_srv,
-                splitter,
-                enc_main,
-                reg_main,
-                aux_worker,
-                active_444,
-                ..
-            } => {
+        key: bool,
+        quality_gen: u64,
+        slot: PacketSlot,
+    ) -> Result<()> {
+        self.collector.wait_for(IN_FLIGHT - 1)?;
+        let i = self.next_slot;
+        let (main, aux) = match &mut self.mode {
+            NvencMode::Avc444 { in_srv, slots, enc_main, enc_aux, active_444 } => {
+                let (splitter, reg_main, reg_aux) = &slots[i];
                 splitter.split(ctx, in_srv);
-                unsafe {
-                    ctx.Flush();
-                }
-                if *active_444 {
-                    if let Some(ref tx) = aux_worker.req_tx {
-                        tx.send(AuxReq::Encode { n, force_key })
-                            .map_err(|_| anyhow::anyhow!("aux nvenc worker gone"))?;
-                    }
-                    let main_res = enc_main.encode(reg_main, n, force_key);
-                    let aux_res = aux_worker
-                        .res_rx
-                        .recv()
-                        .map_err(|_| anyhow::anyhow!("aux nvenc worker stopped"))?;
-                    let (bs_main, _) = main_res?;
-                    let bs_aux = aux_res?;
-                    Ok(pack_avc444(n, t_cap, now_us(), force_key, &bs_main, &bs_aux))
-                } else {
-                    let (bs_main, _) = enc_main.encode(reg_main, n, force_key)?;
-                    Ok(pack(n, t_cap, now_us(), force_key, &bs_main))
-                }
+                unsafe { ctx.Flush() };
+                let main = enc_main.submit(reg_main, n, key)?;
+                let aux = active_444.then(|| enc_aux.submit(reg_aux, n, key)).transpose()?;
+                (main, aux)
             }
-            Self::Yuv420 { enc, reg, .. } => {
-                let (d, _) = enc.encode(reg, n, force_key)?;
-                Ok(pack(n, t_cap, now_us(), force_key, &d))
+            NvencMode::Yuv420 { slots, enc } => {
+                let (tex, reg) = &slots[i];
+                unsafe { ctx.CopyResource(tex, &self.in_tex) };
+                (enc.submit(reg, n, key)?, None)
             }
-        }
+        };
+        self.next_slot = (i + 1) % IN_FLIGHT;
+        self.collector.push(EncodeJob { n, t_cap, key, quality_gen, main, aux, slot })
     }
 }
 
@@ -746,15 +766,17 @@ impl NvencPipeline {
             .reconfigure_quality(dev, w, h, kbps, fps, vbv_frames, want_444)
     }
 
-    fn encode_packet(
+    fn submit(
         &mut self,
         cap_ctx: &ID3D11DeviceContext,
         n: u64,
         t_cap: u64,
         force_key: bool,
-    ) -> Result<Vec<u8>> {
+        quality_gen: u64,
+        slot: PacketSlot,
+    ) -> Result<()> {
         let ctx = self.bridge.as_ref().map(|b| &b.enc_ctx).unwrap_or(cap_ctx);
-        self.backend.encode_packet(ctx, n, t_cap, force_key)
+        self.backend.submit(ctx, n, t_cap, force_key, quality_gen, slot)
     }
 }
 
@@ -945,15 +967,28 @@ impl CaptureEncoder {
         }
     }
 
-    fn encode_packet(&mut self, ctx: &ID3D11DeviceContext, n: u64, t_cap: u64, key: bool) -> Result<Option<Vec<u8>>> {
-        match self {
-            Self::Nvenc(encoder) => encoder.encode_packet(ctx, n, t_cap, key).map(Some),
-            Self::Intel(encoder) => encoder.encode_packet(n, t_cap, key).map(Some),
-            Self::Cpu { sw, .. } => {
-                let data = sw.encode(key)?;
-                Ok((!data.is_empty()).then(|| pack(n, t_cap, now_us(), key, &data)))
+    /// Encode the uploaded picture for `slot`. Returns false if the encoder skipped it.
+    fn encode(
+        &mut self,
+        ctx: &ID3D11DeviceContext,
+        n: u64,
+        t_cap: u64,
+        key: bool,
+        quality_gen: u64,
+        slot: PacketSlot,
+    ) -> Result<bool> {
+        let packet = match self {
+            Self::Nvenc(encoder) => {
+                return encoder.submit(ctx, n, t_cap, key, quality_gen, slot).map(|()| true);
             }
-        }
+            Self::Intel(encoder) => encoder.encode_packet(n, t_cap, key)?,
+            Self::Cpu { sw, .. } => match sw.encode_packet(n, t_cap, key)? {
+                Some(packet) => packet,
+                None => return Ok(false),
+            },
+        };
+        slot.send((quality_gen, packet));
+        Ok(true)
     }
 
     fn hardware_failed(&self, lut: (u32, i32), failures: &mut FailedHardware, error: anyhow::Error) -> Result<()> {
@@ -1027,8 +1062,17 @@ impl GdiEncoder {
         Ok(Self::Cpu(SoftwarePipeline::new(source, size, kbps, fps)?))
     }
 
-    fn encode_packet(&mut self, gdi: &GdiCapture, n: u64, t_cap: u64, key: bool) -> Result<Option<Vec<u8>>> {
-        match self {
+    /// Encode the captured picture for `slot`. Returns false if the encoder skipped it.
+    fn encode(
+        &mut self,
+        gdi: &GdiCapture,
+        n: u64,
+        t_cap: u64,
+        key: bool,
+        quality_gen: u64,
+        slot: PacketSlot,
+    ) -> Result<bool> {
+        let packet = match self {
             Self::Nvenc { ctx, encoder, scaler, size, .. } => {
                 if let Some(scaler) = scaler {
                     scaler.copy(gdi.bgra_bytes(), gdi.width as usize * 4);
@@ -1039,18 +1083,22 @@ impl GdiEncoder {
                 } else {
                     gdi.upload_to_texture(ctx, encoder.input_texture());
                 }
-                encoder.encode_packet(ctx, n, t_cap, key).map(Some)
+                return encoder.submit(ctx, n, t_cap, key, quality_gen, slot).map(|()| true);
             }
             Self::Intel { ctx, encoder, .. } => {
                 gdi.upload_to_texture(ctx, &encoder.bgra);
-                encoder.encode_packet(n, t_cap, key).map(Some)
+                encoder.encode_packet(n, t_cap, key)?
             }
             Self::Cpu(sw) => {
                 sw.scaler.copy(gdi.bgra_bytes(), gdi.width as usize * 4);
-                let data = sw.encode(key)?;
-                Ok((!data.is_empty()).then(|| pack(n, t_cap, now_us(), key, &data)))
+                match sw.encode_packet(n, t_cap, key)? {
+                    Some(packet) => packet,
+                    None => return Ok(false),
+                }
             }
-        }
+        };
+        slot.send((quality_gen, packet));
+        Ok(true)
     }
 
     fn fps(&self, requested: u32) -> u32 {
@@ -1474,16 +1522,15 @@ fn run_capture_encode_loop(
                             }
                             continue;
                         }
-                        if let Ok(permit) = tx.try_reserve() {
+                        if let Ok(slot) = tx.clone().try_reserve_owned() {
                             let t_cap = now_us();
                             let actual_fps = match &backend {
                                 CaptureEncoder::Intel(intel) => intel.fps,
                                 _ => eff_fps,
                             };
                             let force_key = should_force_key(n, actual_fps, cfg.keyint_secs, &key_req);
-                            match backend.encode_packet(&cap.ctx, n, t_cap, force_key) {
-                                Ok(Some(pkt)) => {
-                                    permit.send((applied_quality_gen, pkt));
+                            match backend.encode(&cap.ctx, n, t_cap, force_key, applied_quality_gen, slot) {
+                                Ok(true) => {
                                     dirty = false;
                                     let sent_now = Instant::now();
                                     last_sent = sent_now;
@@ -1494,7 +1541,7 @@ fn run_capture_encode_loop(
                                     };
                                     n += 1;
                                 }
-                                Ok(None) => {}
+                                Ok(false) => {}
                                 Err(error) => {
                                     backend.hardware_failed(cap.adapter_luid, &mut failures, error)?;
                                     break;
@@ -1581,15 +1628,12 @@ fn run_capture_encode_loop(
                                     }
                                 }
                                 if gdi.capture().is_err() { break; }
-                                if let Ok(permit) = tx.try_reserve() {
+                                if let Ok(slot) = tx.clone().try_reserve_owned() {
                                     let t_cap = now_us();
                                     let key = should_force_key(n, backend.fps(eff_fps), cfg.keyint_secs, &key_req);
-                                    match backend.encode_packet(&gdi, n, t_cap, key) {
-                                        Ok(Some(pkt)) => {
-                                            permit.send((applied_quality_gen, pkt));
-                                            n += 1;
-                                        }
-                                        Ok(None) => {}
+                                    match backend.encode(&gdi, n, t_cap, key, applied_quality_gen, slot) {
+                                        Ok(true) => n += 1,
+                                        Ok(false) => {}
                                         Err(error) => {
                                             backend.hardware_failed(&mut failures, error)?;
                                             break;
@@ -1652,15 +1696,14 @@ fn run_capture_encode_loop(
 
     if let Some((ctx, mut src, mut backend)) = nv_synth {
         while still_running(&stop) {
-            if let Ok(permit) = tx.try_reserve() {
+            if let Ok(slot) = tx.clone().try_reserve_owned() {
                 let t_cap = now_us();
                 src.step();
                 unsafe {
                     ctx.CopyResource(backend.input_texture(), &src.tex);
                 }
                 let force_key = should_force_key(n, cfg.fps, cfg.keyint_secs, &key_req);
-                let pkt = backend.encode_packet(&ctx, n, t_cap, force_key)?;
-                permit.send((0, pkt));
+                backend.submit(&ctx, n, t_cap, force_key, 0, slot)?;
                 n += 1;
             }
             next += min_interval;
@@ -1689,13 +1732,13 @@ fn run_capture_encode_loop(
             cfg.keyint_secs
         );
         while still_running(&stop) {
-            if let Ok(permit) = tx.try_reserve() {
+            if let Ok(slot) = tx.clone().try_reserve_owned() {
                 let t_cap = now_us();
                 let force_key = should_force_key(n, cfg.fps, cfg.keyint_secs, &key_req);
                 let d = src.step_and_encode(&mut sw, force_key)?;
                 if !d.is_empty() {
                     let pkt = pack(n, t_cap, now_us(), force_key, &d);
-                    permit.send((0, pkt));
+                    slot.send((0, pkt));
                     n += 1;
                 }
             }
@@ -4219,7 +4262,9 @@ mod tests {
         let mut failures = FailedHardware::default();
         let mut nvenc = GdiEncoder::new(&gdi, bounds, config, false, &mut failures).unwrap();
         assert!(matches!(nvenc, GdiEncoder::Nvenc { .. }));
-        assert!(nvenc.encode_packet(&gdi, 0, now_us(), true).unwrap().is_some());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        assert!(nvenc.encode(&gdi, 0, now_us(), true, 0, tx.clone().try_reserve_owned().unwrap()).unwrap());
+        assert!(rx.blocking_recv().is_some());
         nvenc.hardware_failed(&mut failures, anyhow::anyhow!("injected runtime encoder failure")).unwrap();
         assert!(!failures.nvenc_blocked(), "one transient fault must not disable NVENC");
         for _ in 1..Strikes::LIMIT {
@@ -4229,7 +4274,8 @@ mod tests {
         drop(nvenc);
         let mut recovery = GdiEncoder::new(&gdi, bounds, config, false, &mut failures).unwrap();
         assert!(matches!(recovery, GdiEncoder::Cpu(_)));
-        let packet = recovery.encode_packet(&gdi, 1, now_us(), true).unwrap().unwrap();
+        assert!(recovery.encode(&gdi, 1, now_us(), true, 0, tx.try_reserve_owned().unwrap()).unwrap());
+        let (_, packet) = rx.blocking_recv().unwrap();
         let (id, _, _, key, data) = unpack(&packet);
         assert_eq!(id, 1);
         assert!(key);

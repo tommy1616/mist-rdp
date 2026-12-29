@@ -285,6 +285,9 @@ fn transport() -> Arc<TransportConfig> {
     t.initial_rtt(Duration::from_millis(15));
     t.max_concurrent_uni_streams(256u32.into());
     t.max_concurrent_bidi_streams(64u32.into());
+    // The default (Cubic) reads every lost packet as congestion: 0.1% loss at 30 ms RTT cut a
+    // 120 fps stream to under 50. BBR paces to the measured bandwidth instead.
+    t.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     t.send_window(640 * 1024);
     t.stream_receive_window((2 * 1024 * 1024u32).into());
     Arc::new(t)
