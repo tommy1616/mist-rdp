@@ -1141,6 +1141,57 @@ fn multitransport_response(request_id: u32, hr_response: u32) -> rdp::multitrans
     }
 }
 
+/// Answers a continuous auto-detect request that arrives before the session is active.
+///
+/// Returns `None` when `input` is not an auto-detect request on the message channel. No
+/// bandwidth window is kept this early, so a Stop reports zero bytes, which Windows discards.
+pub(crate) fn answer_early_auto_detect(
+    input: &[u8],
+    message_channel_id: Option<u16>,
+    user_channel_id: u16,
+    output: &mut WriteBuf,
+) -> ConnectorResult<Option<Written>> {
+    use ironrdp_pdu::rdp::autodetect::{
+        AutoDetectReqPdu, AutoDetectRequest, AutoDetectResponse, AutoDetectRspPdu, BW_RESULTS_CONTINUOUS,
+        BW_STOP_RELIABLE_UDP,
+    };
+
+    let Some(message_channel_id) = message_channel_id else {
+        return Ok(None);
+    };
+    let Ok(X224(mcs::McsMessage::SendDataIndication(data))) = decode::<X224<mcs::McsMessage<'_>>>(input) else {
+        return Ok(None);
+    };
+    if data.channel_id != message_channel_id {
+        return Ok(None);
+    }
+    let Ok(pdu) = decode::<AutoDetectReqPdu>(&data.user_data) else {
+        return Ok(None);
+    };
+
+    let response = match pdu.request {
+        AutoDetectRequest::RttRequest { sequence_number, .. } => AutoDetectResponse::RttResponse { sequence_number },
+        AutoDetectRequest::BandwidthMeasureStop {
+            sequence_number,
+            request_type: BW_STOP_RELIABLE_UDP,
+            ..
+        } => AutoDetectResponse::BandwidthMeasureResults {
+            sequence_number,
+            response_type: BW_RESULTS_CONTINUOUS,
+            time_delta_ms: UNMEASURABLE_INTERVAL_MS,
+            byte_count: 0,
+        },
+        _ => return Ok(Some(Written::Nothing)),
+    };
+    let written = encode_send_data_request(
+        user_channel_id,
+        message_channel_id,
+        &AutoDetectRspPdu::new(response),
+        output,
+    )?;
+    Written::from_size(written).map(Some)
+}
+
 fn advance_licensing_exchange(
     mut license_exchange: LicenseExchangeSequence,
     io_channel_id: u16,
@@ -1226,6 +1277,15 @@ impl Sequence for ClientConnector {
         received_at: Option<MonotonicInstant>,
         output: &mut WriteBuf,
     ) -> ConnectorResult<Written> {
+        // The activation states answer these themselves, so reactivation is covered too.
+        if let ClientConnectorState::LicensingExchange { user_channel_id, .. }
+        | ClientConnectorState::MultitransportBootstrapping { user_channel_id, .. } = &self.state
+            && let Some(written) =
+                answer_early_auto_detect(input, self.message_channel_id, *user_channel_id, output)?
+        {
+            return Ok(written);
+        }
+
         let (written, next_state) = match mem::take(&mut self.state) {
             // Invalid state
             ClientConnectorState::Consumed => {
@@ -1676,7 +1736,8 @@ impl Sequence for ClientConnector {
                     // Demand Active: bootstrapping is over, hand off to capabilities
                     // exchange with the PDU intact.
                     let mut connection_activation =
-                        ConnectionActivationSequence::new(self.config.clone(), io_channel_id, user_channel_id);
+                        ConnectionActivationSequence::new(self.config.clone(), io_channel_id, user_channel_id)
+                            .with_message_channel(message_channel_id);
                     let written = connection_activation.step(input, received_at, output)?;
 
                     (
@@ -1789,6 +1850,7 @@ impl Sequence for ClientConnector {
                                         connection_activation.io_channel_id(),
                                         connection_activation.user_channel_id(),
                                     )
+                                    .with_message_channel(self.message_channel_id)
                                     .with_multitransport_soft_sync(self.soft_sync_negotiated()),
                                     compression_type: self.config.compression_type,
                                 },

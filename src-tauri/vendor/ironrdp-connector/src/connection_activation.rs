@@ -34,6 +34,7 @@ pub struct ConnectionActivationSequence {
     // here (rather than duplicated into every state variant).
     io_channel_id: u16,
     user_channel_id: u16,
+    message_channel_id: Option<u16>,
 }
 
 impl ConnectionActivationSequence {
@@ -47,7 +48,15 @@ impl ConnectionActivationSequence {
             config,
             io_channel_id,
             user_channel_id,
+            message_channel_id: None,
         }
+    }
+
+    /// Answers auto-detect requests that arrive on this channel while activating.
+    #[must_use]
+    pub fn with_message_channel(mut self, message_channel_id: Option<u16>) -> Self {
+        self.message_channel_id = message_channel_id;
+        self
     }
 
     pub fn io_channel_id(&self) -> u16 {
@@ -83,6 +92,7 @@ pub struct ConnectionActivationFactory {
     config: Config,
     io_channel_id: u16,
     user_channel_id: u16,
+    message_channel_id: Option<u16>,
     multitransport_soft_sync: bool,
 }
 
@@ -92,8 +102,14 @@ impl ConnectionActivationFactory {
             config,
             io_channel_id,
             user_channel_id,
+            message_channel_id: None,
             multitransport_soft_sync: false,
         }
+    }
+
+    pub(crate) fn with_message_channel(mut self, message_channel_id: Option<u16>) -> Self {
+        self.message_channel_id = message_channel_id;
+        self
     }
 
     pub(crate) fn with_multitransport_soft_sync(mut self, multitransport_soft_sync: bool) -> Self {
@@ -117,6 +133,7 @@ impl ConnectionActivationFactory {
     #[must_use]
     pub fn create(&self) -> ConnectionActivationSequence {
         ConnectionActivationSequence::new(self.config.clone(), self.io_channel_id, self.user_channel_id)
+            .with_message_channel(self.message_channel_id)
     }
 }
 
@@ -143,6 +160,12 @@ impl Sequence for ConnectionActivationSequence {
         received_at: Option<MonotonicInstant>,
         output: &mut ironrdp_core::WriteBuf,
     ) -> ConnectorResult<Written> {
+        if let Some(written) =
+            crate::connection::answer_early_auto_detect(input, self.message_channel_id, self.user_channel_id, output)?
+        {
+            return Ok(written);
+        }
+
         // The server may redirect the client instead of, or in the middle of, activating it
         // ([MS-RDPBCGR] 3.2.5.13.1).
         if matches!(

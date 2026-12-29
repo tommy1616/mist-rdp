@@ -12,7 +12,7 @@ use ironrdp_egfx::pdu::{
     CapabilitiesV81Flags, CapabilitiesV8Flags, CapabilitySet as EgfxCapabilitySet,
 };
 use ironrdp_graphics::image_processing::PixelFormat;
-use ironrdp_pdu::gcc::{ConnectionType, KeyboardType};
+use ironrdp_pdu::gcc::{ConnectionType, KeyboardType, MultiTransportFlags};
 use ironrdp_pdu::input::fast_path::{FastPathInput, FastPathInputEvent, KeyboardFlags, SynchronizeFlags};
 use ironrdp_pdu::input::mouse::PointerFlags;
 use ironrdp_pdu::input::mouse_x::PointerXFlags;
@@ -2278,7 +2278,8 @@ async fn run_session(
         enable_audio_capture: false,
         compression_type: Some(CompressionType::Rdp61),
         pointer_software_rendering: false,
-        multitransport_flags: None,
+        // Windows only measures the network for clients that send this block; no flags means no UDP.
+        multitransport_flags: Some(MultiTransportFlags::empty()),
         support_dyn_vc_gfx_protocol: enable_egfx,
         performance_flags: default_performance_flags(),
         desktop_scale_factor: if params.scale > 100 { normalize_desktop_scale(params.scale) } else { 0 },
@@ -4431,6 +4432,124 @@ mod tests {
                 map.remove("dup-sid");
             }
             assert!(!map.contains_key("dup-sid"));
+        }
+    }
+
+    fn autodetect_test_config() -> ironrdp_connector::Config {
+        ironrdp_connector::Config {
+            desktop_size: DesktopSize { width: 1024, height: 768 },
+            monitor_layout: None,
+            desktop_scale_factor: 0,
+            desktop_physical_size: None,
+            desktop_orientation: None,
+            device_scale_factor: None,
+            monitor_extended_layout: None,
+            relative_mouse_input: false,
+            enable_tls: true,
+            enable_credssp: false,
+            enable_standard_rdp_security: false,
+            credentials: Credentials::UsernamePassword { username: "test".into(), password: "test".into() },
+            domain: None,
+            client_build: 0,
+            client_name: "test".into(),
+            keyboard_type: KeyboardType::IBM_ENHANCED,
+            keyboard_subtype: 0,
+            keyboard_functional_keys_count: 12,
+            keyboard_layout: 0,
+            connection_type: ConnectionType::Autodetect,
+            ime_file_name: String::new(),
+            bitmap: None,
+            dig_product_id: String::new(),
+            client_dir: String::new(),
+            alternate_shell: String::new(),
+            work_dir: String::new(),
+            remote_application_mode: false,
+            rail_support_level: RailSupportLevel::empty(),
+            platform: MajorPlatformType::UNIX,
+            hardware_id: None,
+            request_data: None,
+            autologon: false,
+            enable_audio_playback: false,
+            enable_audio_capture: false,
+            performance_flags: Default::default(),
+            license_cache: None,
+            timezone_info: Default::default(),
+            compression_type: None,
+            enable_server_pointer: false,
+            pointer_software_rendering: false,
+            multitransport_flags: Some(MultiTransportFlags::empty()),
+            support_dyn_vc_gfx_protocol: true,
+        }
+    }
+
+    #[test]
+    fn auto_detect_requests_are_answered_before_the_session_is_active() {
+        use ironrdp_connector::connection_activation::{ConnectionActivationSequence, ConnectionActivationState};
+        use ironrdp_connector::{ClientConnector, ClientConnectorState, Sequence as _};
+        use ironrdp_pdu::mcs::{McsMessage, SendDataIndication};
+        use ironrdp_pdu::rdp::autodetect::{
+            AutoDetectReqPdu, AutoDetectRequest, AutoDetectResponse, AutoDetectRspPdu, BW_RESULTS_CONTINUOUS,
+        };
+        use ironrdp_pdu::x224::X224;
+
+        const IO: u16 = 1003;
+        const USER: u16 = 1007;
+        const MESSAGE: u16 = 1010;
+
+        let request = |request| {
+            ironrdp_core::encode_vec(&X224(McsMessage::SendDataIndication(SendDataIndication {
+                initiator_id: 1002,
+                channel_id: MESSAGE,
+                user_data: ironrdp_core::encode_vec(&AutoDetectReqPdu::new(request)).unwrap().into(),
+            })))
+            .unwrap()
+        };
+        let reply = |frame: &[u8]| {
+            let X224(McsMessage::SendDataRequest(data)) = ironrdp_core::decode(frame).unwrap() else {
+                panic!("expected a Send Data Request");
+            };
+            assert_eq!((data.initiator_id, data.channel_id), (USER, MESSAGE));
+            ironrdp_core::decode::<AutoDetectRspPdu>(&data.user_data).unwrap().response
+        };
+        let cases = [
+            (AutoDetectRequest::rtt_continuous(7), Some(AutoDetectResponse::RttResponse { sequence_number: 7 })),
+            (AutoDetectRequest::bw_start_continuous(8), None),
+            (
+                AutoDetectRequest::bw_stop_continuous(9),
+                Some(AutoDetectResponse::BandwidthMeasureResults {
+                    sequence_number: 9,
+                    response_type: BW_RESULTS_CONTINUOUS,
+                    time_delta_ms: 1,
+                    byte_count: 0,
+                }),
+            ),
+        ];
+
+        let mut connector = ClientConnector::new(autodetect_test_config(), "127.0.0.1:1".parse().unwrap());
+        connector.message_channel_id = Some(MESSAGE);
+        connector.state = ClientConnectorState::MultitransportBootstrapping {
+            io_channel_id: IO,
+            user_channel_id: USER,
+            message_channel_id: Some(MESSAGE),
+            requests_seen: 0,
+        };
+        let mut activation = ConnectionActivationSequence::new(autodetect_test_config(), IO, USER)
+            .with_message_channel(Some(MESSAGE));
+
+        for (sent, expected) in cases {
+            let frame = request(sent);
+            let mut output = ironrdp_core::WriteBuf::new();
+            connector.step(&frame, None, &mut output).unwrap();
+            assert!(matches!(connector.state, ClientConnectorState::MultitransportBootstrapping { .. }));
+            assert_eq!((!output.filled().is_empty()).then(|| reply(output.filled())), expected);
+
+            output.clear();
+            activation.step(&frame, None, &mut output).unwrap();
+            assert!(matches!(
+                activation.connection_activation_state(),
+                ConnectionActivationState::CapabilitiesExchange
+            ));
+            assert_eq!((!output.filled().is_empty()).then(|| reply(output.filled())), expected);
         }
     }
 }
