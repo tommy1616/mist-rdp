@@ -41,6 +41,25 @@ pub struct WebDavProfileView {
 pub enum SaveConfigOutcome {
     Saved { profile: WebDavProfileView },
     MissingRemote,
+    DifferentVault,
+}
+
+/// The two destructive target-change confirmations never stand in for each other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetConfirm {
+    Upload,
+    Merge,
+}
+
+impl TargetConfirm {
+    fn parse(value: Option<&str>) -> Result<Option<Self>, String> {
+        match value {
+            None | Some("") => Ok(None),
+            Some("upload") => Ok(Some(Self::Upload)),
+            Some("merge") => Ok(Some(Self::Merge)),
+            Some(_) => Err("不支援的確認種類".into()),
+        }
+    }
 }
 
 impl WebDavProfile {
@@ -145,14 +164,17 @@ impl WebDavProfiles {
 
     /// Save edits to a registered vault. Changing the target requires the vault to be
     /// unlocked, an unused destination, and a present file that opens with this vault's
-    /// key; an empty destination is reported for confirmation instead of being created.
+    /// key and belongs to the same vault (shared host/group id, or an empty side).
+    /// Missing files and unrelated same-password vaults are reported for their own
+    /// distinct confirmation instead of being created or merged silently.
     pub async fn save_config(
         &self,
         vault_id: &str,
         raw_name: &str,
         mut input: SaveSyncConfigInput,
-        confirm_upload: bool,
+        confirm: Option<&str>,
     ) -> Result<SaveConfigOutcome, String> {
+        let confirm = TargetConfirm::parse(confirm)?;
         let profile = self.get(vault_id)?;
         let _gate = profile.gate.try_lock().map_err(|_| "請等待 WebDAV 操作完成")?;
         let name = profile_name(raw_name)?.to_owned();
@@ -172,28 +194,35 @@ impl WebDavProfiles {
         if self.has_target(&requested_target, Some(&profile.id))? {
             return Err("這個 WebDAV 位置已被另一個保管庫使用，請改用其他網址或檔名".into());
         }
-        let master_password = profile.vault.lock().map_err(|e| e.to_string())?
-            .master_password_clone()
-            .map_err(|_| "請先解鎖這個 WebDAV 保管庫，再變更 WebDAV 網址或檔名".to_string())?;
-        let (webdav_password, encrypted) = {
-            let password = profile.sync.lock().map_err(|e| e.to_string())?
-                .connection_password(&cfg, &input);
-            let encrypted = profile.vault.lock().map_err(|e| e.to_string())?
-                .export_encrypted_json().map_err(|e| format!("{e:#}"))?;
-            (password, encrypted)
+        let (master_password, local_identity) = {
+            let vault = profile.vault.lock().map_err(|e| e.to_string())?;
+            let master_password = vault.master_password_clone()
+                .map_err(|_| "請先解鎖這個 WebDAV 保管庫，再變更 WebDAV 網址或檔名".to_string())?;
+            let identity = vault.content_identity().map_err(|e| format!("{e:#}"))?;
+            (master_password, identity)
         };
+        let webdav_password = profile.sync.lock().map_err(|e| e.to_string())?
+            .connection_password(&cfg, &input);
         let previous_name = profile.name()?;
-        let remote = inspect_remote_target(&cfg, webdav_password.as_ref(), &master_password)
+        let remote = inspect_remote_target(&cfg, webdav_password.as_ref(), &master_password, &local_identity)
             .await.map_err(|e| format!("{e:#}"))?;
         let uploaded = match remote {
             RemoteTargetStatus::SameVault => false,
-            RemoteTargetStatus::Missing if !confirm_upload => {
-                return Ok(SaveConfigOutcome::MissingRemote);
-            }
             RemoteTargetStatus::Missing => {
+                if confirm != Some(TargetConfirm::Upload) {
+                    return Ok(SaveConfigOutcome::MissingRemote);
+                }
+                let encrypted = profile.vault.lock().map_err(|e| e.to_string())?
+                    .export_encrypted_json().map_err(|e| format!("{e:#}"))?;
                 create_webdav_vault(&cfg, webdav_password.as_deref(), encrypted)
                     .await.map_err(|e| format!("{e:#}"))?;
                 true
+            }
+            RemoteTargetStatus::DifferentVault => {
+                if confirm != Some(TargetConfirm::Merge) {
+                    return Ok(SaveConfigOutcome::DifferentVault);
+                }
+                false
             }
         };
 

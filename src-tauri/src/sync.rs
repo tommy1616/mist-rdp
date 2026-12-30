@@ -1,6 +1,6 @@
 use crate::vault::{
-    decrypt_envelope_with_password, now_epoch_ms, write_atomic_text, MergeStats, VaultManager,
-    VaultPublicData, WRONG_PASSWORD,
+    decrypt_envelope_with_password, now_epoch_ms, write_atomic_text, MergeStats, VaultContentIdentity,
+    VaultIdentityRelation, VaultManager, VaultPublicData, WRONG_PASSWORD,
 };
 use anyhow::{anyhow, Context, Result};
 use reqwest::header::{CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH};
@@ -498,15 +498,19 @@ async fn download_webdav(
 pub enum RemoteTargetStatus {
     Missing,
     SameVault,
+    /// Same master password, but both sides have items and no common host/group id.
+    DifferentVault,
 }
 
 /// Inspect a candidate WebDAV target before an existing vault is moved to it.
-/// A present file must open with the vault's current master password; anything else
-/// is treated as another vault and rejected. Nothing is written here.
+/// A present file must open with the vault's current master password and share at least
+/// one host/group id (unless either side is empty). Nothing is written here and the
+/// decrypted payload's secrets are cleared before returning.
 pub async fn inspect_remote_target(
     cfg: &SyncConfig,
     webdav_password: Option<&Zeroizing<String>>,
     master_password: &str,
+    local_identity: &VaultContentIdentity,
 ) -> Result<RemoteTargetStatus> {
     let url = cfg.target_url()?;
     let client = build_http_client(cfg.webdav_allow_invalid_certs)?;
@@ -520,9 +524,15 @@ pub async fn inspect_remote_target(
     })
     .await
     .map_err(|e| anyhow!("解密背景工作失敗：{e}"))?;
-    decrypted.map(|_| RemoteTargetStatus::SameVault).map_err(|_| {
+    let (mut payload, _, _) = decrypted.map_err(|_| {
         anyhow!("新位置已有保管庫檔案，但無法用目前保管庫的密碼解開，那是另一個保管庫；設定維持不變")
-    })
+    })?;
+    let status = match local_identity.relation_to(&payload) {
+        VaultIdentityRelation::EmptySide | VaultIdentityRelation::SharedId => RemoteTargetStatus::SameVault,
+        VaultIdentityRelation::DifferentVault => RemoteTargetStatus::DifferentVault,
+    };
+    payload.clear_secrets();
+    Ok(status)
 }
 
 pub async fn fetch_webdav_vault(cfg: &SyncConfig, password: Option<&String>) -> Result<String> {
@@ -1438,7 +1448,7 @@ mod tests {
 
         let outcome = saved.profiles.save_config(
             &saved.profile.id, "New Name",
-            dav_input(&new.url("/next"), "renamed.json", "alice", Some("NewDav#2"), false), false,
+            dav_input(&new.url("/next"), "renamed.json", "alice", Some("NewDav#2"), false), None,
         ).await.unwrap();
         let value = serde_json::to_value(&outcome).unwrap();
         assert_eq!(value["status"], "saved");
@@ -1479,7 +1489,7 @@ mod tests {
 
         let error = saved.profiles.save_config(
             &saved.profile.id, "Changed",
-            dav_input(&new.url("/new"), "vault.json", "alice", Some("NewDav#2"), false), true,
+            dav_input(&new.url("/new"), "vault.json", "alice", Some("NewDav#2"), false), Some("merge"),
         ).await.unwrap_err();
         assert!(error.contains("另一個保管庫"), "{error}");
         let after = saved.config();
@@ -1510,7 +1520,7 @@ mod tests {
 
         let outcome = saved.profiles.save_config(
             &saved.profile.id, "New Name",
-            dav_input(&new.url("/new"), "vault.json", "alice", Some("NewDav#2"), false), false,
+            dav_input(&new.url("/new"), "vault.json", "alice", Some("NewDav#2"), false), None,
         ).await.unwrap();
         assert_eq!(serde_json::to_value(&outcome).unwrap()["status"], "missing_remote");
         assert!(matches!(outcome, SaveConfigOutcome::MissingRemote));
@@ -1534,13 +1544,13 @@ mod tests {
 
         let first = saved.profiles.save_config(
             &saved.profile.id, "New Name",
-            dav_input(&new.url("/new"), "vault.json", "alice", Some("NewDav#2"), false), false,
+            dav_input(&new.url("/new"), "vault.json", "alice", Some("NewDav#2"), false), None,
         ).await.unwrap();
         assert!(matches!(first, SaveConfigOutcome::MissingRemote));
         assert_eq!(new.file("/new/vault.json"), None);
         let second = saved.profiles.save_config(
             &saved.profile.id, "New Name",
-            dav_input(&new.url("/new"), "vault.json", "alice", Some("NewDav#2"), false), true,
+            dav_input(&new.url("/new"), "vault.json", "alice", Some("NewDav#2"), false), Some("upload"),
         ).await.unwrap();
         let view = saved_view(second);
         assert_eq!(view.name, "New Name");
@@ -1579,7 +1589,7 @@ mod tests {
         let second_before = second.sync.lock().unwrap().config_clone();
         let error = profiles.save_config(
             &first.id, "First Moved",
-            dav_input("http://127.0.0.1:9/taken", "shared.json", "bob", Some("FirstNew#3"), false), true,
+            dav_input("http://127.0.0.1:9/taken", "shared.json", "bob", Some("FirstNew#3"), false), Some("merge"),
         ).await.unwrap_err();
         assert!(error.contains("另一個保管庫"), "{error}");
         let first_after = first.sync.lock().unwrap().config_clone();
@@ -1603,7 +1613,7 @@ mod tests {
 
         let outcome = saved.profiles.save_config(
             &saved.profile.id, "NAS",
-            dav_input(&new.url("/new"), "vault.json", "alice", None, false), false,
+            dav_input(&new.url("/new"), "vault.json", "alice", None, false), None,
         ).await.unwrap();
         let view = saved_view(outcome);
         assert!(!view.config.has_webdav_password);
@@ -1636,7 +1646,7 @@ mod tests {
 
         let outcome = saved.profiles.save_config(
             &saved.profile.id, "NAS",
-            dav_input(&server.url("/dav"), "b.json", "alice", None, false), false,
+            dav_input(&server.url("/dav"), "b.json", "alice", None, false), None,
         ).await.unwrap();
         let view = saved_view(outcome);
         assert_eq!(view.config.webdav_file_name, "b.json");
@@ -1664,7 +1674,7 @@ mod tests {
         // Rename and change the WebDAV password at the same target: no network, no unlock.
         let outcome = saved.profiles.save_config(
             &saved.profile.id, "New Name",
-            dav_input("http://127.0.0.1:1/dav/", "vault.json", "alice", Some("NewDav#2"), false), false,
+            dav_input("http://127.0.0.1:1/dav/", "vault.json", "alice", Some("NewDav#2"), false), None,
         ).await.unwrap();
         let view = saved_view(outcome);
         assert_eq!(view.name, "New Name");
@@ -1677,7 +1687,7 @@ mod tests {
         // Changing only the TLS option also stays local and works while locked.
         let outcome = saved.profiles.save_config(
             &saved.profile.id, "New Name",
-            dav_input("http://127.0.0.1:1/dav", "vault.json", "alice", Some("TlsDav#3"), true), false,
+            dav_input("http://127.0.0.1:1/dav", "vault.json", "alice", Some("TlsDav#3"), true), None,
         ).await.unwrap();
         let view = saved_view(outcome);
         assert!(view.config.webdav_allow_invalid_certs);
@@ -1696,7 +1706,7 @@ mod tests {
         let before = saved.config();
         let new = spawn_recording_dav(&[]).await;
         let input = || dav_input(&new.url("/new"), "vault.json", "alice", Some("NewDav#2"), false);
-        let first = saved.profiles.save_config(&saved.profile.id, "New Name", input(), false).await.unwrap();
+        let first = saved.profiles.save_config(&saved.profile.id, "New Name", input(), None).await.unwrap();
         assert!(matches!(first, SaveConfigOutcome::MissingRemote));
 
         // Make the local sync config unwritable after it was loaded.
@@ -1705,7 +1715,7 @@ mod tests {
         fs::create_dir(&config_path).unwrap();
         fs::write(config_path.join("blocker"), "x").unwrap();
 
-        let error = saved.profiles.save_config(&saved.profile.id, "New Name", input(), true).await.unwrap_err();
+        let error = saved.profiles.save_config(&saved.profile.id, "New Name", input(), Some("upload")).await.unwrap_err();
         assert!(error.contains("上傳") && error.contains("本機設定儲存失敗"), "{error}");
         assert!(new.file("/new/vault.json").is_some(), "upload happened before the local write failed");
         assert_eq!(saved.profile.name().unwrap(), "Old Name");
@@ -1715,6 +1725,143 @@ mod tests {
         assert_eq!(after.last_sync_status, before.last_sync_status);
         assert_eq!(saved.saved_password().as_deref(), Some("OldDav#1"));
         assert_eq!(saved.profile.vault.lock().unwrap().public_data().unwrap().hosts.len(), 1);
+    }
+
+    fn vault_envelope(tag: &str, master: &str, host_id: Option<&str>) -> String {
+        let dir = mk_temp_dir(tag);
+        let json = {
+            let mut vault = VaultManager::with_exact_path(dir.join("remote.vault.json"));
+            vault.create(master).unwrap();
+            if let Some(id) = host_id {
+                vault.save_host(mk_host(id, &format!("Host {id}"), "10.0.0.8")).unwrap();
+            }
+            vault.export_encrypted_json().unwrap()
+        };
+        let _ = fs::remove_dir_all(&dir);
+        json
+    }
+
+    #[tokio::test]
+    async fn same_password_different_vault_requires_merge_confirmation() {
+        let saved = stored_profile(
+            "same_pw_diff", "Shared#8", "Mine",
+            dav_input("http://127.0.0.1:9/old", "vault.json", "alice", Some("OldDav#1"), false), Some("h1"),
+        );
+        saved.profile.sync.lock().unwrap().record_sync_result(1_700_000_000_321, "舊位置已同步".into());
+        let before = saved.config();
+        let other_json = vault_envelope("same_pw_other", "Shared#8", Some("h2"));
+        let new = spawn_recording_dav(&[("/new/vault.json", &other_json)]).await;
+        let input = || dav_input(&new.url("/new"), "vault.json", "alice", Some("NewDav#2"), false);
+
+        let outcome = saved.profiles.save_config(&saved.profile.id, "Renamed", input(), None).await.unwrap();
+        assert_eq!(serde_json::to_value(&outcome).unwrap()["status"], "different_vault");
+        assert!(matches!(outcome, SaveConfigOutcome::DifferentVault));
+
+        // An upload confirmation is not merge consent for a different vault.
+        let upload_only = saved.profiles.save_config(&saved.profile.id, "Renamed", input(), Some("upload")).await.unwrap();
+        assert!(matches!(upload_only, SaveConfigOutcome::DifferentVault));
+        assert_eq!(new.methods(), vec!["GET", "GET"]);
+        assert_eq!(new.file("/new/vault.json").as_deref(), Some(other_json.as_str()));
+        let after = saved.config();
+        assert_eq!(after.webdav_url, before.webdav_url);
+        assert_eq!(after.webdav_file_name, before.webdav_file_name);
+        assert_eq!(after.last_sync_at, before.last_sync_at);
+        assert_eq!(after.last_sync_status, before.last_sync_status);
+        assert_eq!(saved.profile.name().unwrap(), "Mine");
+        assert_eq!(saved.saved_password().as_deref(), Some("OldDav#1"));
+        let hosts = saved.profile.vault.lock().unwrap().public_data().unwrap().hosts;
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].id, "h1");
+
+        let unknown = saved.profiles.save_config(&saved.profile.id, "Renamed", input(), Some("everything")).await.unwrap_err();
+        assert!(unknown.contains("確認種類"), "{unknown}");
+        assert_eq!(new.methods(), vec!["GET", "GET"]);
+
+        let confirmed = saved.profiles.save_config(&saved.profile.id, "Renamed", input(), Some("merge")).await.unwrap();
+        let view = saved_view(confirmed);
+        assert_eq!(view.name, "Renamed");
+        assert_eq!(view.config.webdav_url, new.url("/new"));
+        assert_eq!(view.config.last_sync_at, None);
+        assert!(view.config.has_webdav_password);
+        assert_eq!(saved.saved_password().as_deref(), Some("NewDav#2"));
+        assert_eq!(new.methods(), vec!["GET", "GET", "GET"]);
+        assert_eq!(new.file("/new/vault.json").as_deref(), Some(other_json.as_str()), "moving does not upload or merge yet");
+        let hosts = saved.profile.vault.lock().unwrap().public_data().unwrap().hosts;
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].id, "h1");
+    }
+
+    #[tokio::test]
+    async fn merge_confirmation_does_not_authorize_upload_and_each_call_rechecks() {
+        let saved = stored_profile(
+            "confirm_kinds", "Shared#8", "Mine",
+            dav_input("http://127.0.0.1:9/old", "vault.json", "alice", Some("OldDav#1"), false), Some("h1"),
+        );
+        let before = saved.config();
+        let new = spawn_recording_dav(&[]).await;
+        let input = || dav_input(&new.url("/new"), "vault.json", "alice", Some("NewDav#2"), false);
+
+        let wrong = saved.profiles.save_config(&saved.profile.id, "Renamed", input(), Some("merge")).await.unwrap();
+        assert!(matches!(wrong, SaveConfigOutcome::MissingRemote));
+        assert_eq!(new.methods(), vec!["GET"]);
+        assert_eq!(new.file("/new/vault.json"), None);
+        assert_eq!(saved.config().webdav_url, before.webdav_url);
+        assert_eq!(saved.profile.name().unwrap(), "Mine");
+        assert_eq!(saved.saved_password().as_deref(), Some("OldDav#1"));
+
+        let uploaded = saved.profiles.save_config(&saved.profile.id, "Renamed", input(), Some("upload")).await.unwrap();
+        assert_eq!(saved_view(uploaded).config.webdav_url, new.url("/new"));
+        assert!(new.file("/new/vault.json").is_some());
+    }
+
+    #[tokio::test]
+    async fn shared_id_only_in_tombstone_counts_as_same_vault() {
+        let saved = stored_profile(
+            "tombstone_shared", "Shared#8", "Mine",
+            dav_input("http://127.0.0.1:9/old", "vault.json", "alice", Some("OldDav#1"), false), Some("h1"),
+        );
+        saved.profile.vault.lock().unwrap().delete_host("h1").unwrap();
+        assert_eq!(saved.profile.vault.lock().unwrap().public_data().unwrap().hosts.len(), 0);
+        let remote_json = vault_envelope("tombstone_remote", "Shared#8", Some("h1"));
+        let new = spawn_recording_dav(&[("/new/vault.json", &remote_json)]).await;
+
+        let outcome = saved.profiles.save_config(
+            &saved.profile.id, "Mine",
+            dav_input(&new.url("/new"), "vault.json", "alice", Some("NewDav#2"), false), None,
+        ).await.unwrap();
+        let view = saved_view(outcome);
+        assert_eq!(view.config.webdav_url, new.url("/new"));
+        assert_eq!(new.methods(), vec!["GET"]);
+        assert_eq!(saved.saved_password().as_deref(), Some("NewDav#2"));
+    }
+
+    #[tokio::test]
+    async fn empty_side_is_safe_to_move_without_confirmation() {
+        let local_empty = stored_profile(
+            "empty_local", "Shared#8", "Mine",
+            dav_input("http://127.0.0.1:9/old", "vault.json", "alice", Some("OldDav#1"), false), None,
+        );
+        let remote_full = vault_envelope("empty_local_remote", "Shared#8", Some("h2"));
+        let server = spawn_recording_dav(&[("/new/vault.json", &remote_full)]).await;
+        let outcome = local_empty.profiles.save_config(
+            &local_empty.profile.id, "Mine",
+            dav_input(&server.url("/new"), "vault.json", "alice", Some("NewDav#2"), false), None,
+        ).await.unwrap();
+        assert_eq!(saved_view(outcome).config.webdav_url, server.url("/new"));
+        assert_eq!(server.methods(), vec!["GET"]);
+
+        let local_full = stored_profile(
+            "remote_empty", "Shared#8", "Mine",
+            dav_input("http://127.0.0.1:9/old", "vault.json", "alice", Some("OldDav#1"), false), Some("h1"),
+        );
+        let remote_empty = vault_envelope("remote_empty_other", "Shared#8", None);
+        let server = spawn_recording_dav(&[("/new/vault.json", &remote_empty)]).await;
+        let outcome = local_full.profiles.save_config(
+            &local_full.profile.id, "Mine",
+            dav_input(&server.url("/new"), "vault.json", "alice", Some("NewDav#2"), false), None,
+        ).await.unwrap();
+        assert_eq!(saved_view(outcome).config.webdav_url, server.url("/new"));
+        assert_eq!(server.methods(), vec!["GET"]);
     }
 
 }

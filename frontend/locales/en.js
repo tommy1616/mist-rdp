@@ -98,6 +98,8 @@ window.I18N['en'] = {
   "macosMapCommandTo": "macOS: map Command to Ctrl",
   "maximize": "Maximize",
   "minimize": "Minimize",
+  "mergeAndSwitch": "Merge and switch",
+  "mergeDifferentVault": "The vault at the new location is completely different from the current one. Switching will merge the connections from both sides. Switch anyway?",
   "missingRemoteVault": "No vault file exists at the new location. Upload the current vault there?",
   "mistrdpIsLocked": "MistRDP is locked",
   "muted": "Muted",

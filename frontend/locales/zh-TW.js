@@ -98,6 +98,8 @@ window.I18N['zh-TW'] = {
   "macosMapCommandTo": "macOS Command 對應 Ctrl",
   "maximize": "最大化",
   "minimize": "最小化",
+  "mergeAndSwitch": "合併並切換",
+  "mergeDifferentVault": "新位置的保管庫內容和目前的完全不同，切換後兩邊的連線會合併在一起，確定要切換嗎？",
   "missingRemoteVault": "新位置沒有保管庫檔案，要把目前的保管庫上傳過去嗎？",
   "mistrdpIsLocked": "MistRDP 已鎖定",
   "muted": "靜音",

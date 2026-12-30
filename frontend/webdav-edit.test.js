@@ -156,10 +156,10 @@ test('saving a moved vault sends the edited target and clears stale old-location
   $('editDavName').value = 'Renamed';
   $('editDavUrl').value = 'https://new.example.com/dav';
   $('editDavFile').value = 'renamed.json';
-  await context.saveWebDavEdit(false);
+  await context.saveWebDavEdit(null);
   assert.equal(calls.length, 1);
   assert.deepEqual(JSON.parse(JSON.stringify(calls[0][1])), {
-    vaultId: 'p1', name: 'Renamed', confirmUpload: false,
+    vaultId: 'p1', name: 'Renamed', confirm: null,
     input: {
       mode: 'webdav', webdav_url: 'https://new.example.com/dav', webdav_file_name: 'renamed.json',
       webdav_username: 'alice', webdav_password: null, clear_webdav_password: false, webdav_allow_invalid_certs: false,
@@ -183,7 +183,7 @@ test('same-target save keeps old-location UI state untouched', async () => {
   context.state.vaults.set(vault.id, vault);
   context.openWebDavEditor(vault);
   $('editDavName').value = 'Renamed';
-  await context.saveWebDavEdit(false);
+  await context.saveWebDavEdit(null);
   assert.equal($('webdavDialog').open, false);
   assert.equal(context.state.vaults.get('p1').syncError, 'temporary error');
 });
@@ -198,18 +198,80 @@ test('missing remote file asks before uploading and confirmation retries with th
   context.state.vaults.set(vault.id, vault);
   context.openWebDavEditor(vault);
   $('editDavUrl').value = 'https://new.example.com/dav';
-  await context.saveWebDavEdit(false);
+  await context.saveWebDavEdit(null);
   assert.equal(calls.length, 1);
-  assert.equal(calls[0][1].confirmUpload, false);
+  assert.equal(calls[0][1].confirm, null);
   assert.equal($('webdavDialog').open, true);
   assert.equal($('editDavUploadConfirm').classList.contains('hidden'), false);
+  assert.equal($('editDavUploadText').textContent, 'missingRemoteVault');
+  assert.equal($('btnEditDavUploadConfirm').textContent, 'uploadVaultAndSwitch');
   assert.equal($('btnEditDavSave').disabled, true);
 
   await $('btnEditDavUploadConfirm').onclick();
   assert.equal(calls.length, 2);
-  assert.equal(calls[1][1].confirmUpload, true);
+  assert.equal(calls[1][1].confirm, 'upload');
   assert.deepEqual(JSON.parse(JSON.stringify(calls[1][1].input)), JSON.parse(JSON.stringify(calls[0][1].input)));
   assert.equal(calls[1][1].name, 'Home');
+  assert.equal($('webdavDialog').open, false);
+  assert.equal(context.state.vaults.get('p1').config.webdav_url, 'https://new.example.com/dav');
+});
+
+test('different vault warning reuses the confirm block and sends merge confirmation', async () => {
+  const vault = makeVault();
+  const saved = { ...vault, config: { ...vault.config, webdav_url: 'https://new.example.com/dav' } };
+  let count = 0;
+  const { $, calls, context } = setup({
+    sync_save_config: () => (++count === 1 ? { status: 'different_vault' } : { status: 'saved', profile: saved }),
+  });
+  context.state.vaults.set(vault.id, vault);
+  context.openWebDavEditor(vault);
+  $('editDavUrl').value = 'https://new.example.com/dav';
+  await context.saveWebDavEdit(null);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][1].confirm, null);
+  assert.equal($('webdavDialog').open, true);
+  assert.equal($('editDavUploadConfirm').classList.contains('hidden'), false);
+  assert.equal($('editDavUploadText').textContent, 'mergeDifferentVault');
+  assert.equal($('btnEditDavUploadConfirm').textContent, 'mergeAndSwitch');
+  assert.equal($('btnEditDavSave').disabled, true);
+
+  await $('btnEditDavUploadConfirm').onclick();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1][1].confirm, 'merge');
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[1][1].input)), JSON.parse(JSON.stringify(calls[0][1].input)));
+  assert.equal($('webdavDialog').open, false);
+  assert.equal(context.state.vaults.get('p1').config.webdav_url, 'https://new.example.com/dav');
+});
+
+test('upload confirmation that rechecks to a different vault switches to the merge warning', async () => {
+  const vault = makeVault();
+  const saved = { ...vault, config: { ...vault.config, webdav_url: 'https://new.example.com/dav' } };
+  const { $, calls, context } = setup({
+    sync_save_config: ({ confirm }) => {
+      if (confirm === null) return { status: 'missing_remote' };
+      if (confirm === 'upload') return { status: 'different_vault' };
+      return { status: 'saved', profile: saved };
+    },
+  });
+  context.state.vaults.set(vault.id, vault);
+  context.openWebDavEditor(vault);
+  $('editDavUrl').value = 'https://new.example.com/dav';
+  await context.saveWebDavEdit(null);
+  assert.equal($('editDavUploadText').textContent, 'missingRemoteVault');
+  assert.equal($('btnEditDavUploadConfirm').textContent, 'uploadVaultAndSwitch');
+
+  await $('btnEditDavUploadConfirm').onclick();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1][1].confirm, 'upload');
+  assert.equal($('webdavDialog').open, true);
+  assert.equal($('editDavUploadConfirm').classList.contains('hidden'), false);
+  assert.equal($('editDavUploadText').textContent, 'mergeDifferentVault');
+  assert.equal($('btnEditDavUploadConfirm').textContent, 'mergeAndSwitch');
+  assert.equal($('btnEditDavSave').disabled, true);
+
+  await $('btnEditDavUploadConfirm').onclick();
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2][1].confirm, 'merge');
   assert.equal($('webdavDialog').open, false);
   assert.equal(context.state.vaults.get('p1').config.webdav_url, 'https://new.example.com/dav');
 });
@@ -220,7 +282,7 @@ test('editing a field or cancelling withdraws the upload confirmation', async ()
   context.state.vaults.set(vault.id, vault);
   context.openWebDavEditor(vault);
   $('editDavUrl').value = 'https://new.example.com/dav';
-  await context.saveWebDavEdit(false);
+  await context.saveWebDavEdit(null);
   assert.equal($('editDavUploadConfirm').classList.contains('hidden'), false);
   $('editDavUrl').value = 'https://elsewhere.example.com/dav';
   $('editDavUrl').oninput();
@@ -228,7 +290,7 @@ test('editing a field or cancelling withdraws the upload confirmation', async ()
   assert.equal($('btnEditDavSave').disabled, false);
   assert.equal($('webdavDialog').open, true);
 
-  await context.saveWebDavEdit(false);
+  await context.saveWebDavEdit(null);
   assert.equal($('editDavUploadConfirm').classList.contains('hidden'), false);
   $('btnEditDavUploadCancel').onclick();
   assert.equal($('editDavUploadConfirm').classList.contains('hidden'), true);
@@ -242,7 +304,7 @@ test('save errors stay in the dialog with feedback and re-enable the buttons', a
   context.state.vaults.set(vault.id, vault);
   context.openWebDavEditor(vault);
   $('editDavUrl').value = 'https://new.example.com/dav';
-  await context.saveWebDavEdit(false);
+  await context.saveWebDavEdit(null);
   assert.equal($('webdavDialog').open, true);
   assert.equal($('editDavFeedback').textContent, '新位置已有另一個保管庫');
   assert.equal($('btnEditDavSave').disabled, false);
@@ -258,10 +320,18 @@ test('new edit-dialog strings exist in both locales', () => {
   };
   const zh = load('zh-TW');
   const en = load('en');
-  for (const key of ['missingRemoteVault', 'uploadVaultAndSwitch', 'passwordReenterRequired', 'saveFailed']) {
+  for (const key of [
+    'missingRemoteVault', 'uploadVaultAndSwitch', 'mergeDifferentVault', 'mergeAndSwitch',
+    'passwordReenterRequired', 'saveFailed',
+  ]) {
     assert.ok(zh[key], `zh-TW missing ${key}`);
     assert.ok(en[key], `en missing ${key}`);
   }
   assert.equal(zh.missingRemoteVault, '新位置沒有保管庫檔案，要把目前的保管庫上傳過去嗎？');
+  assert.equal(zh.mergeDifferentVault, '新位置的保管庫內容和目前的完全不同，切換後兩邊的連線會合併在一起，確定要切換嗎？');
+  assert.equal(zh.mergeAndSwitch, '合併並切換');
+  assert.equal(en.mergeAndSwitch, 'Merge and switch');
+  assert.match(en.mergeDifferentVault, /completely different/);
+  assert.equal((html.match(/id="editDavUploadConfirm"/g) || []).length, 1);
   assert.deepEqual(Object.keys(zh).sort(), Object.keys(en).sort());
 });

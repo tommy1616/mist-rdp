@@ -743,10 +743,10 @@ async fn sync_save_config(
     vault_id: String,
     name: String,
     input: SaveSyncConfigInput,
-    confirm_upload: Option<bool>,
+    confirm: Option<String>,
 ) -> Result<crate::profiles::SaveConfigOutcome, String> {
     state.profiles
-        .save_config(&vault_id, &name, input, confirm_upload.unwrap_or(false))
+        .save_config(&vault_id, &name, input, confirm.as_deref())
         .await
 }
 

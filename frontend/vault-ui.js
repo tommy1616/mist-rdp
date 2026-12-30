@@ -516,6 +516,7 @@ function renderVaultSettings() {
 
 let editDavOriginal = null;
 let editDavBusy = false;
+let editDavPendingConfirm = null;
 
 function editDavUrlKey(value) {
   return String(value || '').trim().replace(/\/+$/, '');
@@ -537,11 +538,16 @@ function updateEditDavPasswordHint() {
 }
 
 function hideEditDavUploadConfirm() {
+  editDavPendingConfirm = null;
   $('editDavUploadConfirm').classList.add('hidden');
   if (!editDavBusy) $('btnEditDavSave').disabled = false;
 }
 
-function showEditDavUploadConfirm() {
+function showEditDavConfirm(status) {
+  editDavPendingConfirm = status;
+  const merge = status === 'merge';
+  $('editDavUploadText').textContent = tr(merge ? 'mergeDifferentVault' : 'missingRemoteVault');
+  $('btnEditDavUploadConfirm').textContent = tr(merge ? 'mergeAndSwitch' : 'uploadVaultAndSwitch');
   $('editDavUploadConfirm').classList.remove('hidden');
   $('btnEditDavSave').disabled = true;
 }
@@ -571,6 +577,7 @@ function openWebDavEditor(vault) {
   $('editDavForget').checked = false;
   $('editDavInsecure').checked = cfg.webdav_allow_invalid_certs;
   $('editDavFeedback').textContent = '';
+  editDavPendingConfirm = null;
   $('editDavUploadConfirm').classList.add('hidden');
   updateEditDavPasswordHint();
   setEditDavBusy(false);
@@ -627,7 +634,7 @@ function editConnectionInput() {
     clear_webdav_password:$('editDavForget').checked, webdav_allow_invalid_certs:$('editDavInsecure').checked };
 }
 
-async function saveWebDavEdit(uploadConfirmed) {
+async function saveWebDavEdit(confirmed) {
   if (editDavBusy) return;
   const dialog = $('webdavDialog');
   const vault = getVault(dialog.dataset.vault);
@@ -637,9 +644,9 @@ async function saveWebDavEdit(uploadConfirmed) {
   let outcome = 'error';
   try {
     const result = await invoke('sync_save_config',{
-      vaultId:vault.id, name:$('editDavName').value, input:editConnectionInput(), confirmUpload:Boolean(uploadConfirmed),
+      vaultId:vault.id, name:$('editDavName').value, input:editConnectionInput(), confirm:confirmed || null,
     });
-    if (result?.status === 'missing_remote') { outcome = 'missing'; return; }
+    if (result?.status === 'missing_remote' || result?.status === 'different_vault') { outcome = result.status; return; }
     if (result?.status !== 'saved' || !result.profile) throw new Error(tr('saveFailed'));
     const previousTarget = `${vault.config?.webdav_url || ''}\n${vault.config?.webdav_file_name || ''}`;
     const nextTarget = `${result.profile.config?.webdav_url || ''}\n${result.profile.config?.webdav_file_name || ''}`;
@@ -656,7 +663,8 @@ async function saveWebDavEdit(uploadConfirmed) {
     $('editDavFeedback').textContent = String(e);
   } finally {
     setEditDavBusy(false);
-    if (outcome === 'missing') showEditDavUploadConfirm();
+    if (outcome === 'missing_remote') showEditDavConfirm('upload');
+    else if (outcome === 'different_vault') showEditDavConfirm('merge');
   }
 }
 
@@ -1010,6 +1018,7 @@ function wireVaultUi() {
     $('editDavPwd').value = '';
     editDavOriginal = null;
     editDavBusy = false;
+    editDavPendingConfirm = null;
     $('editDavUploadConfirm').classList.add('hidden');
     setModalOpenFlag(false);
   };
@@ -1021,7 +1030,7 @@ function wireVaultUi() {
   }
   for (const id of ['editDavName','editDavFile','editDavPwd']) $(id).oninput = onEditDavFieldChange;
   $('btnEditDavUploadCancel').onclick = hideEditDavUploadConfirm;
-  $('btnEditDavUploadConfirm').onclick = () => saveWebDavEdit(true);
+  $('btnEditDavUploadConfirm').onclick = () => (editDavPendingConfirm ? saveWebDavEdit(editDavPendingConfirm) : undefined);
   $('btnEditDavTest').onclick = async () => {
     const vault = getVault(dialog.dataset.vault);
     if (!vault || editDavBusy) return;
@@ -1033,5 +1042,5 @@ function wireVaultUi() {
     $('btnEditDavCancel').disabled = false;
     $('btnEditDavSave').disabled = !$('editDavUploadConfirm').classList.contains('hidden');
   };
-  $('webdavEditForm').onsubmit = (event) => { event.preventDefault(); saveWebDavEdit(false); };
+  $('webdavEditForm').onsubmit = (event) => { event.preventDefault(); saveWebDavEdit(null); };
 }
