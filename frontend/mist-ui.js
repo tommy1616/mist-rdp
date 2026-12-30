@@ -44,6 +44,68 @@ function syncMistEmbedLayout() {
   }).catch(() => {});
 }
 
+// Restoring focus to the embedded MistStream viewer must not interrupt a titlebar click,
+// tab switch, HUD/input use, or a native resize/drag. The viewer re-checks visibility and
+// foreground ownership on its side before taking focus.
+const mistViewerFocusRestore = {
+  timer: null,
+  guardsInstalled: false,
+  lastChromePointerAt: -Infinity,
+  lastGeometryChangeAt: -Infinity,
+};
+
+function installMistViewerFocusGuards() {
+  if (mistViewerFocusRestore.guardsInstalled) return;
+  mistViewerFocusRestore.guardsInstalled = true;
+  document.addEventListener('pointerdown', () => {
+    const tab = state.tabs.find((t) => t.id === state.activeTabId);
+    if (tab?.type === 'mist_stream') mistViewerFocusRestore.lastChromePointerAt = Date.now();
+  }, true);
+  window.addEventListener('resize', () => {
+    mistViewerFocusRestore.lastGeometryChangeAt = Date.now();
+  });
+  window.addEventListener('blur', () => {
+    clearTimeout(mistViewerFocusRestore.timer);
+    mistViewerFocusRestore.timer = null;
+  });
+}
+
+function activeMistTabReadyForFocus() {
+  if (state.platform !== 'windows' || !invoke) return null;
+  if (hasOpenModalOrDialog()) return null;
+  const tab = state.tabs.find((t) => t.id === state.activeTabId);
+  if (!tab || tab.type !== 'mist_stream') return null;
+  const sess = mistState.sessions.get(tab.id);
+  return sess && sess.state === 'connected' ? tab : null;
+}
+
+function requestActiveMistViewerFocus() {
+  installMistViewerFocusGuards();
+  const restore = mistViewerFocusRestore;
+  clearTimeout(restore.timer);
+  restore.timer = null;
+  if (!activeMistTabReadyForFocus()) return;
+  const requestedAt = Date.now();
+  const schedule = (delay) => {
+    restore.timer = setTimeout(() => {
+      restore.timer = null;
+      const tab = activeMistTabReadyForFocus();
+      if (!tab) return;
+      // Pointer press on the owner's chrome around the focus event (titlebar maximize/restore,
+      // tabs, HUD, inputs) wins; never steal that click or a drag that follows it.
+      if (restore.lastChromePointerAt >= requestedAt - 200) return;
+      // Native border resize and maximize animations keep producing resize events: wait for
+      // a quiet gap so focus is never pulled away mid-drag.
+      if (Date.now() - restore.lastGeometryChangeAt < 180) {
+        schedule(120);
+        return;
+      }
+      invoke?.('mist_focus_active_viewer', { sessionId: tab.id }).catch(() => {});
+    }, delay);
+  };
+  schedule(180);
+}
+
 function renderActiveMistStage(sid) {
   const sess = mistState.sessions.get(sid);
   const overlay = $('mistStageOverlay');
@@ -982,6 +1044,7 @@ function openMistHostSettingsDialog() {
 }
 
 function wireMistUi() {
+  installMistViewerFocusGuards();
   wireMistRelays();
   wireLanDiscoveryUi();
   // Interactive Auth Dialog events

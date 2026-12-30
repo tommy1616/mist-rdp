@@ -527,7 +527,7 @@ async fn sleep_or_cancel(
                         None => {
                             *cmd_rx = None;
                         }
-                        Some(ViewerStdinCmd::SubmitPassword { .. } | ViewerStdinCmd::SetEmbedBounds { .. }) => {}
+                        Some(ViewerStdinCmd::SubmitPassword { .. } | ViewerStdinCmd::SetEmbedBounds { .. } | ViewerStdinCmd::ActivateEmbed) => {}
                     }
                 }
             }

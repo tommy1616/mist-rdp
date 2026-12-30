@@ -832,6 +832,8 @@ pub enum ViewerStdinCmd {
         #[serde(flatten)]
         bounds: EmbedBounds,
     },
+    /// Give foreground focus back to the active embedded viewer after the main window is restored.
+    ActivateEmbed,
 }
 
 /// Cross-platform viewer launch payload passed via stdin JSON line 1 to `MistRDP --mist-viewer`
@@ -1056,7 +1058,8 @@ where
                             let _ = send.finish();
                             return Err(("cancelled".to_string(), "已取消連線".to_string()));
                         }
-                        Some(ViewerStdinCmd::SetEmbedBounds { .. }) => continue,
+                        Some(ViewerStdinCmd::SetEmbedBounds { .. })
+                        | Some(ViewerStdinCmd::ActivateEmbed) => continue,
                         None => {
                             // Stdin closed (e.g. non-interactive single-shot pipe): stop polling stdin
                             // and continue waiting for Host auth response without false cancellation.

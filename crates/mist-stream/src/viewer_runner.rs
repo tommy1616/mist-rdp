@@ -48,8 +48,8 @@ use windows::Win32::UI::Input::Ime::{
     ImmSetCandidateWindow, ImmSetCompositionWindow,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_ESCAPE, VK_F4, VK_LWIN, VK_MENU,
-    VK_PROCESSKEY, VK_RWIN, VK_SNAPSHOT, VK_SPACE, VK_TAB,
+    GetAsyncKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_ESCAPE, VK_F4, VK_LBUTTON, VK_LWIN,
+    VK_MBUTTON, VK_MENU, VK_PROCESSKEY, VK_RBUTTON, VK_RWIN, VK_SNAPSHOT, VK_SPACE, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
@@ -93,6 +93,7 @@ const WM_APP_OFFLINE: u32 = WM_APP + 8;
 const WM_APP_CONNECTED: u32 = WM_APP + 5;
 const WM_APP_EMBED_SYNC: u32 = WM_APP + 6;
 const WM_APP_CLIPBOARD_FILES: u32 = WM_APP + 7;
+const WM_APP_EMBED_ACTIVATE: u32 = WM_APP + 9;
 
 const IDT_RESIZE_DEBOUNCE: usize = 1;
 const IDT_OWNER_WATCH: usize = 2;
@@ -162,6 +163,18 @@ fn decide_embed_action(
         },
         false,
     )
+}
+
+/// A focus-restore request is honoured only for a connected viewer that is really shown for
+/// the active tab and only while the main window (or this viewer) owns the foreground.
+/// This keeps background tabs and other applications from being pulled forward.
+fn should_focus_active_embed_foreground(
+    connected: bool,
+    visible_applied: bool,
+    bounds_visible: bool,
+    foreground_allowed: bool,
+) -> bool {
+    connected && visible_applied && bounds_visible && foreground_allowed
 }
 
 fn embed_show_target(
@@ -744,6 +757,47 @@ fn apply_embed_window_state(force_activate: bool) -> bool {
         }
     }
     now_visible
+}
+
+/// Explicit focus hand-back from the host after MistRDP regains focus. Unlike a bounds sync,
+/// this never shows or repositions a hidden viewer: it only activates the already-visible
+/// active viewer while the owner is foreground.
+fn activate_embed_foreground() {
+    let plan = with_ui_ctx(|ctx| {
+        let owner = ctx.embed_owner?;
+        let bounds_visible = ctx.embed_bounds?.visible;
+        Some((
+            ctx.hwnd,
+            owner,
+            ctx.connected,
+            ctx.embed_visible_applied,
+            bounds_visible,
+        ))
+    })
+    .flatten();
+    let Some((hwnd, owner, connected, visible_applied, bounds_visible)) = plan else {
+        return;
+    };
+    let fg = unsafe { GetForegroundWindow() };
+    // A held mouse button means a titlebar move or border resize is in progress: never take
+    // foreground from that drag, even if the host thought window focus had settled.
+    let mouse_button_down = unsafe {
+        [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].iter().any(|vk| {
+            (GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000) != 0
+        })
+    };
+    let foreground_allowed = (fg == owner || fg == hwnd) && !mouse_button_down;
+    if should_focus_active_embed_foreground(
+        connected,
+        visible_applied,
+        bounds_visible,
+        foreground_allowed,
+    ) {
+        unsafe {
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+    refresh_viewer_clip_gate();
 }
 
 fn toggle_fullscreen() {
@@ -1363,7 +1417,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             })
             .unwrap_or((false, false));
             let visible_now = if is_embedded {
-                apply_embed_window_state(true)
+                // A fresh connection uses the same visibility rule as any other update: it may
+                // reveal itself only while its tab bounds are visible. Foreground is handed back
+                // explicitly by the host after a window restore, never just because a hidden tab
+                // finished connecting.
+                apply_embed_window_state(false)
             } else {
                 if reveal {
                     unsafe {
@@ -1386,6 +1444,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_APP_EMBED_SYNC => {
             apply_embed_window_state(false);
+            LRESULT(0)
+        }
+        WM_APP_EMBED_ACTIVATE => {
+            activate_embed_foreground();
             LRESULT(0)
         }
         WM_APP_CLIPBOARD_FILES => {
@@ -2010,7 +2072,7 @@ async fn sleep_or_cancel(
                         None => {
                             *cmd_rx = None;
                         }
-                        Some(ViewerStdinCmd::SubmitPassword { .. } | ViewerStdinCmd::SetEmbedBounds { .. }) => {}
+                        Some(ViewerStdinCmd::SubmitPassword { .. } | ViewerStdinCmd::SetEmbedBounds { .. } | ViewerStdinCmd::ActivateEmbed) => {}
                     }
                 }
             }
@@ -2977,6 +3039,20 @@ pub fn run_viewer_from_stdin() -> Result<()> {
                                 }
                                 continue;
                             }
+                            if matches!(cmd, ViewerStdinCmd::ActivateEmbed) {
+                                let raw = embed_slot_stdin.hwnd.load(Ordering::Acquire);
+                                if raw != 0 {
+                                    unsafe {
+                                        let _ = PostMessageW(
+                                            Some(HWND(raw as *mut _)),
+                                            WM_APP_EMBED_ACTIVATE,
+                                            WPARAM(0),
+                                            LPARAM(0),
+                                        );
+                                    }
+                                }
+                                continue;
+                            }
                             if cmd_tx.send(cmd).is_err() {
                                 break;
                             }
@@ -3081,6 +3157,17 @@ mod tests {
             handle_hud_command(HWND::default(), IDM_HUD_TOGGLE_FULLSCREEN);
             assert!(!apply_embed_window_state(false));
         });
+    }
+
+    #[test]
+    fn focus_restore_only_activates_visible_active_viewer_owned_by_foreground() {
+        assert!(should_focus_active_embed_foreground(true, true, true, true));
+        // Another application owns the foreground: never pull MistRDP forward.
+        assert!(!should_focus_active_embed_foreground(true, true, true, false));
+        // A hidden, disconnected, or inactive (bounds invisible) viewer stays out of the way.
+        assert!(!should_focus_active_embed_foreground(true, false, true, true));
+        assert!(!should_focus_active_embed_foreground(false, true, true, true));
+        assert!(!should_focus_active_embed_foreground(true, true, false, true));
     }
 
     #[test]

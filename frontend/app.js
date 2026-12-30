@@ -263,7 +263,7 @@ function toggleActiveAudio() {
   invoke?.('rdp_set_audio_enabled', { sessionId: sess.id, enabled: sess.audioEnabled });
   syncAudioToggleUi(sess);
   notify(sess.audioEnabled ? tr('remoteSoundOn') : tr('remoteSoundOff'));
-  setTimeout(() => sess.canvas?.focus(), 10);
+  setTimeout(() => focusRdpCanvas(sess), 10);
 }
 
 function toggleActiveHookMode() {
@@ -273,7 +273,7 @@ function toggleActiveHookMode() {
   invoke?.('set_keyboard_hook', { enabled: sess.hookEnabled });
   syncHookToggleUi(sess);
   notify(sess.hookEnabled ? tr('hotkeysRemoteNow') : tr('hotkeysLocalNow'));
-  setTimeout(() => sess.canvas?.focus(), 10);
+  setTimeout(() => focusRdpCanvas(sess), 10);
 }
 
 // ── HUD Auto-Hide & Pin ───────────────────────────────────────────────────────
@@ -436,12 +436,28 @@ async function bootstrap() {
     }
   });
   window.__TAURI__?.event?.listen?.('window-focused', () => {
-    if (state.activeTabId === 'home') return;
+    const activeId = state.activeTabId;
+    if (activeId === 'home') return;
     if (document.querySelector('.modal-backdrop.open')) return;
-    const sess = state.sessions.get(state.activeTabId);
+    const tab = state.tabs.find((t) => t.id === activeId);
+    if (tab?.type === 'mist_stream') {
+      // Leaving an RDP canvas focused while its tab is hidden lets WebView restore DOM focus
+      // to that old canvas when the window returns. Drop it, then hand focus to the active
+      // MistStream viewer only after the user is no longer interacting with the chrome.
+      blurInactiveRdpCanvases();
+      invoke?.('set_canvas_focused', { focused: false });
+      if (typeof requestActiveMistViewerFocus === 'function') requestActiveMistViewerFocus();
+      return;
+    }
+    const sess = state.sessions.get(activeId);
     if (sess) {
       sess.locksSynced = false;
-      setTimeout(() => sess.canvas?.focus(), 10);
+      setTimeout(() => {
+        if (state.activeTabId !== activeId || state.sessions.get(activeId) !== sess) return;
+        if (focusRdpCanvas(sess)) {
+          invoke?.('set_canvas_focused', { focused: true });
+        }
+      }, 10);
     }
   });
   document.addEventListener('visibilitychange', () => {
@@ -640,6 +656,7 @@ function sendInputFrame(kind, sid, body) {
 }
 
 function sendKey(sid, scancode, extended, pressed) {
+  if (state.activeTabId !== sid) return;
   const flags = (extended ? 1 : 0) | (pressed ? 2 : 0);
   if (!sendInputFrame(0x10, sid, [scancode, flags])) {
     invoke?.('rdp_key', { sessionId: sid, scancode, extended, pressed });
@@ -647,6 +664,7 @@ function sendKey(sid, scancode, extended, pressed) {
 }
 
 function sendUnicode(sid, codeUnit, pressed) {
+  if (state.activeTabId !== sid) return;
   if (!sendInputFrame(0x11, sid, [codeUnit & 0xff, codeUnit >> 8, pressed ? 1 : 0])) {
     invoke?.('rdp_unicode', { sessionId: sid, codeUnit, pressed });
   }
@@ -654,6 +672,7 @@ function sendUnicode(sid, codeUnit, pressed) {
 
 const MOUSE_ACTIONS = { move: 0, down: 1, up: 2, wheel: 3, hwheel: 4 };
 function sendMouse(sid, x, y, button, action, wheelDelta) {
+  if (state.activeTabId !== sid) return;
   const d = wheelDelta & 0xffff;
   if (!sendInputFrame(0x12, sid, [x & 0xff, x >> 8, y & 0xff, y >> 8, button, MOUSE_ACTIONS[action], d & 0xff, d >> 8])) {
     invoke?.('rdp_mouse', { sessionId: sid, x, y, button, action, wheelDelta });
@@ -837,7 +856,11 @@ function handleSessionStatus(payload) {
     renderActiveRdpChrome(sess);
     if (payload.state === 'connected' && !document.querySelector('.modal-backdrop.open')) {
       sess.locksSynced = false;
-      setTimeout(() => sess.canvas?.focus(), 20);
+      setTimeout(() => {
+        if (focusRdpCanvas(sess)) {
+          invoke?.('set_canvas_focused', { focused: true });
+        }
+      }, 20);
     }
     // The window may have been resized while this session was still connecting (the observer
     // skips sessions that are not connected yet), so re-check once the session is up.
@@ -942,11 +965,48 @@ function renderTabs() {
   }).join('');
 }
 
+function rdpCanvasTabActive(sid) {
+  if (state.activeTabId !== sid) return false;
+  const tab = state.tabs.find((t) => t.id === sid);
+  return Boolean(tab && tab.type === 'rdp' && state.sessions.has(sid));
+}
+
+function blurInactiveRdpCanvases() {
+  let blurred = false;
+  for (const [sid, sess] of state.sessions.entries()) {
+    if (sid === state.activeTabId) continue;
+    if (typeof sess.canvas?.blur === 'function') {
+      sess.canvas.blur();
+      blurred = true;
+    }
+  }
+  return blurred;
+}
+
+// Delayed focus calls must re-check the tab that is selected when the timer actually fires.
+function focusRdpCanvas(sess) {
+  if (!sess || state.sessions.get(sess.id) !== sess) return false;
+  if (!rdpCanvasTabActive(sess.id)) return false;
+  if (typeof appGate !== 'undefined' && appGate.locked) return false;
+  if (state.gateVisible) return false;
+  if (typeof document.querySelector === 'function'
+    && document.querySelector('dialog[open], .modal-backdrop.open')) return false;
+  if (!sess.canvas?.classList?.contains('active')) return false;
+  sess.canvas.focus();
+  return document.activeElement === sess.canvas;
+}
+
 function selectTab(id) {
   if (appGate.locked) return;
   const prevId = state.activeTabId;
+  const prevSess = state.sessions.get(prevId);
   if (prevId !== 'home' && prevId !== id) {
     releaseSessionModifiers(prevId);
+  }
+  // Blur synchronously while the window still has focus. Merely dropping .active relies on
+  // the next style/layout pass, which may not run before an embedded viewer takes foreground.
+  if (prevId !== id && prevSess) {
+    prevSess.canvas?.blur?.();
   }
 
   state.activeTabId = id;
@@ -979,13 +1039,13 @@ function selectTab(id) {
     const sess = state.sessions.get(id);
     if (sess) {
       sess.locksSynced = false;
+      invoke?.('set_canvas_focused', { focused: false });
       invoke?.('set_active_rdp_tab', { sessionId: id });
       invoke?.('set_keyboard_hook', { enabled: sess.hookEnabled });
       renderActiveRdpChrome(sess);
       scheduleAutoResize(250);
       setTimeout(() => {
-        sess.canvas.focus();
-        if (document.activeElement === sess.canvas) {
+        if (focusRdpCanvas(sess)) {
           invoke?.('set_canvas_focused', { focused: true });
         }
       }, 20);
@@ -1254,9 +1314,17 @@ function bindCanvasInput(canvas, sid) {
     if (e.button >= 3) e.stopPropagation();
   });
   canvas.addEventListener('focus', () => {
+    if (!rdpCanvasTabActive(sid) || !canvas.classList.contains('active')) {
+      canvas.blur();
+      return;
+    }
     invoke?.('set_canvas_focused', { focused: true });
   });
   canvas.addEventListener('blur', () => {
+    const now = document.activeElement;
+    if (now && now !== canvas && now.classList?.contains('rdp-canvas') && now.classList.contains('active')) {
+      return;
+    }
     invoke?.('set_canvas_focused', { focused: false });
   });
 
@@ -1271,7 +1339,7 @@ function bindCanvasInput(canvas, sid) {
 
   canvas.addEventListener('mousedown', (e) => {
     e.preventDefault();
-    canvas.focus();
+    if (rdpCanvasTabActive(sid)) canvas.focus();
     const [x, y] = mapCoords(e);
     sendMouse(sid, x, y, e.button, 'down', 0);
   });
@@ -1356,6 +1424,7 @@ function bindCanvasInput(canvas, sid) {
     || e.keyCode === 16 || e.keyCode === 17 || e.keyCode === 18;
 
   canvas.addEventListener('keydown', (e) => {
+    if (!rdpCanvasTabActive(sid)) return;
     if (e.isComposing && !isPureModifierKey(e)) return;
 
     // On macOS (or non-Windows), sync CapsLock/NumLock/ScrollLock state on first keypress after focus
@@ -1439,6 +1508,7 @@ function bindCanvasInput(canvas, sid) {
   });
 
   canvas.addEventListener('keyup', (e) => {
+    if (!rdpCanvasTabActive(sid)) return;
     if (e.isComposing && !isPureModifierKey(e)) return;
     if (e.code === 'Pause') {
       e.preventDefault();
@@ -1451,6 +1521,7 @@ function bindCanvasInput(canvas, sid) {
   });
 
   canvas.addEventListener('compositionend', (e) => {
+    if (!rdpCanvasTabActive(sid)) return;
     const text = e.data || '';
     for (let i = 0; i < text.length; i++) {
       const cu = text.charCodeAt(i);
@@ -1719,7 +1790,7 @@ function wireUiEvents() {
     if (state.activeTabId !== 'home') {
       invoke?.('rdp_remote_action', { sessionId: state.activeTabId, action: 'snip_screenshot' });
       const sess = state.sessions.get(state.activeTabId);
-      setTimeout(() => sess?.canvas?.focus(), 20);
+      setTimeout(() => focusRdpCanvas(sess), 20);
     }
   };
   $('hudResSelect').onchange = () => {
@@ -1733,7 +1804,7 @@ function wireUiEvents() {
     sess.lastAutoResize = null;
     invoke?.('rdp_resize', { sessionId: sess.id, width: w, height: h, scale: desktopScaleFor(sess) });
     notify(tr('resolutionValue', { w, h }));
-    setTimeout(() => sess.canvas?.focus(), 20);
+    setTimeout(() => focusRdpCanvas(sess), 20);
   };
   $('btnHudMinimize').onclick = () => {
     releaseActiveSessionModifiers();

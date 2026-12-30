@@ -234,6 +234,22 @@ pub fn sync_embedded_viewers_for_app(app: &AppHandle) {
     let _ = app;
 }
 
+/// Focus may be handed back to an embedded viewer only when it belongs to the currently
+/// selected, unsuppressed MistStream tab, has visible bounds, and the main window is foreground.
+/// The UI asks for this after regaining focus; it never pulls MistRDP out of another application.
+fn should_activate_embedded_viewer(
+    active_session_id: Option<&str>,
+    target_session_id: &str,
+    suppressed: bool,
+    bounds: Option<EmbedBounds>,
+    foreground_is_owner: bool,
+) -> bool {
+    !suppressed
+        && active_session_id == Some(target_session_id)
+        && bounds.is_some_and(|b| b.visible)
+        && foreground_is_owner
+}
+
 pub fn set_embed_suppressed(app: &AppHandle, suppressed: bool) {
     {
         let mut lay = embed_layout().lock().unwrap_or_else(|e| e.into_inner());
@@ -1136,19 +1152,10 @@ pub async fn mist_connect(
                 read_webview_window_geometry(&win)
             {
                 let mut lay = embed_layout().lock().unwrap_or_else(|e| e.into_inner());
-                lay.active_session_id = Some(session_id.clone());
+                // Do not make a brand-new viewer active here: only the frontend tab selection
+                // (mist_sync_embed_layout) decides which tab may be shown and take focus.
                 let bounds = compute_embed_bounds(
-                    x,
-                    y,
-                    w,
-                    h,
-                    scale,
-                    lay.top_inset_css,
-                    vis,
-                    min,
-                    max,
-                    fs,
-                    !lay.suppressed,
+                    x, y, w, h, scale, lay.top_inset_css, vis, min, max, fs, false,
                 );
                 lay.last_sent.insert(session_id.clone(), bounds);
                 (Some(hwnd), Some(bounds), true)
@@ -1349,6 +1356,51 @@ pub fn mist_sync_embed_layout(
 }
 
 #[tauri::command]
+pub fn mist_focus_active_viewer(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<bool, String> {
+    let app_locked = state
+        .security
+        .lock()
+        .map(|s| s.status().locked)
+        .unwrap_or(true);
+    let (active, suppressed, bounds) = {
+        let lay = embed_layout().lock().unwrap_or_else(|e| e.into_inner());
+        (
+            lay.active_session_id.clone(),
+            lay.suppressed || app_locked,
+            lay.last_sent.get(&session_id).copied(),
+        )
+    };
+    #[cfg(windows)]
+    let foreground_is_owner = app
+        .get_webview_window("main")
+        .and_then(|win| win.hwnd().ok())
+        .is_some_and(|owner| {
+            let fg = unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow()
+            };
+            !fg.is_null() && fg as isize == owner.0 as isize
+        });
+    #[cfg(not(windows))]
+    let foreground_is_owner = false;
+
+    if !should_activate_embedded_viewer(
+        active.as_deref(),
+        &session_id,
+        suppressed,
+        bounds,
+        foreground_is_owner,
+    ) {
+        return Ok(false);
+    }
+    send_viewer_cmd(&session_id, &ViewerStdinCmd::ActivateEmbed)?;
+    Ok(true)
+}
+
+#[tauri::command]
 pub fn mist_disconnect_session(session_id: String) -> Result<(), String> {
     if send_viewer_cmd(&session_id, &ViewerStdinCmd::Disconnect).is_err() {
         let proc = {
@@ -1426,5 +1478,27 @@ mod tests {
         assert_eq!(compute_embed_bounds(0, 0, 1280, 820, 1.0, 40.0, true, true, false, false, true), hidden);
         assert_eq!(compute_embed_bounds(0, 0, 1280, 820, 1.0, 40.0, true, false, false, false, false), hidden);
         assert_eq!(compute_embed_bounds(0, 0, 40, 80, 1.0, 40.0, true, false, false, false, true), hidden);
+    }
+
+    #[test]
+    fn embedded_focus_handback_requires_active_visible_tab_and_owner_foreground() {
+        let vis = Some(EmbedBounds {
+            visible: true,
+            x: 10,
+            y: 50,
+            width: 800,
+            height: 600,
+        });
+        let hid = Some(EmbedBounds::default());
+        assert!(should_activate_embedded_viewer(Some("B"), "B", false, vis, true));
+        // A different tab is selected: never hand focus to B.
+        assert!(!should_activate_embedded_viewer(Some("C"), "B", false, vis, true));
+        // A modal, locked app, or suppressed embed blocks activation.
+        assert!(!should_activate_embedded_viewer(Some("B"), "B", true, vis, true));
+        // Other applications own the foreground.
+        assert!(!should_activate_embedded_viewer(Some("B"), "B", false, vis, false));
+        // Non-selected/invisible bounds stay hidden.
+        assert!(!should_activate_embedded_viewer(Some("B"), "B", false, hid, true));
+        assert!(!should_activate_embedded_viewer(Some("B"), "B", false, None, true));
     }
 }

@@ -1864,12 +1864,13 @@ fn main() {
             mist_bridge::mist_auth_cancel,
             mist_bridge::mist_disconnect_session,
             mist_bridge::mist_sync_embed_layout,
+            mist_bridge::mist_focus_active_viewer,
         ];
         move |invoke: tauri::ipc::Invoke<tauri::Wry>| {
             let command = invoke.message.command();
             let allowed_while_locked = matches!(command, "app_security_status" | "app_unlock" |
                 "biometric_status" | "biometric_unlock_app" |
-                "mist_sync_embed_layout" | "set_app_theme" |
+                "mist_sync_embed_layout" | "mist_focus_active_viewer" | "set_app_theme" |
                 "win_minimize" | "win_toggle_maximize" | "win_set_fullscreen" | "win_is_fullscreen" | "win_start_drag" | "win_close");
             if !allowed_while_locked {
                 let webview = invoke.message.webview();
