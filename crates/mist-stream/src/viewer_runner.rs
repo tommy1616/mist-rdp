@@ -120,6 +120,10 @@ enum EmbedWinAction {
         h: i32,
         activate: bool,
     },
+    /// Re-show a viewer that was hidden (minimized app / inactive tab) while it was in its own
+    /// borderless fullscreen. Keeping the fullscreen monitor rect avoids falling back to the
+    /// windowed viewport (and asking the host to reconfigure MistVDD/capture) on return.
+    ShowFullscreen,
 }
 
 fn decide_embed_action(
@@ -134,13 +138,18 @@ fn decide_embed_action(
     };
     let can_show = connected && b.visible && b.width >= 64 && b.height >= 64;
     if !can_show {
-        if was_visible || fullscreen {
-            return (EmbedWinAction::Hide, false);
+        if was_visible {
+            return (EmbedWinAction::Hide, fullscreen);
         }
-        return (EmbedWinAction::Noop, false);
+        return (EmbedWinAction::Noop, fullscreen);
     }
     if fullscreen {
-        return (EmbedWinAction::Noop, true);
+        let action = if was_visible {
+            EmbedWinAction::Noop
+        } else {
+            EmbedWinAction::ShowFullscreen
+        };
+        return (action, true);
     }
     let activate = force_activate || !was_visible;
     (
@@ -153,6 +162,33 @@ fn decide_embed_action(
         },
         false,
     )
+}
+
+fn embed_show_target(
+    action: EmbedWinAction,
+    fullscreen_rect: RECT,
+) -> Option<(i32, i32, i32, i32, bool)> {
+    match action {
+        EmbedWinAction::ShowAt {
+            x,
+            y,
+            w,
+            h,
+            activate,
+        } => Some((x, y, w, h, activate)),
+        EmbedWinAction::ShowFullscreen => {
+            let w = fullscreen_rect.right - fullscreen_rect.left;
+            let h = fullscreen_rect.bottom - fullscreen_rect.top;
+            (w >= 64 && h >= 64).then_some((
+                fullscreen_rect.left,
+                fullscreen_rect.top,
+                w,
+                h,
+                true,
+            ))
+        }
+        EmbedWinAction::Noop | EmbedWinAction::Hide => None,
+    }
 }
 
 // Command IDs are shared with `viewer_hud` (`IDM_HUD_*`).
@@ -234,6 +270,7 @@ struct UiContext {
     held_buttons: [bool; 5],
     last_click: POINT,
     fullscreen: bool,
+    fullscreen_rect: RECT,
     saved_style: i32,
     saved_rect: RECT,
     hook: Option<HHOOK>,
@@ -595,7 +632,9 @@ fn apply_embed_window_state(force_activate: bool) -> bool {
         ctx.fullscreen = next_fs;
         match action {
             EmbedWinAction::Hide => ctx.embed_visible_applied = false,
-            EmbedWinAction::ShowAt { .. } => ctx.embed_visible_applied = true,
+            EmbedWinAction::ShowAt { .. } | EmbedWinAction::ShowFullscreen => {
+                ctx.embed_visible_applied = true
+            }
             EmbedWinAction::Noop => {}
         }
         Some((ctx.hwnd, owner, action, was_visible, ctx.embed_visible_applied))
@@ -609,6 +648,10 @@ fn apply_embed_window_state(force_activate: bool) -> bool {
     // Focus and visibility both matter: embedded viewers used to stay clip-active while the
     // main MistRDP window was in the background.
     refresh_viewer_clip_gate();
+    let show_target = embed_show_target(
+        action,
+        with_ui_ctx(|ctx| ctx.fullscreen_rect).unwrap_or_default(),
+    );
 
     match action {
         EmbedWinAction::Noop => {}
@@ -625,13 +668,10 @@ fn apply_embed_window_state(force_activate: bool) -> bool {
             }
             viewer_hud::sync_hud_position();
         }
-        EmbedWinAction::ShowAt {
-            x,
-            y,
-            w,
-            h,
-            activate,
-        } => {
+        EmbedWinAction::ShowAt { .. } | EmbedWinAction::ShowFullscreen => {
+            let Some((x, y, w, h, activate)) = show_target else {
+                return now_visible;
+            };
             let mut cur_rc = RECT::default();
             let same_rect = unsafe { GetWindowRect(hwnd, &mut cur_rc).is_ok() }
                 && cur_rc.left == x
@@ -737,6 +777,7 @@ fn toggle_fullscreen() {
                 let _ = with_ui_ctx_mut(|ctx| {
                     ctx.saved_style = cur_style;
                     ctx.saved_rect = cur_rect;
+                    ctx.fullscreen_rect = mi.rcMonitor;
                     ctx.fullscreen = true;
                 });
                 if !is_embedded {
@@ -2827,6 +2868,7 @@ fn run_viewer_with_cmds(
                 held_buttons: [false; 5],
                 last_click: POINT { x: 640, y: 380 },
                 fullscreen: false,
+                fullscreen_rect: RECT::default(),
                 saved_style: 0,
                 saved_rect: RECT::default(),
                 hook,
@@ -3095,9 +3137,84 @@ mod tests {
         assert_eq!(decide_embed_action(true, false, true, hid, false), (EmbedWinAction::Hide, false));
         // Tiny bounds also hide window cleanly
         assert_eq!(decide_embed_action(true, false, true, tiny, false), (EmbedWinAction::Hide, false));
-        // Fullscreen stays fullscreen while tab stays visible, exits fullscreen & hides when suppressed
+        // Fullscreen stays fullscreen while visible; minimizing the app or switching tabs hides
+        // the viewer temporarily without discarding its fullscreen state.
         assert_eq!(decide_embed_action(true, true, true, vis, false), (EmbedWinAction::Noop, true));
-        assert_eq!(decide_embed_action(true, true, true, hid, false), (EmbedWinAction::Hide, false));
+        assert_eq!(decide_embed_action(true, true, true, hid, false), (EmbedWinAction::Hide, true));
+        assert_eq!(decide_embed_action(true, true, false, hid, false), (EmbedWinAction::Noop, true));
+        assert_eq!(decide_embed_action(true, true, true, tiny, false), (EmbedWinAction::Hide, true));
+        // Returning brings the same fullscreen rect back instead of a windowed viewport.
+        assert_eq!(
+            decide_embed_action(true, true, false, vis, false),
+            (EmbedWinAction::ShowFullscreen, true)
+        );
+    }
+
+    #[test]
+    fn fullscreen_restore_after_hide_does_not_request_windowed_resize() {
+        let fullscreen_rect = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let windowed = Some(EmbedBounds {
+            visible: true,
+            x: 100,
+            y: 144,
+            width: 1272,
+            height: 772,
+        });
+        let hidden = Some(EmbedBounds {
+            visible: false,
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        });
+        let (_, _, fullscreen_w, fullscreen_h, _) =
+            embed_show_target(EmbedWinAction::ShowFullscreen, fullscreen_rect)
+                .expect("fullscreen target");
+        let applied_fullscreen =
+            crate::vdd::clamp_vdd_dims(fullscreen_w as u32, fullscreen_h as u32);
+
+        // Entering fullscreen asks the host for monitor-sized output exactly once.
+        assert_eq!(applied_fullscreen, crate::vdd::clamp_vdd_dims(1920, 1080));
+
+        // Minimize or switch tab: window is hidden, but fullscreen and host size stay intact.
+        let (hide_action, fullscreen) = decide_embed_action(true, true, true, hidden, false);
+        assert_eq!(hide_action, EmbedWinAction::Hide);
+        assert!(fullscreen);
+        let (windowed_action, fullscreen) = decide_embed_action(true, true, true, windowed, true);
+        assert_eq!(windowed_action, EmbedWinAction::Noop);
+        assert!(fullscreen);
+
+        // Restore while the main window is back at its smaller windowed viewport: the viewer
+        // targets the stored fullscreen rect again, so its client dimensions still match
+        // `last_sent_resize` and no EV_RESIZE is emitted.
+        let (restore_action, fullscreen) = decide_embed_action(true, fullscreen, false, windowed, false);
+        assert_eq!(restore_action, EmbedWinAction::ShowFullscreen);
+        assert!(fullscreen);
+        let (_, _, restore_w, restore_h, activate) =
+            embed_show_target(restore_action, fullscreen_rect).expect("restore target");
+        assert_eq!((restore_w, restore_h), (1920, 1080));
+        assert_eq!(
+            crate::vdd::clamp_vdd_dims(restore_w as u32, restore_h as u32),
+            applied_fullscreen
+        );
+        assert!(activate);
+
+        // Explicitly leaving fullscreen still targets the windowed tab and legitimately requests a
+        // resize back to its viewport dimensions.
+        let (exit_action, fullscreen) = decide_embed_action(true, false, false, windowed, true);
+        assert!(!fullscreen);
+        let (x, y, w, h, activate) =
+            embed_show_target(exit_action, fullscreen_rect).expect("windowed target");
+        assert_eq!((x, y, w, h, activate), (100, 144, 1272, 772, true));
+        assert_ne!(
+            crate::vdd::clamp_vdd_dims(w as u32, h as u32),
+            applied_fullscreen
+        );
     }
 
     #[test]
