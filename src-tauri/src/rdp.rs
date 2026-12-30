@@ -215,9 +215,10 @@ impl ironrdp_cliprdr::backend::CliprdrBackend for LoggingCliprdrBackend {
             }
             CliprdrCallbackPolicy::SendEmptyFormatList => {
                 // Keep the CLIPRDR state machine moving without reading the local clipboard.
-                // On focus return SyncClipboard forwards the real local formats.
+                // Preserve protocol-only provenance through the queue so a refocus before
+                // dequeue cannot make this empty reply look like a synced local clipboard.
                 info!(seq, "CLIPRDR backend: clipboard IO blocked; answering MonitorReady with an empty format list");
-                self.proxy.send_clipboard_message(ClipboardMessage::SendInitiateCopy(Vec::new()));
+                self.proxy.send_protocol_format_list_empty();
             }
             _ => {}
         }
@@ -1566,7 +1567,12 @@ fn normalize_desktop_scale(scale: u32) -> u32 {
 pub enum SessionInput {
     Quality { lossless: bool, reply: oneshot::Sender<bool> },
     FastPath(Vec<FastPathInputEvent>),
-    Clipboard(ClipboardMessage),
+    Clipboard {
+        message: ClipboardMessage,
+        /// True only for the synthetic empty FormatList sent to finish MonitorReady while
+        /// local clipboard IO was blocked. It must never advance `last_forwarded_seq`.
+        from_protocol_reply: bool,
+    },
     CancelPaste,
     SyncClipboard,
     Resize { width: u16, height: u16, scale: u32 },
@@ -1593,10 +1599,46 @@ impl core::fmt::Debug for SessionClipboardProxy {
     }
 }
 
+impl SessionClipboardProxy {
+    /// Enqueue the MonitorReady handshake reply without local clipboard data.
+    fn send_protocol_format_list_empty(&self) {
+        let _ = self.tx.send(SessionInput::Clipboard {
+            message: ClipboardMessage::SendInitiateCopy(Vec::new()),
+            from_protocol_reply: true,
+        });
+    }
+}
+
 impl ClipboardMessageProxy for SessionClipboardProxy {
     fn send_clipboard_message(&self, message: ClipboardMessage) {
-        let _ = self.tx.send(SessionInput::Clipboard(message));
+        let _ = self.tx.send(SessionInput::Clipboard {
+            message,
+            from_protocol_reply: false,
+        });
     }
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClipboardMessageOrigin {
+    /// Snapshot/empty indication from the native OS clipboard backend, including a genuine
+    /// user clipboard clear. When active+foreground this may commit the OS sequence.
+    LocalClipboardSnapshot,
+    /// Synthetic empty FormatList used only to finish the MonitorReady handshake.
+    ProtocolFormatListReply,
+}
+
+#[cfg(windows)]
+fn should_record_forwarded_clipboard_seq(
+    origin: ClipboardMessageOrigin,
+    is_active_tab: bool,
+    is_copy_msg: bool,
+    clipboard_io_allowed: bool,
+) -> bool {
+    origin == ClipboardMessageOrigin::LocalClipboardSnapshot
+        && is_active_tab
+        && is_copy_msg
+        && clipboard_io_allowed
 }
 
 static NEXT_SESSION_GEN: AtomicU64 = AtomicU64::new(1);
@@ -3262,7 +3304,7 @@ async fn run_session(
                                         }
                                     }
                                 }
-                                SessionInput::Clipboard(cb_msg) => {
+                                SessionInput::Clipboard { message: cb_msg, from_protocol_reply } => {
                                     // Recheck at dequeue: focus can change while native clipboard work runs.
                                     let is_active_tab = active_clip_gen.load(Ordering::Acquire) == session_gen;
                                     #[cfg(windows)]
@@ -3315,10 +3357,17 @@ async fn run_session(
                                                 | ClipboardMessage::SendInitiateFileCopy(_)
                                         );
                                         #[cfg(windows)]
-                                        let forwarded_seq = (is_active_tab
-                                            && is_copy_msg
-                                            && clipboard_io_allowed)
-                                            .then(current_clipboard_seq);
+                                        let forwarded_seq = should_record_forwarded_clipboard_seq(
+                                            if from_protocol_reply {
+                                                ClipboardMessageOrigin::ProtocolFormatListReply
+                                            } else {
+                                                ClipboardMessageOrigin::LocalClipboardSnapshot
+                                            },
+                                            is_active_tab,
+                                            is_copy_msg,
+                                            clipboard_io_allowed,
+                                        )
+                                        .then(current_clipboard_seq);
                                         let kind = match &cb_msg {
                                             ClipboardMessage::SendInitiateCopy(f) if f.is_empty() => "SendInitiateCopy(empty)",
                                             ClipboardMessage::SendInitiateCopy(_) => "SendInitiateCopy",
@@ -3375,7 +3424,7 @@ async fn run_session(
                                                             }
                                                         }
                                                         #[cfg(not(windows))]
-                                                        let _ = (write_ok, is_copy_msg);
+                                                        let _ = (write_ok, is_copy_msg, from_protocol_reply);
                                                     }
                                                     Err(e) => {
                                                         warn!(session_id = %sid, kind, %e, "Failed encoding CLIPRDR SVC messages");
@@ -4629,6 +4678,62 @@ mod tests {
                 _ => Ignore,
             }
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn queued_protocol_empty_format_list_does_not_mark_clipboard_synced_after_refocus() {
+        use ClipboardMessageOrigin::*;
+        use CliprdrCallback::*;
+        use CliprdrCallbackPolicy::*;
+
+        let active = Arc::new(AtomicU64::new(7));
+        let foreground = Arc::new(AtomicBool::new(false));
+        let gate = WinClipGate::new(7, active, foreground.clone());
+        gate.note_monitor_ready(); // MonitorReady arrived while the window was unfocused.
+
+        // 1) on_request_format_list is blocked from clipboard IO and queues a protocol-only
+        //    empty FormatList. The enqueue happens while foreground is false.
+        assert_eq!(cliprdr_callback_policy(MonitorReady, true, false), SendEmptyFormatList);
+        let origin = ProtocolFormatListReply;
+        assert!(!should_record_forwarded_clipboard_seq(origin, true, true, false));
+
+        // 2) The main window regains foreground BEFORE that queued SessionInput is dequeued.
+        foreground.store(true, Ordering::Release);
+        assert!(gate.can_use_local_clipboard());
+
+        // 3) At dequeue all three old conditions are now true: active tab, is_copy_msg, and
+        //    clipboard_io_allowed. The preserved protocol origin must still prevent recording
+        //    the current OS sequence as forwarded.
+        let record = should_record_forwarded_clipboard_seq(
+            origin,
+            true,
+            true,
+            gate.can_use_local_clipboard(),
+        );
+        assert!(!record, "protocol empty reply must never count as a synced local snapshot");
+        if record {
+            gate.record_forwarded_seq(42);
+        }
+        assert!(
+            gate.should_resync_clipboard(42, false),
+            "following SyncClipboard must still send the real local image after refocus"
+        );
+
+        // 4) A genuine local clipboard snapshot (including a legitimate empty clipboard clear
+        //    arriving as SendInitiateCopy(empty)) keeps the existing behavior: when active and
+        //    foreground it commits the sequence and a redundant resync is suppressed.
+        let record = should_record_forwarded_clipboard_seq(
+            LocalClipboardSnapshot,
+            true,
+            true,
+            gate.can_use_local_clipboard(),
+        );
+        assert!(record);
+        if record {
+            gate.record_forwarded_seq(42);
+        }
+        assert!(!gate.should_resync_clipboard(42, false));
     }
 
     fn feed_gfx(gfx: &mut GraphicsPipelineClient, pdu: ironrdp_egfx::pdu::GfxPdu) {
