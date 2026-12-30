@@ -482,7 +482,7 @@ impl RelayCore {
             stats.v1_hello.fetch_add(1, Ordering::Relaxed);
             if fresh {
                 if let Some(o) = other {
-                    let s = format!("P{}:{},{}", o.addr.ip(), o.addr.port(), o.lan);
+                    let s = format!("P{}", qp_candidate_list(o.addr, &o.lan, src));
                     push_safe(out, o_addr_src(src), s.into_bytes(), stats);
                 }
             }
@@ -963,7 +963,7 @@ impl RelayCore {
                 }
 
                 // Send host candidates to viewer
-                let host_cand = format!("{}:{},{}" , host_addr.ip(), host_addr.port(), host_lan);
+                let host_cand = qp_candidate_list(host_addr, &host_lan, src);
                 let mut vp = Vec::with_capacity(4 + host_cand.len());
                 vp.extend_from_slice(b"QP");
                 vp.extend_from_slice(&tag.to_le_bytes());
@@ -1119,12 +1119,26 @@ fn push_viewer_cand_to_host(
     viewer_lan: &str,
     stats: &RelayStats,
 ) {
-    let cand = format!("{}:{},{}" , viewer_addr.ip(), viewer_addr.port(), viewer_lan);
+    let cand = qp_candidate_list(viewer_addr, viewer_lan, host_addr);
     let mut hp = Vec::with_capacity(4 + cand.len());
     hp.extend_from_slice(b"QP");
     hp.extend_from_slice(&tag.to_le_bytes());
     hp.extend_from_slice(cand.as_bytes());
     push_safe(out, host_addr, hp, stats);
+}
+
+/// Candidate list for one side of a `QP` exchange: `public_ip:port,lan_candidates`.
+/// A loopback public address is withheld unless the recipient is also loopback;
+/// otherwise a remote peer would punch its own loopback and hit ICMP port-unreachable.
+/// The packet is still sent (possibly empty after the tag) so legacy hosts create the slot.
+fn qp_candidate_list(peer_addr: SocketAddr, peer_lan: &str, recipient: SocketAddr) -> String {
+    let peer_loopback = peer_addr.ip().to_canonical().is_loopback();
+    let recipient_loopback = recipient.ip().to_canonical().is_loopback();
+    if peer_loopback && !recipient_loopback {
+        peer_lan.to_string()
+    } else {
+        format!("{}:{},{}", peer_addr.ip(), peer_addr.port(), peer_lan)
+    }
 }
 
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
@@ -1474,5 +1488,114 @@ mod tests {
             "192.168.1.10:7701e"
         );
         assert_eq!(sanitize_lan(b"[::1]:8080"), "[::1]:8080");
+    }
+
+    fn remote_v2_host(core: &mut RelayCore, stats: &RelayStats, out: &mut Vec<OutPacket>, addr: SocketAddr, lan: &str, now: u64) {
+        let mut hhello = b"Rh482917".to_vec();
+        hhello.extend_from_slice(&[0xAAu8; 16]);
+        hhello.extend_from_slice(lan.as_bytes());
+        core.handle_packet(&hhello, addr, now, stats, out);
+        assert_eq!(&out[0].data[..2], b"QK");
+    }
+
+    #[test]
+    fn qp_hides_loopback_viewer_address_from_remote_host() {
+        let stats = RelayStats::new();
+        let mut core = RelayCore::new(ProtocolLimits::default());
+        let mut out = Vec::new();
+        let now = 1_700_000_000_000u64;
+        let host_addr: SocketAddr = "203.0.113.5:4001".parse().unwrap();
+        remote_v2_host(&mut core, &stats, &mut out, host_addr, "192.168.1.10:5000", now);
+
+        // Viewer hello from loopback, with a LAN candidate: host QP keeps only the LAN part.
+        let mut vhello = b"Rv482917".to_vec();
+        vhello.extend_from_slice(&101u16.to_le_bytes());
+        vhello.extend_from_slice(b"192.168.1.20:6000");
+        core.handle_packet(&vhello, sa(5001), now + 100, &stats, &mut out);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].to, sa(5001));
+        let expected_vp = [b"QP".as_slice(), &101u16.to_le_bytes(), b"203.0.113.5:4001,192.168.1.10:5000"].concat();
+        assert_eq!(out[0].data, expected_vp);
+        assert_eq!(out[1].to, host_addr);
+        let mut expected_hp = b"QP".to_vec();
+        expected_hp.extend_from_slice(&101u16.to_le_bytes());
+        expected_hp.extend_from_slice(b"192.168.1.20:6000");
+        assert_eq!(out[1].data, expected_hp);
+        assert!(!out[1].data.windows(9).any(|w| w == b"127.0.0.1"));
+
+        // Data-path call site (new tag, no LAN): still sends QP, with nothing after the tag.
+        let mut xv = b"XV482917".to_vec();
+        xv.extend_from_slice(&102u16.to_le_bytes());
+        xv.extend_from_slice(b"ping");
+        core.handle_packet(&xv, sa(5002), now + 200, &stats, &mut out);
+        let hp = out.iter().find(|p| p.to == host_addr && p.data.starts_with(b"QP")).expect("QP to host");
+        assert_eq!(hp.data, [b"QP".as_slice(), &102u16.to_le_bytes()].concat());
+        assert!(out.iter().any(|p| p.to == host_addr && p.data.starts_with(b"QD")));
+    }
+
+    #[test]
+    fn qp_hides_ipv4_mapped_loopback_and_preserves_unchanged_cases() {
+        let stats = RelayStats::new();
+        let now = 1_700_000_000_000u64;
+
+        // IPv4-mapped IPv6 loopback host -> remote viewer: mapped loopback public address hidden.
+        let mut core = RelayCore::new(ProtocolLimits::default());
+        let mut out = Vec::new();
+        let mapped_host: SocketAddr = "[::ffff:127.0.0.1]:4001".parse().unwrap();
+        remote_v2_host(&mut core, &stats, &mut out, mapped_host, "192.168.1.10:5000", now);
+        let remote_viewer: SocketAddr = "198.51.100.7:5001".parse().unwrap();
+        let mut vhello = b"Rv482917".to_vec();
+        vhello.extend_from_slice(&101u16.to_le_bytes());
+        vhello.extend_from_slice(b"192.168.1.20:6000");
+        core.handle_packet(&vhello, remote_viewer, now + 100, &stats, &mut out);
+        assert_eq!(out.len(), 2);
+        let expected_vp = [b"QP".as_slice(), &101u16.to_le_bytes(), b"192.168.1.10:5000"].concat();
+        assert_eq!(out[0].data, expected_vp);
+        assert!(!out[0].data.windows(9).any(|w| w == b"127.0.0.1"));
+
+        // Both remote: exact old payloads, public address first then LAN.
+        let mut core = RelayCore::new(ProtocolLimits::default());
+        remote_v2_host(&mut core, &stats, &mut out, "203.0.113.5:4001".parse().unwrap(), "192.168.1.10:5000", now);
+        core.handle_packet(&vhello, remote_viewer, now + 100, &stats, &mut out);
+        assert_eq!(out.len(), 2);
+        let expected_vp = [b"QP".as_slice(), &101u16.to_le_bytes(), b"203.0.113.5:4001,192.168.1.10:5000"].concat();
+        let expected_hp = [b"QP".as_slice(), &101u16.to_le_bytes(), b"198.51.100.7:5001,192.168.1.20:6000"].concat();
+        assert_eq!(out[0].data, expected_vp);
+        assert_eq!(out[1].data, expected_hp);
+
+        // Both loopback: unchanged, loopback public addresses remain usable for local tests.
+        let mut core = RelayCore::new(ProtocolLimits::default());
+        remote_v2_host(&mut core, &stats, &mut out, sa(4001), "127.0.0.1:5000", now);
+        core.handle_packet(&vhello, sa(5001), now + 100, &stats, &mut out);
+        assert_eq!(out.len(), 2);
+        let expected_vp = [b"QP".as_slice(), &101u16.to_le_bytes(), b"127.0.0.1:4001,127.0.0.1:5000"].concat();
+        let expected_hp = [b"QP".as_slice(), &101u16.to_le_bytes(), b"127.0.0.1:5001,192.168.1.20:6000"].concat();
+        assert_eq!(out[0].data, expected_vp);
+        assert_eq!(out[1].data, expected_hp);
+    }
+
+    #[test]
+    fn legacy_v1_candidate_exchange_hides_loopback_public_address() {
+        let stats = RelayStats::new();
+        let now = 1_700_000_000_000u64;
+
+        // Loopback host -> remote viewer: P carries the host LAN candidate only.
+        let mut core = RelayCore::new(ProtocolLimits::default());
+        let mut out = Vec::new();
+        core.handle_packet(b"h192.168.1.10:5000", sa(4001), now, &stats, &mut out);
+        let remote_viewer: SocketAddr = "198.51.100.7:5001".parse().unwrap();
+        core.handle_packet(b"v192.168.1.20:6000", remote_viewer, now + 100, &stats, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].to, remote_viewer);
+        assert_eq!(out[0].data, b"P192.168.1.10:5000");
+
+        // Loopback viewer -> remote host: P hides the viewer's 127.0.0.1 public address.
+        let mut core = RelayCore::new(ProtocolLimits::default());
+        core.handle_packet(b"v192.168.1.20:6000", sa(5001), now, &stats, &mut out);
+        let remote_host: SocketAddr = "203.0.113.5:4001".parse().unwrap();
+        core.handle_packet(b"h192.168.1.10:5000", remote_host, now + 100, &stats, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].to, remote_host);
+        assert_eq!(out[0].data, b"P192.168.1.20:6000");
     }
 }

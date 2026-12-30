@@ -853,6 +853,39 @@ fn detect_lan_candidate(relay: SocketAddr, port: u16, no_punch: bool) -> String 
     }
 }
 
+const SHIM_RECV_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+
+/// Candidates usable through `relay`: a non-loopback relay must never hand out
+/// loopback, unspecified, or port-0 addresses (the peer would punch itself).
+/// Loopback relays are local tests and keep every candidate.
+fn filter_relay_candidates(relay: SocketAddr, cands: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    if relay.ip().to_canonical().is_loopback() {
+        return cands;
+    }
+    cands
+        .into_iter()
+        .filter(|a| {
+            let ip = a.ip().to_canonical();
+            a.port() != 0 && !ip.is_loopback() && !ip.is_unspecified()
+        })
+        .collect()
+}
+
+/// Decide what a shim UDP receive loop does after a receive error. `ConnectionReset`
+/// (Windows after an ICMP port-unreachable for an earlier send) is transient: retry at
+/// once. Other errors only keep a loop with a stop flag alive, after a short pause so
+/// they cannot busy-spin; loops without a stop flag end instead.
+async fn shim_recv_error_retry(err: &std::io::Error, can_resume: bool) -> bool {
+    if err.kind() == std::io::ErrorKind::ConnectionReset {
+        return true;
+    }
+    if !can_resume {
+        return false;
+    }
+    tokio::time::sleep(SHIM_RECV_ERROR_BACKOFF).await;
+    true
+}
+
 /// Legacy v1 local shim (single default room; kept 100% compatible with Alpha 1-6).
 pub async fn shim(
     relay: SocketAddr,
@@ -902,7 +935,16 @@ pub async fn shim_with_status(
         );
         tokio::spawn(async move {
             let mut b = vec![0u8; 2048];
-            while let Ok((n, from)) = ext.recv_from(&mut b).await {
+            loop {
+                let (n, from) = match ext.recv_from(&mut b).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if !shim_recv_error_retry(&e, false).await {
+                            break;
+                        }
+                        continue;
+                    }
+                };
                 if n == 0 {
                     continue;
                 }
@@ -912,8 +954,10 @@ pub async fn shim_with_status(
                     match b[0] {
                         b'P' if from == relay && !no_punch => {
                             let t = String::from_utf8_lossy(&b[1..n]).to_string();
-                            let new_cands: Vec<SocketAddr> =
-                                t.split(',').filter_map(|x| x.parse().ok()).collect();
+                            let new_cands = filter_relay_candidates(
+                                relay,
+                                t.split(',').filter_map(|x| x.parse().ok()).collect(),
+                            );
                             if let Some((cur, _)) = s.direct {
                                 if !new_cands.contains(&cur) {
                                     s.direct = None;
@@ -956,7 +1000,16 @@ pub async fn shim_with_status(
         tokio::spawn(async move {
             let mut b = vec![0u8; 2049];
             // b[0] receives the loopback marker and is overwritten with the type byte.
-            while let Ok((n, from)) = loc.recv_from(&mut b).await {
+            loop {
+                let (n, from) = match loc.recv_from(&mut b).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if !shim_recv_error_retry(&e, false).await {
+                            break;
+                        }
+                        continue;
+                    }
+                };
                 let dst = {
                     let mut s = st.lock().unwrap();
                     if quinn_addr.is_none() {
@@ -1135,11 +1188,13 @@ async fn get_or_create_host_slot(
                 loc_tx.recv_from(&mut buf[11..]),
             )
             .await;
-            let Ok(Ok((n, _from))) = recv else {
-                if matches!(recv, Ok(Err(_))) {
-                    break;
+            let (n, _from) = match recv {
+                Ok(Ok(v)) => v,
+                Ok(Err(e)) => {
+                    let _ = shim_recv_error_retry(&e, true).await;
+                    continue;
                 }
-                continue;
+                Err(_) => continue,
             };
             let direct = {
                 let mut g = state_tx.lock().unwrap();
@@ -1218,11 +1273,13 @@ pub async fn shim_host_v2(
             while !stop_r.load(Ordering::Acquire) {
                 let recv =
                     tokio::time::timeout(Duration::from_millis(500), ext_r.recv_from(&mut b)).await;
-                let Ok(Ok((n, from))) = recv else {
-                    if matches!(recv, Ok(Err(_))) {
-                        break;
+                let (n, from) = match recv {
+                    Ok(Ok(v)) => v,
+                    Ok(Err(e)) => {
+                        let _ = shim_recv_error_retry(&e, true).await;
+                        continue;
                     }
-                    continue;
+                    Err(_) => continue,
                 };
                 if n == 0 {
                     continue;
@@ -1263,10 +1320,13 @@ pub async fn shim_host_v2(
                                     continue;
                                 }
                                 let cand_str = String::from_utf8_lossy(&b[4..n]);
-                                let cands: Vec<SocketAddr> = cand_str
-                                    .split(',')
-                                    .filter_map(|x| x.trim().parse().ok())
-                                    .collect();
+                                let cands = filter_relay_candidates(
+                                    relay,
+                                    cand_str
+                                        .split(',')
+                                        .filter_map(|x| x.trim().parse().ok())
+                                        .collect(),
+                                );
                                 let pub_ip = cands.first().map(|a| a.ip());
                                 // Ensure slot exists so lookup_peer_ip works even before first QUIC packet.
                                 let _ = get_or_create_host_slot(
@@ -1543,7 +1603,16 @@ pub async fn shim_viewer_v2_any(
         );
         tasks.push(tokio::spawn(async move {
             let mut b = vec![0u8; 2064];
-            while let Ok((n, from)) = ext.recv_from(&mut b).await {
+            loop {
+                let (n, from) = match ext.recv_from(&mut b).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if !shim_recv_error_retry(&e, false).await {
+                            break;
+                        }
+                        continue;
+                    }
+                };
                 if n == 0 {
                     continue;
                 }
@@ -1562,10 +1631,12 @@ pub async fn shim_viewer_v2_any(
                                         status_inner.lock().unwrap().host_offline = false;
                                         if !no_punch {
                                             let t = String::from_utf8_lossy(&b[4..n]);
-                                            let new_cands: Vec<SocketAddr> = t
-                                                .split(',')
-                                                .filter_map(|x| x.trim().parse().ok())
-                                                .collect();
+                                            let new_cands = filter_relay_candidates(
+                                                relay,
+                                                t.split(',')
+                                                    .filter_map(|x| x.trim().parse().ok())
+                                                    .collect(),
+                                            );
                                             if let Some((cur, _)) = s.direct {
                                                 if !new_cands.contains(&cur) {
                                                     s.direct = None;
@@ -1627,7 +1698,16 @@ pub async fn shim_viewer_v2_any(
             // Reserve hdr_len bytes header: ['x'|'X', 'V', id(6|8), tag(2)]
             let mut b = vec![0u8; 2064];
             // b[hdr_len - 1] receives the loopback marker; n includes it.
-            while let Ok((n, from)) = loc.recv_from(&mut b[hdr_len - 1..]).await {
+            loop {
+                let (n, from) = match loc.recv_from(&mut b[hdr_len - 1..]).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if !shim_recv_error_retry(&e, false).await {
+                            break;
+                        }
+                        continue;
+                    }
+                };
                 let direct = {
                     let mut s = st.lock().unwrap();
                     s.quinn = Some(from);
@@ -1872,5 +1952,98 @@ mod tests {
             (EV_KEY, 42, Scan { code: 0x5B, ext: true }, false),
         ];
         assert_eq!(decoded, expected);
+    }
+
+    #[test]
+    fn remote_relay_filters_loopback_unspecified_and_zero_port_candidates() {
+        let remote_relay: SocketAddr = "203.0.113.10:7701".parse().unwrap();
+        let local_relay: SocketAddr = "127.0.0.1:7701".parse().unwrap();
+        let cands: Vec<SocketAddr> = [
+            "127.0.0.1:5000",
+            "[::1]:5000",
+            "[::ffff:127.0.0.1]:5000",
+            "0.0.0.0:5000",
+            "[::]:5000",
+            "192.168.1.5:0",
+            "192.168.1.5:5000",
+            "198.51.100.7:6000",
+        ]
+        .iter()
+        .map(|s| s.parse().unwrap())
+        .collect();
+        let kept: Vec<String> = filter_relay_candidates(remote_relay, cands.clone())
+            .iter()
+            .map(|a| a.to_string())
+            .collect();
+        assert_eq!(kept, ["192.168.1.5:5000", "198.51.100.7:6000"]);
+        assert_eq!(filter_relay_candidates(local_relay, cands.clone()), cands);
+    }
+
+    #[tokio::test]
+    async fn host_shim_keeps_delivering_after_closed_loopback_candidate() {
+        let relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay.local_addr().unwrap();
+        let quinn = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let quinn_addr = quinn.local_addr().unwrap();
+        let handle = shim_host_v2(relay_addr, *b"12345678", [7u8; 16], quinn_addr)
+            .await
+            .unwrap();
+
+        let mut b = [0u8; 2048];
+        let host_addr = tokio::time::timeout(Duration::from_millis(500), async {
+            loop {
+                let (n, from) = relay.recv_from(&mut b).await.unwrap();
+                if n >= 2 && &b[..2] == b"rh" {
+                    return from;
+                }
+            }
+        })
+        .await
+        .expect("host registration");
+
+        // Closed loopback port: every hole-punch probe to it triggers ICMP port-unreachable.
+        let dead = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+        drop(dead);
+
+        let tag = 0x0101u16;
+        let mut qp = b"QP".to_vec();
+        qp.extend_from_slice(&tag.to_le_bytes());
+        qp.extend_from_slice(dead_addr.to_string().as_bytes());
+        relay.send_to(&qp, host_addr).await.unwrap();
+        // Let heartbeat probes hit the dead port so Windows queues ConnectionReset on the shim socket.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let started = Instant::now();
+        let mut last_delivered = None;
+        let mut late = 0u32;
+        let mut q = [0u8; 2048];
+        let mut tick = tokio::time::interval(Duration::from_millis(150));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        while started.elapsed() < Duration::from_millis(2000) {
+            tokio::select! {
+                _ = tick.tick() => {
+                    let mut qd = b"QD".to_vec();
+                    qd.extend_from_slice(&tag.to_le_bytes());
+                    qd.extend_from_slice(b"hello");
+                    relay.send_to(&qd, host_addr).await.unwrap();
+                }
+                res = quinn.recv_from(&mut q) => {
+                    if res.is_ok() {
+                        let at = started.elapsed();
+                        last_delivered = Some(at);
+                        if at >= Duration::from_millis(1500) {
+                            late += 1;
+                        }
+                    }
+                }
+            }
+        }
+        handle.stop();
+        assert!(
+            last_delivered.is_some_and(|at| at >= Duration::from_millis(1500)),
+            "QD delivery stopped after transient receive error: last={last_delivered:?}"
+        );
+        assert!(late >= 2, "expected QD still arriving after 1.5 s, got {late} packets");
     }
 }
