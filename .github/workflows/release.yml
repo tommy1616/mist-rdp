@@ -97,7 +97,7 @@ jobs:
 
   macos:
     needs: check
-    runs-on: macos-15
+    runs-on: [self-hosted, macOS, ARM64, mac-mini]
     env:
       VERSION: ${{ needs.check.outputs.app_version }}
     steps:
@@ -108,12 +108,19 @@ jobs:
       - name: Test and package macOS Apple Silicon
         run: |
           test "$(uname -m)" = arm64
+          if [ "${RUNNER_ENVIRONMENT:-}" = "self-hosted" ]; then
+            export CARGO_TARGET_DIR="$HOME/.cache/mist-rdp-target/app"
+          fi
+          TARGET_DIR="${CARGO_TARGET_DIR:-src-tauri/target}"
           cargo test --locked --manifest-path src-tauri/Cargo.toml --bins
           cargo build --locked --release --manifest-path src-tauri/Cargo.toml
           stage="$(mktemp -d)"
+          mount="$(mktemp -d)"
+          trap 'hdiutil detach "$mount" 2>/dev/null || true; rm -rf "$stage" "$mount"' EXIT
           app="$stage/MistRDP.app"
+          rm -rf dist
           mkdir -p dist "$app/Contents/MacOS" "$app/Contents/Resources"
-          install -m 755 src-tauri/target/release/mist-rdp "$app/Contents/MacOS/mist-rdp"
+          install -m 755 "$TARGET_DIR/release/mist-rdp" "$app/Contents/MacOS/mist-rdp"
           install -m 644 src-tauri/icons/icon.icns "$app/Contents/Resources/icon.icns"
           python3 - "$app/Contents/Info.plist" <<'PY'
           import json, plistlib, sys
@@ -139,9 +146,7 @@ jobs:
           ln -s /Applications "$stage/Applications"
           hdiutil create -volname MistRDP -srcfolder "$stage" -format UDZO "$dmg"
           hdiutil verify "$dmg"
-          mount="$(mktemp -d)"
           hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$dmg"
-          trap 'hdiutil detach "$mount"' EXIT
           test -x "$mount/MistRDP.app/Contents/MacOS/mist-rdp"
           test -L "$mount/Applications"
       - uses: actions/upload-artifact@v4
@@ -257,7 +262,7 @@ jobs:
         include:
           - runner: windows-2025
             kind: windows
-          - runner: macos-15
+          - runner: [self-hosted, macOS, ARM64, mac-mini]
             kind: macos
     runs-on: ${{ matrix.runner }}
     env:
@@ -283,12 +288,18 @@ jobs:
         working-directory: relay
         run: |
           test "$(uname -m)" = arm64
+          if [ "${RUNNER_ENVIRONMENT:-}" = "self-hosted" ]; then
+            export CARGO_TARGET_DIR="$HOME/.cache/mist-rdp-target/relay"
+          fi
+          TARGET_DIR="${CARGO_TARGET_DIR:-target}"
           cargo test --locked
           cargo build --locked --release
           stage="$(mktemp -d)"
+          trap 'rm -rf "$stage"' EXIT
           app="$stage/MistRelay.app"
+          rm -rf ../dist
           mkdir -p ../dist "$app/Contents/MacOS" "$app/Contents/Resources"
-          install -m 755 target/release/mist-relay "$app/Contents/MacOS/mist-relay"
+          install -m 755 "$TARGET_DIR/release/mist-relay" "$app/Contents/MacOS/mist-relay"
           install -m 644 assets/icon.icns "$app/Contents/Resources/icon.icns"
           python3 - "$app/Contents/Info.plist" <<'PY'
           import os, plistlib, sys
