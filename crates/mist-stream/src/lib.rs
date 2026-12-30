@@ -40,11 +40,15 @@ pub mod cursor_proto;
 pub mod keymap;
 
 #[cfg(windows)]
+pub mod headless_viewer;
+#[cfg(windows)]
 pub mod host_log;
 #[cfg(windows)]
 pub mod host_runner;
 #[cfg(windows)]
 pub mod vdd;
+#[cfg(windows)]
+pub mod viewer_decode;
 #[cfg(windows)]
 pub mod viewer_hud;
 #[cfg(windows)]

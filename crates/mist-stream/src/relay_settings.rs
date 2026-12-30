@@ -25,6 +25,18 @@ pub enum RelayChange {
 
 pub const LEGACY_HOST_SOURCE: &str = "windows-host";
 
+/// Relay candidates configured in the app, in preference order: the shared relay list merged
+/// with the legacy Windows host relay (matching what the GUI uses for device-ID connections).
+pub fn configured_addresses() -> Result<Vec<String>, String> {
+    let settings = RelaySettings::load().map_err(|err| format!("{err:#}"))?;
+    let mut legacy = String::new();
+    #[cfg(windows)]
+    if let Some(cfg) = host_config::load_public_host_config() {
+        legacy = cfg.relay;
+    }
+    Ok(settings.host_addresses(&legacy))
+}
+
 pub fn canonical_address(input: &str) -> Result<String> {
     let (host, port) = net::relay_host_and_port(input)?;
     let host = host.trim_end_matches('.').to_ascii_lowercase();

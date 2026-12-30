@@ -184,6 +184,10 @@ impl MfNv12Decoder {
         })
     }
 
+    pub fn flush(&mut self) {
+        self.decoder.flush();
+    }
+
     pub fn decode_nv12<T>(
         &mut self,
         annex_b: &[u8],

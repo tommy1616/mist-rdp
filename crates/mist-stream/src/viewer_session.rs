@@ -182,6 +182,62 @@ async fn rank_relays_for_host(candidates: &[String], id_bytes: &[u8]) -> RelayRa
     }
 }
 
+/// Dial a literal MistStream direct target (`IP:port`). Shared by the windowed viewer and the
+/// headless automation viewer. Cancellation commands arriving while connecting abort the dial.
+#[cfg(any(windows, target_os = "macos", test))]
+pub async fn dial_direct_host(
+    direct: &str,
+    commands: Option<&mut mpsc::UnboundedReceiver<crate::host_config::ViewerStdinCmd>>,
+) -> Result<(quinn::Connection, quinn::Endpoint), (String, String)> {
+    use crate::host_config::ViewerStdinCmd;
+
+    let addr = direct.parse::<std::net::SocketAddr>().map_err(|_| {
+        (
+            "invalid_direct".to_string(),
+            format!("無效的直連位址: {direct}"),
+        )
+    })?;
+    let endpoint = crate::net::client_endpoint_for(addr).map_err(|e| {
+        (
+            "connect_failed".to_string(),
+            format!("建立直連端點失敗: {e}"),
+        )
+    })?;
+    let connecting = endpoint.connect(addr, "mist").map_err(|e| {
+        (
+            "connect_failed".to_string(),
+            format!("建立直連端點失敗: {e}"),
+        )
+    })?;
+    let dial_fut = async {
+        match tokio::time::timeout(Duration::from_secs(12), connecting).await {
+            Ok(Ok(conn)) => Ok(conn),
+            Ok(Err(e)) => Err((
+                "connect_failed".to_string(),
+                format!("直連主機失敗: {e}"),
+            )),
+            Err(_) => Err((
+                "connect_timeout".to_string(),
+                "連線主機逾時，請確認目標電腦已開啟且網路可達".to_string(),
+            )),
+        }
+    };
+    if let Some(rx) = commands {
+        tokio::select! {
+            res = dial_fut => res.map(|conn| (conn, endpoint)),
+            cmd = rx.recv() => match cmd {
+                Some(ViewerStdinCmd::CancelAuth) | Some(ViewerStdinCmd::Disconnect) => {
+                    endpoint.close(0u32.into(), b"cancelled");
+                    Err(("cancelled".into(), "已取消連線".into()))
+                }
+                _ => Err(("connect_failed".into(), "連線已中止".into())),
+            }
+        }
+    } else {
+        dial_fut.await.map(|conn| (conn, endpoint))
+    }
+}
+
 #[cfg(any(windows, target_os = "macos", test))]
 pub async fn dial_relays(
     opts: &crate::host_config::ViewerLaunchOpts,

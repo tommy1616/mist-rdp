@@ -19,9 +19,12 @@ use crate::viewer_hud::{
     IDM_HUD_TOGGLE_FULLSCREEN, IDM_HUD_TOGGLE_GRAB, IDM_HUD_TOGGLE_REMOTE_IME,
 };
 use crate::win_cursor::{self, CursorShape};
+use crate::viewer_decode::{
+    decode_cpu_packet, decoded_to_bgra_bt709_full, AuxCpuDecoderWorker, CpuPacketStatus,
+    DecodedFrame,
+};
 use anyhow::{Context, Result};
 use openh264::decoder::Decoder;
-use openh264::formats::YUVSource;
 use std::cell::RefCell;
 use std::io::BufRead;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicIsize, AtomicU64, Ordering};
@@ -154,110 +157,12 @@ fn decide_embed_action(
 
 // Command IDs are shared with `viewer_hud` (`IDM_HUD_*`).
 
-#[derive(Default)]
-struct YuvPlanes {
-    width: usize,
-    height: usize,
-    y_stride: usize,
-    u_stride: usize,
-    v_stride: usize,
-    y: Vec<u8>,
-    u: Vec<u8>,
-    v: Vec<u8>,
-}
-
-impl YuvPlanes {
-    fn copy_from_decoded(
-        &mut self,
-        y_plane: &[u8],
-        u_plane: &[u8],
-        v_plane: &[u8],
-        w: usize,
-        h: usize,
-        ys: usize,
-        us: usize,
-        vs: usize,
-    ) {
-        self.width = w;
-        self.height = h;
-        self.y_stride = w;
-        let cw = (w + 1) / 2;
-        let ch = (h + 1) / 2;
-        self.u_stride = cw;
-        self.v_stride = cw;
-        self.y.resize(w * h, 0);
-        self.u.resize(cw * ch, 128);
-        self.v.resize(cw * ch, 128);
-        if ys == w {
-            self.y.copy_from_slice(&y_plane[..w * h]);
-        } else {
-            for r in 0..h {
-                self.y[r * w..(r + 1) * w].copy_from_slice(&y_plane[r * ys..r * ys + w]);
-            }
-        }
-        if us == cw {
-            self.u.copy_from_slice(&u_plane[..cw * ch]);
-        } else {
-            for r in 0..ch {
-                self.u[r * cw..(r + 1) * cw].copy_from_slice(&u_plane[r * us..r * us + cw]);
-            }
-        }
-        if vs == cw {
-            self.v.copy_from_slice(&v_plane[..cw * ch]);
-        } else {
-            for r in 0..ch {
-                self.v[r * cw..(r + 1) * cw].copy_from_slice(&v_plane[r * vs..r * vs + cw]);
-            }
-        }
-    }
-}
-
-#[derive(Default)]
-struct DecodedFrame {
-    main: YuvPlanes,
-    aux: Option<YuvPlanes>,
-}
-
 enum PendingFrame {
     Gpu {
         main: MfGpuFrame,
         aux: Option<MfGpuFrame>,
     },
     Cpu(DecodedFrame),
-}
-
-struct AuxCpuDecoderWorker {
-    req_tx: std::sync::mpsc::SyncSender<(Vec<u8>, YuvPlanes)>,
-    res_rx: std::sync::mpsc::Receiver<Result<Option<YuvPlanes>, YuvPlanes>>,
-}
-
-impl AuxCpuDecoderWorker {
-    fn spawn() -> Result<Self> {
-        let (req_tx, req_rx) = std::sync::mpsc::sync_channel::<(Vec<u8>, YuvPlanes)>(1);
-        let (res_tx, res_rx) =
-            std::sync::mpsc::sync_channel::<Result<Option<YuvPlanes>, YuvPlanes>>(1);
-        std::thread::Builder::new()
-            .name("mist-aux-cpu-dec".into())
-            .spawn(move || {
-                let Ok(mut dec) = Decoder::new() else { return };
-                while let Ok((bs, mut slot)) = req_rx.recv() {
-                    let out = match dec.decode(&bs) {
-                        Ok(Some(yuv)) => {
-                            let (w, h) = yuv.dimensions();
-                            let (ys, us, vs) = yuv.strides();
-                            slot.copy_from_decoded(yuv.y(), yuv.u(), yuv.v(), w, h, ys, us, vs);
-                            Ok(Some(slot))
-                        }
-                        Ok(None) => Ok(None),
-                        Err(_) => Err(slot),
-                    };
-                    if res_tx.send(out).is_err() {
-                        break;
-                    }
-                }
-            })?;
-        Ok(Self { req_tx, res_rx })
-    }
 }
 
 enum VideoDecoder {
@@ -350,60 +255,6 @@ fn with_ui_ctx<R>(f: impl FnOnce(&UiContext) -> R) -> Option<R> {
 
 fn with_ui_ctx_mut<R>(f: impl FnOnce(&mut UiContext) -> R) -> Option<R> {
     UI_CTX.with(|cell| cell.try_borrow_mut().ok()?.as_deref_mut().map(f))
-}
-
-fn decoded_to_bgra_bt709_full(f: &DecodedFrame, out: &mut Vec<u8>) {
-    let m = &f.main;
-    let (w, h) = (m.width, m.height);
-    let half_w = w / 2;
-    out.resize(w * h * 4, 255);
-    #[inline(always)]
-    fn clamp_u8(v: i32) -> u8 {
-        if v < 0 {
-            0
-        } else if v > 255 {
-            255
-        } else {
-            v as u8
-        }
-    }
-    let aux_ok = f.aux.as_ref().filter(|a| a.width == w && a.height == h);
-    for row in 0..h {
-        let y_row = &m.y[row * m.y_stride..row * m.y_stride + w];
-        let uv_row = row >> 1;
-        let mu_row = &m.u[uv_row * m.u_stride..];
-        let mv_row = &m.v[uv_row * m.v_stride..];
-        let dst = &mut out[row * w * 4..(row + 1) * w * 4];
-        for col in 0..w {
-            let y = (y_row[col] as i32) << 8;
-            let (u_raw, v_raw) = if let Some(a) = aux_ok {
-                if (col & 1) != 0 {
-                    let cx = col >> 1;
-                    let ay_row = &a.y[row * a.y_stride..];
-                    (ay_row[cx], ay_row[cx + half_w])
-                } else if (row & 1) == 0 {
-                    let cx = col >> 1;
-                    (mu_row[cx], mv_row[cx])
-                } else {
-                    let cx = col >> 1;
-                    (a.u[uv_row * a.u_stride + cx], a.v[uv_row * a.v_stride + cx])
-                }
-            } else {
-                let cx = col >> 1;
-                (mu_row[cx], mv_row[cx])
-            };
-            let u = (u_raw as i32) - 128;
-            let v = (v_raw as i32) - 128;
-            let r = clamp_u8((y + 403 * v + 128) >> 8);
-            let g = clamp_u8((y - 48 * u - 120 * v + 128) >> 8);
-            let b = clamp_u8((y + 475 * u + 128) >> 8);
-            let o = col * 4;
-            dst[o] = b;
-            dst[o + 1] = g;
-            dst[o + 2] = r;
-            dst[o + 3] = 255;
-        }
-    }
 }
 
 fn compute_video_rect(cw: i32, ch: i32, fw: usize, fh: usize) -> (i32, i32, i32, i32) {
@@ -1897,92 +1748,25 @@ fn process_encoded_frame(
             }
         }
         VideoDecoder::Cpu { main: dec_main, aux_worker } => {
-            let mut slot = shared.recycle_frame.lock().unwrap().take().unwrap_or_default();
-            let dims = if is_444 {
-                let Some((main_bs, aux_bs)) = unpack_avc444_payload(data) else {
+            let slot = shared.recycle_frame.lock().unwrap().take().unwrap_or_default();
+            let (slot, status) =
+                decode_cpu_packet(dec_main, aux_worker, data, is_444, slot);
+            match status {
+                CpuPacketStatus::Frame { width, height, full_444 } => {
+                    shared.using_444.store(full_444, Ordering::Relaxed);
+                    *shared.pending_frame.lock().unwrap() = Some(PendingFrame::Cpu(slot));
+                    Some((width, height))
+                }
+                CpuPacketStatus::Pending => {
+                    *shared.recycle_frame.lock().unwrap() = Some(slot);
+                    None
+                }
+                CpuPacketStatus::Failed | CpuPacketStatus::InvalidPayload => {
                     stats.recovery.request(ctrl_tx, shared.host_now_us());
                     *shared.recycle_frame.lock().unwrap() = Some(slot);
-                    return;
-                };
-                let aux_slot = slot.aux.take().unwrap_or_default();
-                let dispatched = aux_worker.req_tx.send((aux_bs.to_vec(), aux_slot)).is_ok();
-                let main_res = dec_main.decode(main_bs);
-                let aux_res = if dispatched { aux_worker.res_rx.recv().ok() } else { None };
-                match (main_res, aux_res) {
-                    (Ok(Some(myuv)), Some(Ok(Some(aux_planes)))) => {
-                        let (w, h) = myuv.dimensions();
-                        let (ys, us, vs) = myuv.strides();
-                        slot.main.copy_from_decoded(
-                            myuv.y(),
-                            myuv.u(),
-                            myuv.v(),
-                            w,
-                            h,
-                            ys,
-                            us,
-                            vs,
-                        );
-                        slot.aux = Some(aux_planes);
-                        shared.using_444.store(true, Ordering::Relaxed);
-                        Some((w, h))
-                    }
-                    (Ok(Some(myuv)), other) => {
-                        let (w, h) = myuv.dimensions();
-                        let (ys, us, vs) = myuv.strides();
-                        slot.main.copy_from_decoded(
-                            myuv.y(),
-                            myuv.u(),
-                            myuv.v(),
-                            w,
-                            h,
-                            ys,
-                            us,
-                            vs,
-                        );
-                        if let Some(Err(reclaimed)) = other {
-                            slot.aux = Some(reclaimed);
-                            stats.recovery.request(ctrl_tx, shared.host_now_us());
-                        }
-                        shared.using_444.store(false, Ordering::Relaxed);
-                        Some((w, h))
-                    }
-                    (Err(_), other) => {
-                        if let Some(Ok(Some(reclaimed)) | Err(reclaimed)) = other {
-                            slot.aux = Some(reclaimed);
-                        }
-                        stats.recovery.request(ctrl_tx, shared.host_now_us());
-                        None
-                    }
-                    (Ok(None), other) => {
-                        if let Some(Ok(Some(reclaimed)) | Err(reclaimed)) = other {
-                            slot.aux = Some(reclaimed);
-                        }
-                        None
-                    }
+                    None
                 }
-            } else {
-                match dec_main.decode(data) {
-                    Ok(Some(yuv)) => {
-                        let (w, h) = yuv.dimensions();
-                        let (ys, us, vs) = yuv.strides();
-                        slot.main.copy_from_decoded(yuv.y(), yuv.u(), yuv.v(), w, h, ys, us, vs);
-                        slot.aux = None;
-                        shared.using_444.store(false, Ordering::Relaxed);
-                        Some((w, h))
-                    }
-                    Ok(None) => None,
-                    Err(_) => {
-                        stats.recovery.request(ctrl_tx, shared.host_now_us());
-                        None
-                    }
-                }
-            };
-            if dims.is_some() {
-                *shared.pending_frame.lock().unwrap() = Some(PendingFrame::Cpu(slot));
-            } else {
-                *shared.recycle_frame.lock().unwrap() = Some(slot);
             }
-            dims
         }
     };
 
@@ -2201,37 +1985,17 @@ async fn run_network(
         let dial_res: std::result::Result<(quinn::Connection, Option<ShimStatus>), (String, String)> =
             if let Some(ref direct) = opts.direct {
                 eprintln!("[viewer] dialing host directly at {direct}");
-                match direct.parse::<std::net::SocketAddr>() {
-                    Err(_) => Err(("invalid_direct".into(), format!("無效的直連位址: {direct}"))),
-                    Ok(addr) => match client_endpoint_for(addr).and_then(|ep| { let c = ep.connect(addr, "mist")?; Ok((ep, c)) }) {
-                        Err(e) => Err(("connect_failed".into(), format!("建立直連端點失敗: {e}"))),
-                        Ok((ep, connecting)) => {
-                            session_endpoint = Some(ep);
-                            let dial_fut = tokio::time::timeout(Duration::from_secs(12), connecting);
-                            if let Some(rx) = cmd_rx.as_mut() {
-                                tokio::select! {
-                                    res = dial_fut => match res {
-                                        Ok(Ok(c)) => Ok((c, None)),
-                                        Ok(Err(e)) => Err(("connect_failed".into(), format!("直連主機失敗: {e}"))),
-                                        Err(_) => Err(("connect_timeout".into(), "連線主機逾時，請確認目標電腦已開啟且網路可達".into())),
-                                    },
-                                    cmd = rx.recv() => match cmd {
-                                        Some(ViewerStdinCmd::CancelAuth) | Some(ViewerStdinCmd::Disconnect) => {
-                                            shared.stop.store(true, Ordering::Release);
-                                            Err(("cancelled".into(), "已取消連線".into()))
-                                        }
-                                        _ => Err(("connect_failed".into(), "連線已中止".into())),
-                                    }
-                                }
-                            } else {
-                                match dial_fut.await {
-                                    Ok(Ok(c)) => Ok((c, None)),
-                                    Ok(Err(e)) => Err(("connect_failed".into(), format!("直連主機失敗: {e}"))),
-                                    Err(_) => Err(("connect_timeout".into(), "連線主機逾時，請確認目標電腦已開啟且網路可達".into())),
-                                }
-                            }
+                match crate::viewer_session::dial_direct_host(direct, cmd_rx.as_mut()).await {
+                    Ok((conn, ep)) => {
+                        session_endpoint = Some(ep);
+                        Ok((conn, None))
+                    }
+                    Err((code, message)) => {
+                        if code == "cancelled" {
+                            shared.stop.store(true, Ordering::Release);
                         }
-                    },
+                        Err((code, message))
+                    }
                 }
             } else {
                 match crate::viewer_session::dial_relays(&opts, cmd_rx.as_mut()).await {
