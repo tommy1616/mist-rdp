@@ -1,4 +1,7 @@
-use crate::sync::{SyncConfigPublic, SyncManager};
+use crate::sync::{
+    create_webdav_vault, inspect_remote_target, RemoteTargetStatus, SaveSyncConfigInput, SyncConfigPublic,
+    SyncManager, SyncMode,
+};
 use crate::vault::{VaultManager, VaultStatus, write_atomic_text};
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -25,12 +28,19 @@ pub struct WebDavProfile {
     name_path: PathBuf,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct WebDavProfileView {
     pub id: String,
     pub name: String,
     pub status: VaultStatus,
     pub config: SyncConfigPublic,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum SaveConfigOutcome {
+    Saved { profile: WebDavProfileView },
+    MissingRemote,
 }
 
 impl WebDavProfile {
@@ -124,12 +134,84 @@ impl WebDavProfiles {
             .find(|profile| profile.id == id).cloned().ok_or_else(|| "找不到 WebDAV 保管庫".into())
     }
 
-    pub fn has_target(&self, target: &str) -> Result<bool, String> {
+    pub fn has_target(&self, target: &str, exclude_id: Option<&str>) -> Result<bool, String> {
         for profile in self.entries.lock().map_err(|e| e.to_string())?.iter() {
+            if exclude_id == Some(profile.id.as_str()) { continue; }
             let cfg = profile.sync.lock().map_err(|e| e.to_string())?.config_clone();
             if cfg.target_url().is_ok_and(|url| url == target) { return Ok(true); }
         }
         Ok(false)
+    }
+
+    /// Save edits to a registered vault. Changing the target requires the vault to be
+    /// unlocked, an unused destination, and a present file that opens with this vault's
+    /// key; an empty destination is reported for confirmation instead of being created.
+    pub async fn save_config(
+        &self,
+        vault_id: &str,
+        raw_name: &str,
+        mut input: SaveSyncConfigInput,
+        confirm_upload: bool,
+    ) -> Result<SaveConfigOutcome, String> {
+        let profile = self.get(vault_id)?;
+        let _gate = profile.gate.try_lock().map_err(|_| "請等待 WebDAV 操作完成")?;
+        let name = profile_name(raw_name)?.to_owned();
+        input.mode = SyncMode::WebDav;
+        let cfg = input.connection_config().map_err(|e| format!("{e:#}"))?;
+        let requested_target = cfg.target_url().map_err(|e| format!("{e:#}"))?;
+        let configured_target = profile.sync.lock().map_err(|e| e.to_string())?
+            .config_clone().target_url().map_err(|e| format!("{e:#}"))?;
+        if requested_target == configured_target {
+            profile.sync.lock().map_err(|e| e.to_string())?
+                .save_config(input).map_err(|e| format!("{e:#}"))?;
+            profile.set_name(&name).map_err(|e| format!("{e:#}"))?;
+            return Ok(SaveConfigOutcome::Saved { profile: profile.view()? });
+        }
+
+        let _registration = self.registration.lock().await;
+        if self.has_target(&requested_target, Some(&profile.id))? {
+            return Err("這個 WebDAV 位置已被另一個保管庫使用，請改用其他網址或檔名".into());
+        }
+        let master_password = profile.vault.lock().map_err(|e| e.to_string())?
+            .master_password_clone()
+            .map_err(|_| "請先解鎖這個 WebDAV 保管庫，再變更 WebDAV 網址或檔名".to_string())?;
+        let (webdav_password, encrypted) = {
+            let password = profile.sync.lock().map_err(|e| e.to_string())?
+                .connection_password(&cfg, &input);
+            let encrypted = profile.vault.lock().map_err(|e| e.to_string())?
+                .export_encrypted_json().map_err(|e| format!("{e:#}"))?;
+            (password, encrypted)
+        };
+        let previous_name = profile.name()?;
+        let remote = inspect_remote_target(&cfg, webdav_password.as_ref(), &master_password)
+            .await.map_err(|e| format!("{e:#}"))?;
+        let uploaded = match remote {
+            RemoteTargetStatus::SameVault => false,
+            RemoteTargetStatus::Missing if !confirm_upload => {
+                return Ok(SaveConfigOutcome::MissingRemote);
+            }
+            RemoteTargetStatus::Missing => {
+                create_webdav_vault(&cfg, webdav_password.as_deref(), encrypted)
+                    .await.map_err(|e| format!("{e:#}"))?;
+                true
+            }
+        };
+
+        let saved = (|| -> Result<(), String> {
+            profile.set_name(&name).map_err(|e| format!("{e:#}"))?;
+            profile.sync.lock().map_err(|e| e.to_string())?
+                .save_config(input).map_err(|e| format!("{e:#}"))?;
+            Ok(())
+        })();
+        if let Err(error) = saved {
+            let _ = profile.set_name(&previous_name);
+            return Err(if uploaded {
+                format!("已將目前的保管庫上傳到新位置，但本機設定儲存失敗，仍保留原本的設定：{error}")
+            } else {
+                error
+            });
+        }
+        Ok(SaveConfigOutcome::Saved { profile: profile.view()? })
     }
 
     pub fn draft(&self) -> Arc<WebDavProfile> {
@@ -179,10 +261,12 @@ mod tests {
         }
         drop(profiles);
         let reopened = WebDavProfiles::new(&root).unwrap();
-        assert!(reopened.has_target("http://127.0.0.1/dav/Home.json").unwrap());
-        assert!(reopened.has_target("http://127.0.0.1/dav/Work.json").unwrap());
+        assert!(reopened.has_target("http://127.0.0.1/dav/Home.json", None).unwrap());
+        assert!(reopened.has_target("http://127.0.0.1/dav/Work.json", None).unwrap());
         let home = reopened.get(&ids[0]).unwrap();
         let work = reopened.get(&ids[1]).unwrap();
+        assert!(!reopened.has_target("http://127.0.0.1/dav/Home.json", Some(&home.id)).unwrap());
+        assert!(reopened.has_target("http://127.0.0.1/dav/Home.json", Some(&work.id)).unwrap());
         assert_ne!(home.vault.lock().unwrap().status().vault_path, work.vault.lock().unwrap().status().vault_path);
         assert!(work.vault.lock().unwrap().unlock("Home#1234").is_err());
         assert_eq!(home.vault.lock().unwrap().unlock("Home#1234").unwrap().groups[0].name,"Home");
