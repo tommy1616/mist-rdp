@@ -58,6 +58,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring"] }
 
 [dev-dependencies]
 openh264 = "0.9.10"
+quinn = "0.11.12"
 
 [target.'cfg(windows)'.dependencies]
 yuv = { version = "0.8", default-features = false }

@@ -11,7 +11,8 @@
 //! - Passwords and `is_secret: true` keyboard text are zeroized in memory and never written to logs.
 
 use crate::rdp::{
-    build_mouse_fastpath_event, CaptureRegion, ConnectParams, RdpManager, SessionLifecycleEvent,
+    build_mouse_fastpath_event, CaptureRegion, ConnectParams, FrameSnapshot, RdpManager,
+    RegionHash, SessionLifecycleEvent,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
@@ -958,6 +959,7 @@ pub fn build_unicode_text_events(text: &str) -> Vec<FastPathInputEvent> {
 #[derive(Clone, Debug, Serialize)]
 pub struct AutomationSessionSummary {
     pub session_id: String,
+    pub protocol: String,
     pub host: String,
     pub port: u16,
     pub username: String,
@@ -965,18 +967,31 @@ pub struct AutomationSessionSummary {
     pub height: u16,
     pub scale: u32,
     pub state: String,
+    pub view_only: bool,
     pub created_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cert_fingerprint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logon_notice: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub consent_expires_in_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,
 }
 
+#[derive(Clone)]
+enum SessionBackend {
+    Rdp,
+    #[cfg(windows)]
+    Ms(Arc<mist_stream::headless_viewer::MsHeadlessSession>),
+}
+
 struct SessionRecord {
     summary: AutomationSessionSummary,
     state_notify: Arc<Notify>,
+    backend: SessionBackend,
 }
 
 struct AutomationCore {
@@ -990,18 +1005,58 @@ struct AutomationCore {
 }
 
 impl AutomationCore {
+    /// Refresh a MistStream session's summary from its live status. RDP records are kept up to
+    /// date by the lifecycle observer; returns false for RDP.
+    fn refresh_summary(rec: &mut SessionRecord) -> bool {
+        match rec.backend {
+            SessionBackend::Rdp => false,
+            #[cfg(windows)]
+            SessionBackend::Ms(ref ms) => {
+                let st = ms.status();
+                let s = &mut rec.summary;
+                s.state = st.state_str().to_string();
+                s.view_only = st.view_only;
+                s.error_code = st.error_code.clone();
+                s.error_message = st.error_message.clone();
+                s.consent_expires_in_ms = st.consent_expires_in_ms;
+                if st.width > 0 && st.height > 0 {
+                    s.width = st.width;
+                    s.height = st.height;
+                }
+                true
+            }
+        }
+    }
+
     fn list_sessions(&self) -> Vec<AutomationSessionSummary> {
-        let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        let mut out: Vec<_> = map.values().map(|r| r.summary.clone()).collect();
+        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<_> = map
+            .values_mut()
+            .map(|r| {
+                Self::refresh_summary(r);
+                r.summary.clone()
+            })
+            .collect();
         out.sort_by(|a, b| a.created_at.cmp(&b.created_at));
         out
     }
 
     fn require_session(&self, sid: &str) -> std::result::Result<AutomationSessionSummary, ApiError> {
-        let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(sid)
-            .map(|r| r.summary.clone())
-            .ok_or_else(|| ApiError::not_found("session_not_found", format!("找不到自動化連線：{sid}")))
+        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let rec = map.get_mut(sid).ok_or_else(|| {
+            ApiError::not_found("session_not_found", format!("找不到自動化連線：{sid}"))
+        })?;
+        Self::refresh_summary(rec);
+        Ok(rec.summary.clone())
+    }
+
+    fn backend_of(&self, sid: &str) -> std::result::Result<SessionBackend, ApiError> {
+        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let rec = map.get_mut(sid).ok_or_else(|| {
+            ApiError::not_found("session_not_found", format!("找不到自動化連線：{sid}"))
+        })?;
+        Self::refresh_summary(rec);
+        Ok(rec.backend.clone())
     }
 
     fn require_connected(&self, sid: &str) -> std::result::Result<AutomationSessionSummary, ApiError> {
@@ -1015,13 +1070,93 @@ impl AutomationCore {
         Ok(summary)
     }
 
+    fn require_connected_writable(
+        &self,
+        sid: &str,
+    ) -> std::result::Result<AutomationSessionSummary, ApiError> {
+        let summary = self.require_connected(sid)?;
+        if summary.view_only {
+            return Err(ApiError::forbidden(
+                "view_only",
+                "對方僅允許觀看此連線，已拒絕輸入操作",
+            ));
+        }
+        Ok(summary)
+    }
+
+    fn frame_tracker_for(
+        &self,
+        sid: &str,
+        backend: &SessionBackend,
+    ) -> Option<(Arc<std::sync::atomic::AtomicU64>, Arc<Notify>)> {
+        match backend {
+            SessionBackend::Rdp => self.rdp.frame_tracker(sid),
+            #[cfg(windows)]
+            SessionBackend::Ms(ms) => Some(ms.frame_tracker()),
+        }
+    }
+
+    async fn snapshot_for(
+        &self,
+        sid: &str,
+        backend: &SessionBackend,
+        region: Option<CaptureRegion>,
+        hide_cursor: bool,
+    ) -> Result<FrameSnapshot> {
+        match backend {
+            SessionBackend::Rdp => self.rdp.snapshot_frame(sid, region, hide_cursor).await,
+            #[cfg(windows)]
+            SessionBackend::Ms(ms) => {
+                let snap = ms.snapshot_frame().await?;
+                let (rx, ry, rw, rh, crop) =
+                    crate::rdp::extract_region_rgba(&snap.rgba, snap.width, snap.height, region)?;
+                let _ = (rx, ry);
+                Ok(FrameSnapshot {
+                    width: rw,
+                    height: rh,
+                    full_width: snap.width,
+                    full_height: snap.height,
+                    frame_seq: snap.frame_seq,
+                    rgba: crop,
+                })
+            }
+        }
+    }
+
+    async fn hash_for(
+        &self,
+        sid: &str,
+        backend: &SessionBackend,
+        region: Option<CaptureRegion>,
+    ) -> Result<RegionHash> {
+        match backend {
+            SessionBackend::Rdp => self.rdp.hash_region(sid, region).await,
+            #[cfg(windows)]
+            SessionBackend::Ms(ms) => {
+                let snap = ms.snapshot_frame().await?;
+                let (width, height, hash) =
+                    crate::rdp::hash_region_rgba(&snap.rgba, snap.width, snap.height, region)?;
+                Ok(RegionHash {
+                    width,
+                    height,
+                    frame_seq: snap.frame_seq,
+                    hash,
+                })
+            }
+        }
+    }
+
     fn disconnect_all(&self) {
-        let ids: Vec<String> = {
+        let records: Vec<(String, SessionBackend)> = {
             let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            map.drain().map(|(k, _)| k).collect()
+            map.drain().map(|(k, r)| (k, r.backend)).collect()
         };
-        for id in ids {
-            self.rdp.disconnect(&id);
+        for (id, backend) in records {
+            match backend {
+                SessionBackend::Rdp => self.rdp.disconnect(&id),
+                #[cfg(windows)]
+                SessionBackend::Ms(ms) => ms.shutdown(),
+            }
         }
     }
 }
@@ -1030,26 +1165,31 @@ struct ApiError {
     status: u16,
     code: String,
     message: String,
+    /// Extra seconds for rate-limit style errors (`locked_out`).
+    retry_after_secs: Option<u64>,
 }
 
 impl ApiError {
     fn bad_request(code: impl Into<String>, message: impl Into<String>) -> Self {
-        Self { status: 400, code: code.into(), message: message.into() }
+        Self { status: 400, code: code.into(), message: message.into(), retry_after_secs: None }
     }
     fn unauthorized(message: impl Into<String>) -> Self {
-        Self { status: 401, code: "unauthorized".into(), message: message.into() }
+        Self { status: 401, code: "unauthorized".into(), message: message.into(), retry_after_secs: None }
+    }
+    fn forbidden(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self { status: 403, code: code.into(), message: message.into(), retry_after_secs: None }
     }
     fn not_found(code: impl Into<String>, message: impl Into<String>) -> Self {
-        Self { status: 404, code: code.into(), message: message.into() }
+        Self { status: 404, code: code.into(), message: message.into(), retry_after_secs: None }
     }
     fn conflict(code: impl Into<String>, message: impl Into<String>) -> Self {
-        Self { status: 409, code: code.into(), message: message.into() }
+        Self { status: 409, code: code.into(), message: message.into(), retry_after_secs: None }
     }
     fn locked(message: impl Into<String>) -> Self {
-        Self { status: 423, code: "app_locked".into(), message: message.into() }
+        Self { status: 423, code: "app_locked".into(), message: message.into(), retry_after_secs: None }
     }
     fn internal(code: impl Into<String>, message: impl Into<String>) -> Self {
-        Self { status: 500, code: code.into(), message: message.into() }
+        Self { status: 500, code: code.into(), message: message.into(), retry_after_secs: None }
     }
 }
 
@@ -1059,28 +1199,98 @@ impl ApiError {
 
 #[derive(Deserialize)]
 struct ConnectRequest {
-    host: String,
-    #[serde(default = "default_rdp_port")]
-    port: u16,
     #[serde(default)]
-    username: String,
+    protocol: Option<String>,
+    #[serde(default)]
+    host: Option<String>,
+    #[serde(default)]
+    port: Option<u16>,
+    #[serde(default)]
+    username: Option<String>,
+    #[serde(default)]
     domain: Option<String>,
+    #[serde(default)]
     password_file: Option<String>,
+    #[serde(default)]
     credential_target: Option<String>,
+    #[serde(default)]
     password: Option<String>,
-    #[serde(default = "default_width")]
-    width: u16,
-    #[serde(default = "default_height")]
-    height: u16,
-    #[serde(default = "default_scale")]
-    scale: u32,
+    #[serde(default)]
+    width: Option<u16>,
+    #[serde(default)]
+    height: Option<u16>,
+    #[serde(default)]
+    scale: Option<u32>,
+    #[serde(default)]
     expected_fingerprint: Option<String>,
-    #[serde(default = "default_connect_timeout_ms")]
-    timeout_ms: u64,
     #[serde(default)]
-    clipboard_enabled: bool,
+    timeout_ms: Option<u64>,
     #[serde(default)]
-    audio_enabled: bool,
+    clipboard_enabled: Option<bool>,
+    #[serde(default)]
+    audio_enabled: Option<bool>,
+    // MistStream-only fields.
+    #[serde(default)]
+    device_id: Option<String>,
+    #[serde(default)]
+    direct: Option<String>,
+    #[serde(default)]
+    relays: Option<Vec<String>>,
+    #[serde(default)]
+    wait: Option<bool>,
+}
+
+impl ConnectRequest {
+    /// RDP-only fields that are rejected when `protocol` is `"ms"`.
+    fn rdp_only_fields(&self) -> Vec<&'static str> {
+        let mut fields = Vec::new();
+        if self.host.is_some() {
+            fields.push("host");
+        }
+        if self.port.is_some() {
+            fields.push("port");
+        }
+        if self.username.is_some() {
+            fields.push("username");
+        }
+        if self.domain.is_some() {
+            fields.push("domain");
+        }
+        if self.width.is_some() {
+            fields.push("width");
+        }
+        if self.height.is_some() {
+            fields.push("height");
+        }
+        if self.scale.is_some() {
+            fields.push("scale");
+        }
+        if self.expected_fingerprint.is_some() {
+            fields.push("expected_fingerprint");
+        }
+        if self.clipboard_enabled.is_some() {
+            fields.push("clipboard_enabled");
+        }
+        if self.audio_enabled.is_some() {
+            fields.push("audio_enabled");
+        }
+        fields
+    }
+
+    /// MistStream-only fields that are rejected when `protocol` is `"rdp"`.
+    fn ms_only_fields(&self) -> Vec<&'static str> {
+        let mut fields = Vec::new();
+        if self.device_id.is_some() {
+            fields.push("device_id");
+        }
+        if self.direct.is_some() {
+            fields.push("direct");
+        }
+        if self.relays.is_some() {
+            fields.push("relays");
+        }
+        fields
+    }
 }
 
 fn default_rdp_port() -> u16 { 3389 }
@@ -1163,19 +1373,103 @@ fn parse_button_code(button: Option<&str>) -> std::result::Result<u8, ApiError> 
     }
 }
 
-async fn handle_connect(core: &Arc<AutomationCore>, body: &[u8]) -> std::result::Result<serde_json::Value, ApiError> {
+fn session_json(s: &AutomationSessionSummary) -> serde_json::Value {
+    serde_json::json!({
+        "ok": true,
+        "session_id": s.session_id,
+        "state": s.state,
+        "protocol": s.protocol,
+        "host": s.host,
+        "port": s.port,
+        "username": s.username,
+        "width": s.width,
+        "height": s.height,
+        "scale": s.scale,
+        "view_only": s.view_only,
+        "cert_fingerprint": s.cert_fingerprint,
+        "logon_notice": s.logon_notice,
+        "consent_expires_in_ms": s.consent_expires_in_ms,
+    })
+}
+
+async fn handle_connect(
+    core: &Arc<AutomationCore>,
+    body: &[u8],
+) -> std::result::Result<serde_json::Value, ApiError> {
     let t0 = Instant::now();
     let mut req: ConnectRequest = serde_json::from_slice(body)
         .map_err(|e| ApiError::bad_request("invalid_json", format!("無法解析連線參數：{e}")))?;
+    let protocol = req
+        .protocol
+        .as_deref()
+        .unwrap_or("rdp")
+        .trim()
+        .to_ascii_lowercase();
+    match protocol.as_str() {
+        "rdp" => {
+            let ms_fields = req.ms_only_fields();
+            if !ms_fields.is_empty() {
+                if let Some(ref mut p) = req.password {
+                    p.zeroize();
+                }
+                return Err(ApiError::bad_request(
+                    "field_not_supported_for_rdp",
+                    format!(
+                        "protocol=rdp 不支援 MistStream 專用欄位：{}",
+                        ms_fields.join(", ")
+                    ),
+                ));
+            }
+            connect_rdp(core, req, t0).await
+        }
+        "ms" => {
+            let rdp_fields = req.rdp_only_fields();
+            if !rdp_fields.is_empty() {
+                if let Some(ref mut p) = req.password {
+                    p.zeroize();
+                }
+                return Err(ApiError::bad_request(
+                    "field_not_supported_for_ms",
+                    format!(
+                        "protocol=ms 不支援 RDP 專用欄位：{}",
+                        rdp_fields.join(", ")
+                    ),
+                ));
+            }
+            connect_ms(core, req, t0).await
+        }
+        other => {
+            if let Some(ref mut p) = req.password {
+                p.zeroize();
+            }
+            Err(ApiError::bad_request(
+                "invalid_protocol",
+                format!("不支援的 protocol：{other}（僅支援 rdp 或 ms）"),
+            ))
+        }
+    }
+}
 
-    let host = req.host.trim().to_string();
+async fn connect_rdp(
+    core: &Arc<AutomationCore>,
+    mut req: ConnectRequest,
+    t0: Instant,
+) -> std::result::Result<serde_json::Value, ApiError> {
+    let host = req.host.as_deref().map(str::trim).unwrap_or("").to_string();
     if host.is_empty() {
+        if let Some(ref mut p) = req.password {
+            p.zeroize();
+        }
         return Err(ApiError::bad_request("invalid_host", "host 不可為空"));
     }
-    if req.port == 0 {
+    let port = req.port.unwrap_or_else(default_rdp_port);
+    if port == 0 {
+        if let Some(ref mut p) = req.password {
+            p.zeroize();
+        }
         return Err(ApiError::bad_request("invalid_port", "port 必須大於 0"));
     }
-    if req.clipboard_enabled {
+    if req.clipboard_enabled.unwrap_or(false) {
         if let Some(ref mut p) = req.password {
             p.zeroize();
         }
@@ -1184,6 +1478,13 @@ async fn handle_connect(core: &Arc<AutomationCore>, body: &[u8]) -> std::result:
             "自動化連線基於隔離原則不支援剪貼簿重導向",
         ));
     }
+    let width_in = req.width.unwrap_or_else(default_width);
+    let height_in = req.height.unwrap_or_else(default_height);
+    let scale_in = req.scale.unwrap_or_else(default_scale);
+    let timeout_ms = req.timeout_ms.unwrap_or_else(default_connect_timeout_ms);
+    let audio_enabled = req.audio_enabled.unwrap_or(false);
+    let wait = req.wait.unwrap_or(true);
+    let username_in = req.username.clone().unwrap_or_default();
 
     let secret = match resolve_secret(
         req.password_file.as_deref(),
@@ -1199,7 +1500,7 @@ async fn handle_connect(core: &Arc<AutomationCore>, body: &[u8]) -> std::result:
             core.audit.record(
                 None,
                 "connect",
-                serde_json::json!({ "host": host, "port": req.port, "username": req.username }),
+                serde_json::json!({ "protocol": "rdp", "host": host, "port": port, "username": username_in }),
                 false,
                 Some("credential_error"),
                 Some(&msg),
@@ -1212,17 +1513,17 @@ async fn handle_connect(core: &Arc<AutomationCore>, body: &[u8]) -> std::result:
         p.zeroize();
     }
 
-    let username = if !req.username.trim().is_empty() {
-        req.username.trim().to_string()
+    let username = if !username_in.trim().is_empty() {
+        username_in.trim().to_string()
     } else if let Some(ref u) = secret.username {
         u.clone()
     } else {
         return Err(ApiError::bad_request("invalid_username", "username 不可為空"));
     };
 
-    let width = req.width.clamp(640, 4096) & !1;
-    let height = req.height.clamp(480, 2160) & !1;
-    let scale = req.scale.clamp(100, 500);
+    let width = width_in.clamp(640, 4096) & !1;
+    let height = height_in.clamp(480, 2160) & !1;
+    let scale = scale_in.clamp(100, 500);
     let sid = format!("auto-{}", &Uuid::new_v4().simple().to_string()[..12]);
     let state_notify = Arc::new(Notify::new());
 
@@ -1233,19 +1534,24 @@ async fn handle_connect(core: &Arc<AutomationCore>, body: &[u8]) -> std::result:
             SessionRecord {
                 summary: AutomationSessionSummary {
                     session_id: sid.clone(),
+                    protocol: "rdp".into(),
                     host: host.clone(),
-                    port: req.port,
+                    port,
                     username: username.clone(),
                     width,
                     height,
                     scale,
                     state: "connecting".into(),
+                    view_only: false,
                     created_at: now_iso_utc(),
                     cert_fingerprint: None,
+                    logon_notice: None,
+                    consent_expires_in_ms: None,
                     error_code: None,
                     error_message: None,
                 },
                 state_notify: state_notify.clone(),
+                backend: SessionBackend::Rdp,
             },
         );
     }
@@ -1275,6 +1581,9 @@ async fn handle_connect(core: &Arc<AutomationCore>, body: &[u8]) -> std::result:
                     rec.summary.width = width;
                     rec.summary.height = height;
                 }
+                SessionLifecycleEvent::LogonNotice { notice } => {
+                    rec.summary.logon_notice = notice;
+                }
                 SessionLifecycleEvent::Disconnected => {
                     if rec.summary.state != "error" {
                         rec.summary.state = "disconnected".into();
@@ -1292,7 +1601,7 @@ async fn handle_connect(core: &Arc<AutomationCore>, body: &[u8]) -> std::result:
 
     let known_hosts = core.known_hosts.clone();
     let host_for_verify = host.clone();
-    let port_for_verify = req.port;
+    let port_for_verify = port;
     let expected_fp = req.expected_fingerprint.clone();
     let cert_verifier = Arc::new(move |actual_fp: &str| {
         known_hosts.verify_or_trust(
@@ -1306,7 +1615,7 @@ async fn handle_connect(core: &Arc<AutomationCore>, body: &[u8]) -> std::result:
     let connect_params = ConnectParams {
         session_id: sid.clone(),
         host: host.clone(),
-        port: req.port,
+        port,
         username: username.clone(),
         domain: req.domain.clone(),
         password: secret.password.clone(),
@@ -1314,7 +1623,7 @@ async fn handle_connect(core: &Arc<AutomationCore>, body: &[u8]) -> std::result:
         height,
         // Safe defaults: zero redirection (clipboard strictly disabled, no shared folders).
         clipboard_enabled: false,
-        audio_enabled: req.audio_enabled,
+        audio_enabled,
         lossless_quality: true,
         shared_folder: None,
         accept_self_signed_tls: true,
@@ -1331,7 +1640,7 @@ async fn handle_connect(core: &Arc<AutomationCore>, body: &[u8]) -> std::result:
         core.audit.record(
             Some(&sid),
             "connect",
-            serde_json::json!({ "host": host, "port": req.port, "username": username, "width": width, "height": height, "scale": scale, "password_source": secret.source }),
+            serde_json::json!({ "protocol": "rdp", "host": host, "port": port, "username": username, "width": width, "height": height, "scale": scale, "password_source": secret.source }),
             false,
             Some("rdp_error"),
             Some(&msg),
@@ -1339,9 +1648,24 @@ async fn handle_connect(core: &Arc<AutomationCore>, body: &[u8]) -> std::result:
         );
         return Err(ApiError::internal("rdp_error", msg));
     }
+    let password_source = secret.source;
+
+    if !wait {
+        let summary = core.require_session(&sid)?;
+        core.audit.record(
+            Some(&sid),
+            "connect",
+            serde_json::json!({ "protocol": "rdp", "host": host, "port": port, "username": username, "width": width, "height": height, "scale": scale, "password_source": password_source, "wait": false }),
+            true,
+            None,
+            None,
+            t0.elapsed().as_millis() as u64,
+        );
+        return Ok(session_json(&summary));
+    }
 
     // Wait for initial connection completion or failure.
-    let deadline = Instant::now() + Duration::from_millis(req.timeout_ms.clamp(2_000, 60_000));
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.clamp(2_000, 60_000));
     loop {
         let snapshot = {
             let map = core.sessions.lock().unwrap_or_else(|e| e.into_inner());
@@ -1363,24 +1687,13 @@ async fn handle_connect(core: &Arc<AutomationCore>, body: &[u8]) -> std::result:
                 core.audit.record(
                     Some(&sid),
                     "connect",
-                    serde_json::json!({ "host": host, "port": req.port, "username": username, "width": summary.width, "height": summary.height, "scale": scale, "password_source": secret.source }),
+                    serde_json::json!({ "protocol": "rdp", "host": host, "port": port, "username": username, "width": summary.width, "height": summary.height, "scale": scale, "password_source": password_source }),
                     true,
                     None,
                     None,
                     t0.elapsed().as_millis() as u64,
                 );
-                return Ok(serde_json::json!({
-                    "ok": true,
-                    "session_id": summary.session_id,
-                    "state": summary.state,
-                    "host": summary.host,
-                    "port": summary.port,
-                    "username": summary.username,
-                    "width": summary.width,
-                    "height": summary.height,
-                    "scale": summary.scale,
-                    "cert_fingerprint": summary.cert_fingerprint,
-                }));
+                return Ok(session_json(&summary));
             }
             "error" | "disconnected" => {
                 let code = summary
@@ -1398,7 +1711,7 @@ async fn handle_connect(core: &Arc<AutomationCore>, body: &[u8]) -> std::result:
                 core.audit.record(
                     Some(&sid),
                     "connect",
-                    serde_json::json!({ "host": host, "port": req.port, "username": username, "width": width, "height": height, "scale": scale, "password_source": secret.source }),
+                    serde_json::json!({ "protocol": "rdp", "host": host, "port": port, "username": username, "width": width, "height": height, "scale": scale, "password_source": password_source }),
                     false,
                     Some(&code),
                     Some(&msg),
@@ -1406,6 +1719,7 @@ async fn handle_connect(core: &Arc<AutomationCore>, body: &[u8]) -> std::result:
                 );
                 let http_status = match code.as_str() {
                     "auth_failed" | "account_locked" | "no_remote_permission" => 401,
+                    "consent_denied" => 403,
                     "cert_fingerprint_mismatch" => 409,
                     "host_unreachable" => 502,
                     _ => 500,
@@ -1414,6 +1728,7 @@ async fn handle_connect(core: &Arc<AutomationCore>, body: &[u8]) -> std::result:
                     status: http_status,
                     code,
                     message: msg,
+                    retry_after_secs: None,
                 });
             }
             _ => {
@@ -1425,7 +1740,7 @@ async fn handle_connect(core: &Arc<AutomationCore>, body: &[u8]) -> std::result:
                     core.audit.record(
                         Some(&sid),
                         "connect",
-                        serde_json::json!({ "host": host, "port": req.port, "username": username }),
+                        serde_json::json!({ "protocol": "rdp", "host": host, "port": port, "username": username }),
                         false,
                         Some("host_unreachable"),
                         Some("連線逾時"),
@@ -1435,6 +1750,7 @@ async fn handle_connect(core: &Arc<AutomationCore>, body: &[u8]) -> std::result:
                         status: 504,
                         code: "host_unreachable".into(),
                         message: "等候 RDP 連線就緒逾時".into(),
+                        retry_after_secs: None,
                     });
                 }
                 let rem = deadline.saturating_duration_since(now);
@@ -1448,13 +1764,435 @@ async fn handle_connect(core: &Arc<AutomationCore>, body: &[u8]) -> std::result:
     }
 }
 
+#[cfg(windows)]
+fn spawn_ms_connect_audit(
+    audit: AuditLogger,
+    ms: Arc<mist_stream::headless_viewer::MsHeadlessSession>,
+    sid: String,
+    params_base: serde_json::Map<String, serde_json::Value>,
+    started: Instant,
+) {
+    use mist_stream::headless_viewer::MsPhase;
+    tokio::spawn(async move {
+        loop {
+            let st = ms.status();
+            let mut params = params_base.clone();
+            params.insert("consent_result".into(), serde_json::json!(st.auth_result));
+            let elapsed = started.elapsed().as_millis() as u64;
+            match st.phase {
+                MsPhase::Connected => {
+                    params.insert("view_only".into(), serde_json::json!(st.view_only));
+                    params.insert("width".into(), serde_json::json!(st.width));
+                    params.insert("height".into(), serde_json::json!(st.height));
+                    audit.record(
+                        Some(&sid),
+                        "connect",
+                        serde_json::Value::Object(params),
+                        true,
+                        None,
+                        None,
+                        elapsed,
+                    );
+                    break;
+                }
+                MsPhase::Failed => {
+                    let code = st.error_code.clone().unwrap_or_else(|| "ms_error".into());
+                    let msg = st.error_message.clone().unwrap_or_default();
+                    audit.record(
+                        Some(&sid),
+                        "connect",
+                        serde_json::Value::Object(params),
+                        false,
+                        Some(&code),
+                        Some(&msg),
+                        elapsed,
+                    );
+                    break;
+                }
+                MsPhase::Closed => {
+                    if st.auth_result.is_some() {
+                        params.insert("view_only".into(), serde_json::json!(st.view_only));
+                        audit.record(
+                            Some(&sid),
+                            "connect",
+                            serde_json::Value::Object(params),
+                            true,
+                            None,
+                            None,
+                            elapsed,
+                        );
+                    } else {
+                        audit.record(
+                            Some(&sid),
+                            "connect",
+                            serde_json::Value::Object(params),
+                            false,
+                            Some("cancelled"),
+                            Some("連線在完成前已取消"),
+                            elapsed,
+                        );
+                    }
+                    break;
+                }
+                _ => {
+                    let n = ms.state_notify();
+                    tokio::select! {
+                        _ = n.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[cfg(windows)]
+async fn connect_ms(
+    core: &Arc<AutomationCore>,
+    mut req: ConnectRequest,
+    t0: Instant,
+) -> std::result::Result<serde_json::Value, ApiError> {
+    use mist_stream::headless_viewer::{MsConnectSpec, MsHeadlessSession, MsPhase};
+    const MAX_CONSENT_WAIT_MS: u64 = 180_000;
+
+    let device_raw = req
+        .device_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let direct_raw = req
+        .direct
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (device_id, direct) = match (device_raw, direct_raw) {
+        (Some(_), Some(_)) => {
+            if let Some(ref mut p) = req.password {
+                p.zeroize();
+            }
+            return Err(ApiError::bad_request(
+                "invalid_request",
+                "device_id 與 direct 只能擇一提供",
+            ));
+        }
+        (None, None) => {
+            if let Some(ref mut p) = req.password {
+                p.zeroize();
+            }
+            return Err(ApiError::bad_request(
+                "invalid_request",
+                "protocol=ms 需要提供 device_id（6 或 8 碼）或 direct（IP:port）",
+            ));
+        }
+        (Some(d), None) => match mist_stream::host_config::normalize_connect_device_id(d) {
+            Some(norm) => (Some(norm), None),
+            None => {
+                if let Some(ref mut p) = req.password {
+                    p.zeroize();
+                }
+                return Err(ApiError::bad_request(
+                    "invalid_device_id",
+                    "device_id 必須是 6 或 8 位數字",
+                ));
+            }
+        },
+        (None, Some(d)) => match mist_stream::host_config::parse_direct_target(d) {
+            Some(addr) => (None, Some(addr.to_string())),
+            None => {
+                if let Some(ref mut p) = req.password {
+                    p.zeroize();
+                }
+                return Err(ApiError::bad_request(
+                    "invalid_direct",
+                    "direct 必須是 IP:port（或單一 IP，預設埠 7700）",
+                ));
+            }
+        },
+    };
+    let relays: Vec<String> = match req.relays.take() {
+        Some(list) => list
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        None if device_id.is_some() => match mist_stream::relay_settings::configured_addresses() {
+            Ok(list) => list,
+            Err(e) => {
+                if let Some(ref mut p) = req.password {
+                    p.zeroize();
+                }
+                return Err(ApiError::bad_request(
+                    "invalid_relay_settings",
+                    format!("無法讀取中繼設定：{e}"),
+                ));
+            }
+        },
+        None => Vec::new(),
+    };
+    let has_secret_input = req
+        .password_file
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || req
+            .credential_target
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        || req.password.as_deref().is_some_and(|s| !s.is_empty());
+    let secret = if has_secret_input {
+        match resolve_secret(
+            req.password_file.as_deref(),
+            req.credential_target.as_deref(),
+            req.password.as_deref(),
+        ) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                if let Some(ref mut p) = req.password {
+                    p.zeroize();
+                }
+                let msg = format!("{e:#}");
+                core.audit.record(
+                    None,
+                    "connect",
+                    serde_json::json!({ "protocol": "ms", "device_id": device_id, "direct": direct }),
+                    false,
+                    Some("credential_error"),
+                    Some(&msg),
+                    t0.elapsed().as_millis() as u64,
+                );
+                return Err(ApiError::bad_request("credential_error", msg));
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(ref mut p) = req.password {
+        p.zeroize();
+    }
+    let password_source: Option<&'static str> = secret.as_ref().map(|s| s.source);
+    let password = secret.as_ref().map(|s| s.password.clone());
+    let timeout_ms = req
+        .timeout_ms
+        .unwrap_or_else(default_connect_timeout_ms)
+        .clamp(2_000, 60_000);
+    let wait = req.wait.unwrap_or(true);
+    let sid = format!("auto-{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let state_notify = Arc::new(Notify::new());
+    let spec = MsConnectSpec {
+        device_id: device_id.clone(),
+        direct: direct.clone(),
+        relays: relays.clone(),
+        password,
+        client_name: None,
+        force_sw: false,
+    };
+    let ms = MsHeadlessSession::launch(spec);
+    drop(secret);
+    let (summary_host, summary_port) = match direct.as_deref() {
+        Some(d) => match d.parse::<std::net::SocketAddr>() {
+            Ok(a) => (d.to_string(), a.port()),
+            Err(_) => (d.to_string(), 0),
+        },
+        None => (device_id.clone().unwrap_or_default(), 0),
+    };
+    {
+        let mut map = core.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(
+            sid.clone(),
+            SessionRecord {
+                summary: AutomationSessionSummary {
+                    session_id: sid.clone(),
+                    protocol: "ms".into(),
+                    host: summary_host.clone(),
+                    port: summary_port,
+                    username: String::new(),
+                    width: 0,
+                    height: 0,
+                    scale: 100,
+                    state: "connecting".into(),
+                    view_only: false,
+                    created_at: now_iso_utc(),
+                    cert_fingerprint: None,
+                    logon_notice: None,
+                    consent_expires_in_ms: None,
+                    error_code: None,
+                    error_message: None,
+                },
+                state_notify: state_notify.clone(),
+                backend: SessionBackend::Ms(ms.clone()),
+            },
+        );
+    }
+    let relay_count = relays.len();
+    let audit_base = serde_json::json!({
+        "protocol": "ms",
+        "device_id": device_id,
+        "direct": direct,
+        "relay_count": relay_count,
+        "wait": wait,
+        "password_source": password_source,
+    });
+
+    if !wait {
+        if let serde_json::Value::Object(map) = audit_base {
+            spawn_ms_connect_audit(core.audit.clone(), ms.clone(), sid.clone(), map, t0);
+        }
+        let summary = core.require_session(&sid)?;
+        return Ok(session_json(&summary));
+    }
+
+    let t_start = Instant::now();
+    let mut consent_deadline: Option<Instant> = None;
+    loop {
+        let st = ms.status();
+        let _ = core.require_session(&sid)?;
+        match st.phase {
+            MsPhase::Connected => {
+                let (seq, notify) = ms.frame_tracker();
+                let gfx_deadline = Instant::now() + Duration::from_secs(3);
+                while seq.load(Ordering::Acquire) == 0 && Instant::now() < gfx_deadline {
+                    let rem = gfx_deadline.saturating_duration_since(Instant::now());
+                    let _ = tokio::time::timeout(rem.min(Duration::from_millis(150)), notify.notified())
+                        .await;
+                }
+                let summary = core.require_session(&sid)?;
+                let mut params = audit_base.clone();
+                if let serde_json::Value::Object(ref mut map) = params {
+                    map.insert("width".into(), serde_json::json!(summary.width));
+                    map.insert("height".into(), serde_json::json!(summary.height));
+                    map.insert("consent_result".into(), serde_json::json!(st.auth_result));
+                    map.insert("view_only".into(), serde_json::json!(summary.view_only));
+                }
+                core.audit.record(
+                    Some(&sid),
+                    "connect",
+                    params,
+                    true,
+                    None,
+                    None,
+                    t0.elapsed().as_millis() as u64,
+                );
+                return Ok(session_json(&summary));
+            }
+            MsPhase::Failed => {
+                let code = st.error_code.clone().unwrap_or_else(|| "ms_error".into());
+                let msg = st
+                    .error_message
+                    .clone()
+                    .unwrap_or_else(|| "MistStream 連線失敗".into());
+                {
+                    let mut map = core.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                    map.remove(&sid);
+                }
+                let mut params = audit_base.clone();
+                if let serde_json::Value::Object(ref mut map) = params {
+                    map.insert("consent_result".into(), serde_json::json!(st.auth_result));
+                }
+                core.audit.record(
+                    Some(&sid),
+                    "connect",
+                    params,
+                    false,
+                    Some(&code),
+                    Some(&msg),
+                    t0.elapsed().as_millis() as u64,
+                );
+                let status = mist_stream::headless_viewer::status_for_error(&code);
+                return Err(ApiError {
+                    status,
+                    code,
+                    message: msg,
+                    retry_after_secs: st.retry_after_secs,
+                });
+            }
+            MsPhase::AwaitingConsent => {
+                if let Some(rem) = st.consent_expires_in_ms {
+                    let cd = Instant::now() + Duration::from_millis(rem);
+                    consent_deadline = Some(consent_deadline.map_or(cd, |old| old.max(cd)));
+                }
+            }
+            MsPhase::Connecting | MsPhase::Reconnecting | MsPhase::Closed => {}
+        }
+        let now = Instant::now();
+        let base_deadline = t_start + Duration::from_millis(timeout_ms);
+        let hard_deadline = t_start + Duration::from_millis(MAX_CONSENT_WAIT_MS);
+        let effective = match (st.phase, consent_deadline) {
+            (MsPhase::AwaitingConsent, Some(cd)) => base_deadline
+                .max(cd + Duration::from_millis(2_000))
+                .min(hard_deadline),
+            _ => base_deadline.min(hard_deadline),
+        };
+        if now >= effective {
+            let consent_pending = consent_deadline.is_some();
+            let (code, msg, status) = if consent_pending {
+                ("consent_timeout", "等待對方同意逾時", 504u16)
+            } else {
+                ("host_unreachable", "等候 MistStream 連線就緒逾時", 502u16)
+            };
+            ms.shutdown_and_wait(Duration::from_millis(1_200)).await;
+            {
+                let mut map = core.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                map.remove(&sid);
+            }
+            let mut params = audit_base.clone();
+            if let serde_json::Value::Object(ref mut map) = params {
+                map.insert(
+                    "consent_result".into(),
+                    serde_json::json!(st.auth_result.clone().or_else(|| Some(code.to_string()))),
+                );
+            }
+            core.audit.record(
+                Some(&sid),
+                "connect",
+                params,
+                false,
+                Some(code),
+                Some(msg),
+                t0.elapsed().as_millis() as u64,
+            );
+            return Err(ApiError {
+                status,
+                code: code.into(),
+                message: msg.into(),
+                retry_after_secs: None,
+            });
+        }
+        let notified = ms.state_notify();
+        let sleep_for = effective
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(60))
+            .max(Duration::from_millis(1));
+        tokio::select! {
+            _ = notified.notified() => {}
+            _ = tokio::time::sleep(sleep_for) => {}
+        }
+    }
+}
+
+#[cfg(not(windows))]
+async fn connect_ms(
+    _core: &Arc<AutomationCore>,
+    mut req: ConnectRequest,
+    _t0: Instant,
+) -> std::result::Result<serde_json::Value, ApiError> {
+    if let Some(ref mut p) = req.password {
+        p.zeroize();
+    }
+    Err(ApiError {
+        status: 501,
+        code: "unsupported_platform".into(),
+        message: "protocol=ms 目前僅支援 Windows 自動化主機".into(),
+        retry_after_secs: None,
+    })
+}
+
 async fn handle_screenshot(
     core: &Arc<AutomationCore>,
     sid: &str,
     body: &[u8],
 ) -> std::result::Result<serde_json::Value, ApiError> {
     let t0 = Instant::now();
-    core.require_connected(sid)?;
+    let summary = core.require_connected(sid)?;
+    let backend = core.backend_of(sid)?;
     let req: ScreenshotRequest = if body.is_empty() {
         ScreenshotRequest {
             region: None,
@@ -1468,8 +2206,7 @@ async fn handle_screenshot(
     };
 
     let snap = core
-        .rdp
-        .snapshot_frame(sid, req.region, req.hide_cursor)
+        .snapshot_for(sid, &backend, req.region, req.hide_cursor)
         .await
         .map_err(|e| ApiError::internal("screenshot_failed", format!("{e:#}")))?;
 
@@ -1477,7 +2214,10 @@ async fn handle_screenshot(
         Some(raw) => {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
-                return Err(ApiError::bad_request("invalid_output_path", "output_path 不可為空"));
+                return Err(ApiError::bad_request(
+                    "invalid_output_path",
+                    "output_path 不可為空",
+                ));
             }
             Some(trimmed.to_string())
         }
@@ -1515,7 +2255,7 @@ async fn handle_screenshot(
     core.audit.record(
         Some(sid),
         "screenshot",
-        serde_json::json!({ "region": req.region, "hide_cursor": req.hide_cursor, "output_path": saved_path }),
+        serde_json::json!({ "protocol": summary.protocol, "region": req.region, "hide_cursor": req.hide_cursor, "output_path": saved_path }),
         true,
         None,
         None,
@@ -1525,6 +2265,7 @@ async fn handle_screenshot(
     let mut resp = serde_json::json!({
         "ok": true,
         "session_id": sid,
+        "protocol": summary.protocol,
         "width": snap_w,
         "height": snap_h,
         "full_width": snap_full_w,
@@ -1548,7 +2289,8 @@ async fn handle_wait_stable(
     body: &[u8],
 ) -> std::result::Result<serde_json::Value, ApiError> {
     let t0 = Instant::now();
-    core.require_connected(sid)?;
+    let summary = core.require_connected(sid)?;
+    let backend = core.backend_of(sid)?;
     let req: WaitStableRequest = if body.is_empty() {
         serde_json::from_str("{}").unwrap()
     } else {
@@ -1562,13 +2304,11 @@ async fn handle_wait_stable(
     let deadline = t0 + timeout_dur;
 
     let (seq_counter, notify) = core
-        .rdp
-        .frame_tracker(sid)
+        .frame_tracker_for(sid, &backend)
         .ok_or_else(|| ApiError::conflict("session_not_connected", "連線已中斷"))?;
 
     let mut last = core
-        .rdp
-        .hash_region(sid, req.region)
+        .hash_for(sid, &backend, req.region)
         .await
         .map_err(|e| ApiError::internal("hash_failed", format!("{e:#}")))?;
     let mut stable_since = Instant::now();
@@ -1591,8 +2331,7 @@ async fn handle_wait_stable(
             continue;
         }
         let cur = core
-            .rdp
-            .hash_region(sid, req.region)
+            .hash_for(sid, &backend, req.region)
             .await
             .map_err(|e| ApiError::internal("hash_failed", format!("{e:#}")))?;
         if cur.hash != last.hash || cur.width != last.width || cur.height != last.height {
@@ -1607,7 +2346,7 @@ async fn handle_wait_stable(
     core.audit.record(
         Some(sid),
         "wait_stable",
-        serde_json::json!({ "stable_ms": req.stable_ms, "timeout_ms": req.timeout_ms, "region": req.region, "stable": stable }),
+        serde_json::json!({ "protocol": summary.protocol, "stable_ms": req.stable_ms, "timeout_ms": req.timeout_ms, "region": req.region, "stable": stable }),
         true,
         None,
         None,
@@ -1616,6 +2355,7 @@ async fn handle_wait_stable(
     Ok(serde_json::json!({
         "ok": true,
         "session_id": sid,
+        "protocol": summary.protocol,
         "stable": stable,
         "elapsed_ms": elapsed_ms,
         "frame_seq": last.frame_seq,
@@ -1628,7 +2368,8 @@ async fn handle_wait_change(
     body: &[u8],
 ) -> std::result::Result<serde_json::Value, ApiError> {
     let t0 = Instant::now();
-    core.require_connected(sid)?;
+    let summary = core.require_connected(sid)?;
+    let backend = core.backend_of(sid)?;
     let req: WaitChangeRequest = if body.is_empty() {
         serde_json::from_str("{}").unwrap()
     } else {
@@ -1641,13 +2382,11 @@ async fn handle_wait_change(
     let deadline = t0 + timeout_dur;
 
     let (_, notify) = core
-        .rdp
-        .frame_tracker(sid)
+        .frame_tracker_for(sid, &backend)
         .ok_or_else(|| ApiError::conflict("session_not_connected", "連線已中斷"))?;
 
     let base = core
-        .rdp
-        .hash_region(sid, req.region)
+        .hash_for(sid, &backend, req.region)
         .await
         .map_err(|e| ApiError::internal("hash_failed", format!("{e:#}")))?;
     let mut latest_seq = base.frame_seq;
@@ -1665,8 +2404,7 @@ async fn handle_wait_change(
 
             core.require_connected(sid)?;
             let cur = core
-                .rdp
-                .hash_region(sid, req.region)
+                .hash_for(sid, &backend, req.region)
                 .await
                 .map_err(|e| ApiError::internal("hash_failed", format!("{e:#}")))?;
             latest_seq = cur.frame_seq;
@@ -1680,7 +2418,7 @@ async fn handle_wait_change(
     core.audit.record(
         Some(sid),
         "wait_for_change",
-        serde_json::json!({ "timeout_ms": req.timeout_ms, "region": req.region, "changed": changed }),
+        serde_json::json!({ "protocol": summary.protocol, "timeout_ms": req.timeout_ms, "region": req.region, "changed": changed }),
         true,
         None,
         None,
@@ -1689,10 +2427,37 @@ async fn handle_wait_change(
     Ok(serde_json::json!({
         "ok": true,
         "session_id": sid,
+        "protocol": summary.protocol,
         "changed": changed,
         "elapsed_ms": elapsed_ms,
         "frame_seq": latest_seq,
     }))
+}
+
+fn ms_input_error(e: String) -> ApiError {
+    if e == "view_only" {
+        ApiError::forbidden("view_only", "對方僅允許觀看此連線，已拒絕輸入操作")
+    } else {
+        ApiError::conflict("session_not_connected", format!("MistStream 輸入失敗：{e}"))
+    }
+}
+
+enum MouseOp {
+    Move,
+    Down,
+    Up,
+    Click,
+    DoubleClick,
+    Drag {
+        tx: u16,
+        ty: u16,
+        steps: u16,
+        step_delay: Duration,
+    },
+    Wheel {
+        dy: Option<i16>,
+        dx: Option<i16>,
+    },
 }
 
 async fn handle_mouse(
@@ -1701,7 +2466,8 @@ async fn handle_mouse(
     body: &[u8],
 ) -> std::result::Result<serde_json::Value, ApiError> {
     let t0 = Instant::now();
-    let summary = core.require_connected(sid)?;
+    let summary = core.require_connected_writable(sid)?;
+    let backend = core.backend_of(sid)?;
     let req: MouseRequest = serde_json::from_slice(body)
         .map_err(|e| ApiError::bad_request("invalid_json", format!("無法解析滑鼠參數：{e}")))?;
 
@@ -1712,75 +2478,182 @@ async fn handle_mouse(
     let btn = parse_button_code(req.button.as_deref())?;
     let action = req.action.trim().to_ascii_lowercase();
 
-    let send_ev = |ev: Option<FastPathInputEvent>| -> std::result::Result<(), ApiError> {
-        if let Some(ev) = ev {
-            core.rdp
-                .send_fastpath_checked(sid, vec![ev])
-                .map_err(|e| ApiError::conflict("session_not_connected", format!("{e:#}")))?;
-        }
-        Ok(())
-    };
-
-    match action.as_str() {
-        "move" => {
-            send_ev(build_mouse_fastpath_event(x, y, 0, "move", 0))?;
-        }
-        "down" => {
-            send_ev(build_mouse_fastpath_event(x, y, 0, "move", 0))?;
-            send_ev(build_mouse_fastpath_event(x, y, btn, "down", 0))?;
-        }
-        "up" => {
-            send_ev(build_mouse_fastpath_event(x, y, btn, "up", 0))?;
-        }
-        "click" => {
-            send_ev(build_mouse_fastpath_event(x, y, 0, "move", 0))?;
-            send_ev(build_mouse_fastpath_event(x, y, btn, "down", 0))?;
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            send_ev(build_mouse_fastpath_event(x, y, btn, "up", 0))?;
-        }
-        "double_click" => {
-            send_ev(build_mouse_fastpath_event(x, y, 0, "move", 0))?;
-            for i in 0..2 {
-                send_ev(build_mouse_fastpath_event(x, y, btn, "down", 0))?;
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                send_ev(build_mouse_fastpath_event(x, y, btn, "up", 0))?;
-                if i == 0 {
-                    tokio::time::sleep(Duration::from_millis(55)).await;
-                }
-            }
-        }
+    let op = match action.as_str() {
+        "move" => MouseOp::Move,
+        "down" => MouseOp::Down,
+        "up" => MouseOp::Up,
+        "click" => MouseOp::Click,
+        "double_click" => MouseOp::DoubleClick,
         "drag" => {
-            let tx = clamp_x(req.to_x.ok_or_else(|| ApiError::bad_request("missing_target", "drag 必須提供 to_x"))?);
-            let ty = clamp_y(req.to_y.ok_or_else(|| ApiError::bad_request("missing_target", "drag 必須提供 to_y"))?);
+            let tx = clamp_x(req.to_x.ok_or_else(|| {
+                ApiError::bad_request("missing_target", "drag 必須提供 to_x")
+            })?);
+            let ty = clamp_y(req.to_y.ok_or_else(|| {
+                ApiError::bad_request("missing_target", "drag 必須提供 to_y")
+            })?);
             let steps = req.steps.unwrap_or(10).clamp(1, 100);
             let step_delay = Duration::from_millis(
                 (req.duration_ms.unwrap_or(180).clamp(10, 5_000) / u64::from(steps)).max(4),
             );
-            send_ev(build_mouse_fastpath_event(x, y, 0, "move", 0))?;
-            send_ev(build_mouse_fastpath_event(x, y, btn, "down", 0))?;
-            for s in 1..=steps {
-                tokio::time::sleep(step_delay).await;
-                let ix = (x as f64 + (tx as f64 - x as f64) * (s as f64 / steps as f64)).round() as u16;
-                let iy = (y as f64 + (ty as f64 - y as f64) * (s as f64 / steps as f64)).round() as u16;
-                send_ev(build_mouse_fastpath_event(ix, iy, 0, "move", 0))?;
-            }
-            tokio::time::sleep(Duration::from_millis(15)).await;
-            send_ev(build_mouse_fastpath_event(tx, ty, btn, "up", 0))?;
-        }
-        "wheel" => {
-            send_ev(build_mouse_fastpath_event(x, y, 0, "move", 0))?;
-            if let Some(dy) = req.delta_y.filter(|&d| d != 0) {
-                send_ev(build_mouse_fastpath_event(x, y, 0, "wheel", dy))?;
-            }
-            if let Some(dx) = req.delta_x.filter(|&d| d != 0) {
-                send_ev(build_mouse_fastpath_event(x, y, 0, "hwheel", dx))?;
+            MouseOp::Drag {
+                tx,
+                ty,
+                steps,
+                step_delay,
             }
         }
+        "wheel" => MouseOp::Wheel {
+            dy: req.delta_y,
+            dx: req.delta_x,
+        },
         _ => {
             return Err(ApiError::bad_request(
                 "invalid_action",
                 format!("不支援的滑鼠動作：{action}"),
             ));
+        }
+    };
+
+    match backend {
+        SessionBackend::Rdp => {
+            let send_ev = |ev: Option<FastPathInputEvent>| -> std::result::Result<(), ApiError> {
+                if let Some(ev) = ev {
+                    core.rdp
+                        .send_fastpath_checked(sid, vec![ev])
+                        .map_err(|e| {
+                            ApiError::conflict("session_not_connected", format!("{e:#}"))
+                        })?;
+                }
+                Ok(())
+            };
+            match op {
+                MouseOp::Move => {
+                    send_ev(build_mouse_fastpath_event(x, y, 0, "move", 0))?;
+                }
+                MouseOp::Down => {
+                    send_ev(build_mouse_fastpath_event(x, y, 0, "move", 0))?;
+                    send_ev(build_mouse_fastpath_event(x, y, btn, "down", 0))?;
+                }
+                MouseOp::Up => {
+                    send_ev(build_mouse_fastpath_event(x, y, btn, "up", 0))?;
+                }
+                MouseOp::Click => {
+                    send_ev(build_mouse_fastpath_event(x, y, 0, "move", 0))?;
+                    send_ev(build_mouse_fastpath_event(x, y, btn, "down", 0))?;
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    send_ev(build_mouse_fastpath_event(x, y, btn, "up", 0))?;
+                }
+                MouseOp::DoubleClick => {
+                    send_ev(build_mouse_fastpath_event(x, y, 0, "move", 0))?;
+                    for i in 0..2 {
+                        send_ev(build_mouse_fastpath_event(x, y, btn, "down", 0))?;
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        send_ev(build_mouse_fastpath_event(x, y, btn, "up", 0))?;
+                        if i == 0 {
+                            tokio::time::sleep(Duration::from_millis(55)).await;
+                        }
+                    }
+                }
+                MouseOp::Drag {
+                    tx,
+                    ty,
+                    steps,
+                    step_delay,
+                } => {
+                    send_ev(build_mouse_fastpath_event(x, y, 0, "move", 0))?;
+                    send_ev(build_mouse_fastpath_event(x, y, btn, "down", 0))?;
+                    for s in 1..=steps {
+                        tokio::time::sleep(step_delay).await;
+                        let ix = (x as f64 + (tx as f64 - x as f64) * (s as f64 / steps as f64))
+                            .round() as u16;
+                        let iy = (y as f64 + (ty as f64 - y as f64) * (s as f64 / steps as f64))
+                            .round() as u16;
+                        send_ev(build_mouse_fastpath_event(ix, iy, 0, "move", 0))?;
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    send_ev(build_mouse_fastpath_event(tx, ty, btn, "up", 0))?;
+                }
+                MouseOp::Wheel { dy, dx } => {
+                    send_ev(build_mouse_fastpath_event(x, y, 0, "move", 0))?;
+                    if let Some(dy) = dy.filter(|&d| d != 0) {
+                        send_ev(build_mouse_fastpath_event(x, y, 0, "wheel", dy))?;
+                    }
+                    if let Some(dx) = dx.filter(|&d| d != 0) {
+                        send_ev(build_mouse_fastpath_event(x, y, 0, "hwheel", dx))?;
+                    }
+                }
+            }
+        }
+        #[cfg(windows)]
+        SessionBackend::Ms(ms) => {
+            // FastPath button codes are 0=left, 1=middle, 2=right; MistStream EV_BUTTON uses
+            // 0=left, 1=right, 2=middle (the same order as the windowed viewer's WM_* handler).
+            let ms_btn: i32 = match btn {
+                0 => 0,
+                1 => 2,
+                2 => 1,
+                other => other as i32,
+            };
+            match op {
+                MouseOp::Move => {
+                    ms.send_move(x, y).map_err(ms_input_error)?;
+                }
+                MouseOp::Down => {
+                    ms.send_button(x, y, ms_btn, true).map_err(ms_input_error)?;
+                }
+                MouseOp::Up => {
+                    ms.send_button(x, y, ms_btn, false).map_err(ms_input_error)?;
+                }
+                MouseOp::Click => {
+                    ms.send_button(x, y, ms_btn, true).map_err(ms_input_error)?;
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    if let Err(e) = ms.send_button(x, y, ms_btn, false) {
+                        ms.release_all();
+                        return Err(ms_input_error(e));
+                    }
+                }
+                MouseOp::DoubleClick => {
+                    for i in 0..2 {
+                        ms.send_button(x, y, ms_btn, true).map_err(ms_input_error)?;
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        if let Err(e) = ms.send_button(x, y, ms_btn, false) {
+                            ms.release_all();
+                            return Err(ms_input_error(e));
+                        }
+                        if i == 0 {
+                            tokio::time::sleep(Duration::from_millis(55)).await;
+                        }
+                    }
+                }
+                MouseOp::Drag {
+                    tx,
+                    ty,
+                    steps,
+                    step_delay,
+                } => {
+                    ms.send_button(x, y, ms_btn, true).map_err(ms_input_error)?;
+                    for s in 1..=steps {
+                        tokio::time::sleep(step_delay).await;
+                        let ix = (x as f64 + (tx as f64 - x as f64) * (s as f64 / steps as f64))
+                            .round() as u16;
+                        let iy = (y as f64 + (ty as f64 - y as f64) * (s as f64 / steps as f64))
+                            .round() as u16;
+                        if let Err(e) = ms.send_move(ix, iy) {
+                            ms.release_all();
+                            return Err(ms_input_error(e));
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    if let Err(e) = ms.send_button(tx, ty, ms_btn, false) {
+                        ms.release_all();
+                        return Err(ms_input_error(e));
+                    }
+                }
+                MouseOp::Wheel { dy, dx } => {
+                    ms.send_wheel(x, y, dy.unwrap_or(0), dx.unwrap_or(0))
+                        .map_err(ms_input_error)?;
+                }
+            }
         }
     }
 
@@ -1788,7 +2661,7 @@ async fn handle_mouse(
     core.audit.record(
         Some(sid),
         "mouse",
-        serde_json::json!({ "action": action, "x": x, "y": y, "button": req.button, "to_x": req.to_x, "to_y": req.to_y, "delta_y": req.delta_y, "delta_x": req.delta_x }),
+        serde_json::json!({ "protocol": summary.protocol, "action": action, "x": x, "y": y, "button": req.button, "to_x": req.to_x, "to_y": req.to_y, "delta_y": req.delta_y, "delta_x": req.delta_x }),
         true,
         None,
         None,
@@ -1797,6 +2670,7 @@ async fn handle_mouse(
     Ok(serde_json::json!({
         "ok": true,
         "session_id": sid,
+        "protocol": summary.protocol,
         "action": action,
         "x": x,
         "y": y,
@@ -1809,40 +2683,80 @@ async fn handle_keyboard_text(
     body: &[u8],
 ) -> std::result::Result<serde_json::Value, ApiError> {
     let t0 = Instant::now();
-    core.require_connected(sid)?;
+    let summary = core.require_connected_writable(sid)?;
+    let backend = core.backend_of(sid)?;
     let mut req: TypeTextRequest = serde_json::from_slice(body)
         .map_err(|e| ApiError::bad_request("invalid_json", format!("無法解析輸入文字參數：{e}")))?;
 
     let is_secret = req.is_secret;
     let delay_ms = req.delay_ms.min(200);
-    let events = build_unicode_text_events(&req.text);
+    let mut text = std::mem::take(&mut req.text);
     let audit_text = if is_secret {
         "[REDACTED]".to_string()
     } else {
-        req.text.clone()
+        text.clone()
     };
-    req.text.zeroize();
 
-    if delay_ms == 0 {
-        for chunk in events.chunks(32) {
-            core.rdp
-                .send_fastpath_checked(sid, chunk.to_vec())
-                .map_err(|e| ApiError::conflict("session_not_connected", format!("{e:#}")))?;
+    match backend {
+        SessionBackend::Rdp => {
+            let events = build_unicode_text_events(&text);
+            if delay_ms == 0 {
+                for chunk in events.chunks(32) {
+                    core.rdp
+                        .send_fastpath_checked(sid, chunk.to_vec())
+                        .map_err(|e| {
+                            ApiError::conflict("session_not_connected", format!("{e:#}"))
+                        })?;
+                }
+            } else {
+                for pair in events.chunks(2) {
+                    core.rdp
+                        .send_fastpath_checked(sid, pair.to_vec())
+                        .map_err(|e| {
+                            ApiError::conflict("session_not_connected", format!("{e:#}"))
+                        })?;
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+            }
         }
-    } else {
-        for pair in events.chunks(2) {
-            core.rdp
-                .send_fastpath_checked(sid, pair.to_vec())
-                .map_err(|e| ApiError::conflict("session_not_connected", format!("{e:#}")))?;
-            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        #[cfg(windows)]
+        SessionBackend::Ms(ms) => {
+            let mut chars = text.chars().peekable();
+            while let Some(ch) = chars.next() {
+                let res = match ch {
+                    '\r' => {
+                        if chars.peek() == Some(&'\n') {
+                            chars.next();
+                        }
+                        ms.send_key(0x1C, false, true)
+                            .and_then(|_| ms.send_key(0x1C, false, false))
+                    }
+                    '\n' => ms
+                        .send_key(0x1C, false, true)
+                        .and_then(|_| ms.send_key(0x1C, false, false)),
+                    '\t' => ms
+                        .send_key(0x0F, false, true)
+                        .and_then(|_| ms.send_key(0x0F, false, false)),
+                    c => ms.send_unicode(c),
+                };
+                if let Err(e) = res {
+                    ms.release_all();
+                    text.zeroize();
+                    return Err(ms_input_error(e));
+                }
+                if delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+            }
         }
     }
+    text.zeroize();
 
     let elapsed_ms = t0.elapsed().as_millis() as u64;
     core.audit.record(
         Some(sid),
         "keyboard_text",
-        serde_json::json!({ "is_secret": is_secret, "text": audit_text }),
+        serde_json::json!({ "protocol": summary.protocol, "is_secret": is_secret, "text": audit_text }),
         true,
         None,
         None,
@@ -1851,6 +2765,7 @@ async fn handle_keyboard_text(
     Ok(serde_json::json!({
         "ok": true,
         "session_id": sid,
+        "protocol": summary.protocol,
         "is_secret": is_secret,
     }))
 }
@@ -1861,7 +2776,8 @@ async fn handle_keyboard_combo(
     body: &[u8],
 ) -> std::result::Result<serde_json::Value, ApiError> {
     let t0 = Instant::now();
-    core.require_connected(sid)?;
+    let summary = core.require_connected_writable(sid)?;
+    let backend = core.backend_of(sid)?;
     let req: ComboRequest = serde_json::from_slice(body)
         .map_err(|e| ApiError::bad_request("invalid_json", format!("無法解析組合鍵參數：{e}")))?;
 
@@ -1877,22 +2793,62 @@ async fn handle_keyboard_combo(
         return Err(ApiError::bad_request("missing_keys", "請提供 keys 或 combo"));
     };
 
-    let events = build_combo_events(&keys)
-        .map_err(|e| ApiError::bad_request("invalid_key", format!("{e:#}")))?;
-    let split = events.len() / 2;
-    core.rdp
-        .send_fastpath_checked(sid, events[..split].to_vec())
-        .map_err(|e| ApiError::conflict("session_not_connected", format!("{e:#}")))?;
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    core.rdp
-        .send_fastpath_checked(sid, events[split..].to_vec())
-        .map_err(|e| ApiError::conflict("session_not_connected", format!("{e:#}")))?;
+    match backend {
+        SessionBackend::Rdp => {
+            let events = build_combo_events(&keys)
+                .map_err(|e| ApiError::bad_request("invalid_key", format!("{e:#}")))?;
+            let split = events.len() / 2;
+            core.rdp
+                .send_fastpath_checked(sid, events[..split].to_vec())
+                .map_err(|e| ApiError::conflict("session_not_connected", format!("{e:#}")))?;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            core.rdp
+                .send_fastpath_checked(sid, events[split..].to_vec())
+                .map_err(|e| ApiError::conflict("session_not_connected", format!("{e:#}")))?;
+        }
+        #[cfg(windows)]
+        SessionBackend::Ms(ms) => {
+            let mut parsed = Vec::with_capacity(keys.len());
+            for k in &keys {
+                match parse_key_scancode(k) {
+                    Some(p) => parsed.push(p),
+                    None => {
+                        return Err(ApiError::bad_request(
+                            "invalid_key",
+                            format!("不支援的按鍵名稱：{k}"),
+                        ))
+                    }
+                }
+            }
+            let has_ctrl = parsed.iter().any(|&(c, _)| c == 0x1D);
+            let has_alt = parsed.iter().any(|&(c, _)| c == 0x38);
+            let has_del = parsed.iter().any(|&(c, ext)| c == 0x53 && ext);
+            if parsed.len() == 3 && has_ctrl && has_alt && has_del {
+                ms.send_special_combo(mist_stream::net::COMBO_CTRL_ALT_DEL)
+                    .map_err(ms_input_error)?;
+            } else {
+                for &(code, ext) in &parsed {
+                    if let Err(e) = ms.send_key(u16::from(code), ext, true) {
+                        ms.release_all();
+                        return Err(ms_input_error(e));
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                for &(code, ext) in parsed.iter().rev() {
+                    if let Err(e) = ms.send_key(u16::from(code), ext, false) {
+                        ms.release_all();
+                        return Err(ms_input_error(e));
+                    }
+                }
+            }
+        }
+    }
 
     let elapsed_ms = t0.elapsed().as_millis() as u64;
     core.audit.record(
         Some(sid),
         "keyboard_combo",
-        serde_json::json!({ "keys": keys }),
+        serde_json::json!({ "protocol": summary.protocol, "keys": keys }),
         true,
         None,
         None,
@@ -1901,6 +2857,7 @@ async fn handle_keyboard_combo(
     Ok(serde_json::json!({
         "ok": true,
         "session_id": sid,
+        "protocol": summary.protocol,
         "keys": keys,
     }))
 }
@@ -2133,14 +3090,15 @@ async fn dispatch_http(
         ("POST", ["v1", "sessions"]) => handle_connect(core, &req.body).await,
         ("GET", ["v1", "sessions", sid]) => {
             let summary = core.require_session(sid)?;
+            let backend = core.backend_of(sid)?;
             let frame_seq = core
-                .rdp
-                .frame_tracker(sid)
+                .frame_tracker_for(sid, &backend)
                 .map(|(s, _)| s.load(Ordering::Acquire))
                 .unwrap_or(0);
             Ok(serde_json::json!({
                 "ok": true,
                 "session_id": summary.session_id,
+                "protocol": summary.protocol,
                 "state": summary.state,
                 "host": summary.host,
                 "port": summary.port,
@@ -2148,16 +3106,27 @@ async fn dispatch_http(
                 "width": summary.width,
                 "height": summary.height,
                 "scale": summary.scale,
+                "view_only": summary.view_only,
                 "frame_seq": frame_seq,
                 "cert_fingerprint": summary.cert_fingerprint,
+                "logon_notice": summary.logon_notice,
+                "consent_expires_in_ms": summary.consent_expires_in_ms,
                 "error_code": summary.error_code,
                 "error_message": summary.error_message,
             }))
         }
         ("DELETE", ["v1", "sessions", sid]) => {
             let t0 = Instant::now();
-            core.require_session(sid)?;
-            core.rdp.disconnect(sid);
+            let summary = core.require_session(sid)?;
+            let backend = core.backend_of(sid)?;
+            let protocol = summary.protocol.clone();
+            match backend {
+                SessionBackend::Rdp => core.rdp.disconnect(sid),
+                #[cfg(windows)]
+                SessionBackend::Ms(ms) => {
+                    ms.shutdown_and_wait(Duration::from_millis(1_500)).await;
+                }
+            }
             {
                 let mut map = core.sessions.lock().unwrap_or_else(|e| e.into_inner());
                 map.remove(*sid);
@@ -2165,13 +3134,13 @@ async fn dispatch_http(
             core.audit.record(
                 Some(sid),
                 "disconnect",
-                serde_json::json!({}),
+                serde_json::json!({ "protocol": protocol }),
                 true,
                 None,
                 None,
                 t0.elapsed().as_millis() as u64,
             );
-            Ok(serde_json::json!({ "ok": true, "session_id": sid, "state": "disconnected" }))
+            Ok(serde_json::json!({ "ok": true, "session_id": sid, "protocol": protocol, "state": "disconnected" }))
         }
         ("POST", ["v1", "sessions", sid, "screenshot"]) => handle_screenshot(core, sid, &req.body).await,
         ("POST", ["v1", "sessions", sid, "wait_stable"]) => handle_wait_stable(core, sid, &req.body).await,
@@ -2222,16 +3191,16 @@ async fn serve_loop(
                             match dispatch_http(&core, req).await {
                                 Ok(val) => write_http_json(&mut stream, 200, &val).await,
                                 Err(err) => {
-                                    write_http_json(
-                                        &mut stream,
-                                        err.status,
-                                        &serde_json::json!({
-                                            "ok": false,
-                                            "error_code": err.code,
-                                            "message": err.message,
-                                        }),
-                                    )
-                                    .await;
+                                    let mut body = serde_json::json!({
+                                        "ok": false,
+                                        "error_code": err.code,
+                                        "message": err.message,
+                                    });
+                                    if let Some(secs) = err.retry_after_secs {
+                                        body["retry_after_secs"] =
+                                            serde_json::Value::from(secs);
+                                    }
+                                    write_http_json(&mut stream, err.status, &body).await;
                                 }
                             }
                         }
@@ -2460,7 +3429,12 @@ impl AutomationManager {
                     .core
                     .list_sessions()
                     .iter()
-                    .filter(|s| s.state == "connecting" || s.state == "connected")
+                    .filter(|s| {
+                        matches!(
+                            s.state.as_str(),
+                            "connecting" | "connected" | "awaiting_consent" | "reconnecting"
+                        )
+                    })
                     .count();
                 (true, srv.port, active)
             }
@@ -2688,6 +3662,7 @@ fn run_ctl_cli(args: &[String]) -> std::result::Result<String, CtlError> {
         "health" => ("GET", "/v1/health".into(), None),
         "sessions" => ("GET", "/v1/sessions".into(), None),
         "connect" => {
+            let mut protocol = "rdp".to_string();
             let mut host = String::new();
             let mut port = 3389u16;
             let mut username = String::new();
@@ -2700,6 +3675,11 @@ fn run_ctl_cli(args: &[String]) -> std::result::Result<String, CtlError> {
             let mut scale = 100u32;
             let mut expected_fp: Option<String> = None;
             let mut timeout_ms = 20_000u64;
+            let mut device_id: Option<String> = None;
+            let mut direct: Option<String> = None;
+            let mut relays: Vec<String> = Vec::new();
+            let mut no_wait = false;
+            let mut rdp_flags_used: Vec<&'static str> = Vec::new();
             let mut k = 0;
             while k < rest.len() {
                 match rest[k].as_str() {
@@ -2710,10 +3690,11 @@ fn run_ctl_cli(args: &[String]) -> std::result::Result<String, CtlError> {
                     {
                         return Err(anyhow!("基於安全考量禁止在指令參數傳遞明文密碼，請改用 --password-file、--credential-target 或 --password-stdin").into());
                     }
-                    "--host" => { k += 1; host = rest.get(k).ok_or_else(|| anyhow!("--host 缺少值"))?.clone(); }
-                    "--port" => { k += 1; port = rest.get(k).ok_or_else(|| anyhow!("--port 缺少值"))?.parse().map_err(anyhow::Error::from)?; }
-                    "--user" | "--username" => { k += 1; username = rest.get(k).ok_or_else(|| anyhow!("--user 缺少值"))?.clone(); }
-                    "--domain" => { k += 1; domain = Some(rest.get(k).ok_or_else(|| anyhow!("--domain 缺少值"))?.clone()); }
+                    "--protocol" => { k += 1; protocol = rest.get(k).ok_or_else(|| anyhow!("--protocol 缺少值"))?.to_ascii_lowercase(); }
+                    "--host" => { k += 1; rdp_flags_used.push("--host"); host = rest.get(k).ok_or_else(|| anyhow!("--host 缺少值"))?.clone(); }
+                    "--port" => { k += 1; rdp_flags_used.push("--port"); port = rest.get(k).ok_or_else(|| anyhow!("--port 缺少值"))?.parse().map_err(anyhow::Error::from)?; }
+                    "--user" | "--username" => { k += 1; rdp_flags_used.push("--user"); username = rest.get(k).ok_or_else(|| anyhow!("--user 缺少值"))?.clone(); }
+                    "--domain" => { k += 1; rdp_flags_used.push("--domain"); domain = Some(rest.get(k).ok_or_else(|| anyhow!("--domain 缺少值"))?.clone()); }
                     "--password-file" => {
                         k += 1;
                         let raw_p = rest.get(k).ok_or_else(|| anyhow!("--password-file 缺少值"))?;
@@ -2721,14 +3702,28 @@ fn run_ctl_cli(args: &[String]) -> std::result::Result<String, CtlError> {
                     }
                     "--credential-target" => { k += 1; credential_target = Some(rest.get(k).ok_or_else(|| anyhow!("--credential-target 缺少值"))?.clone()); }
                     "--password-stdin" => { password_stdin = true; }
-                    "--width" => { k += 1; width = rest.get(k).ok_or_else(|| anyhow!("--width 缺少值"))?.parse().map_err(anyhow::Error::from)?; }
-                    "--height" => { k += 1; height = rest.get(k).ok_or_else(|| anyhow!("--height 缺少值"))?.parse().map_err(anyhow::Error::from)?; }
-                    "--scale" => { k += 1; scale = rest.get(k).ok_or_else(|| anyhow!("--scale 缺少值"))?.parse().map_err(anyhow::Error::from)?; }
-                    "--fingerprint" => { k += 1; expected_fp = Some(rest.get(k).ok_or_else(|| anyhow!("--fingerprint 缺少值"))?.clone()); }
+                    "--width" => { k += 1; rdp_flags_used.push("--width"); width = rest.get(k).ok_or_else(|| anyhow!("--width 缺少值"))?.parse().map_err(anyhow::Error::from)?; }
+                    "--height" => { k += 1; rdp_flags_used.push("--height"); height = rest.get(k).ok_or_else(|| anyhow!("--height 缺少值"))?.parse().map_err(anyhow::Error::from)?; }
+                    "--scale" => { k += 1; rdp_flags_used.push("--scale"); scale = rest.get(k).ok_or_else(|| anyhow!("--scale 缺少值"))?.parse().map_err(anyhow::Error::from)?; }
+                    "--fingerprint" => { k += 1; rdp_flags_used.push("--fingerprint"); expected_fp = Some(rest.get(k).ok_or_else(|| anyhow!("--fingerprint 缺少值"))?.clone()); }
                     "--timeout-ms" => { k += 1; timeout_ms = rest.get(k).ok_or_else(|| anyhow!("--timeout-ms 缺少值"))?.parse().map_err(anyhow::Error::from)?; }
+                    "--device-id" => { k += 1; device_id = Some(rest.get(k).ok_or_else(|| anyhow!("--device-id 缺少值"))?.clone()); }
+                    "--direct" => { k += 1; direct = Some(rest.get(k).ok_or_else(|| anyhow!("--direct 缺少值"))?.clone()); }
+                    "--relay" => { k += 1; relays.push(rest.get(k).ok_or_else(|| anyhow!("--relay 缺少值"))?.clone()); }
+                    "--no-wait" => { no_wait = true; }
                     other => return Err(anyhow!("未知參數：{other}").into()),
                 }
                 k += 1;
+            }
+            if protocol != "rdp" && protocol != "ms" {
+                return Err(anyhow!("不支援的 --protocol：{protocol}（僅支援 rdp 或 ms）").into());
+            }
+            if protocol == "rdp" {
+                if device_id.is_some() || direct.is_some() || !relays.is_empty() {
+                    return Err(anyhow!("--device-id、--direct、--relay 僅適用於 --protocol ms").into());
+                }
+            } else if !rdp_flags_used.is_empty() {
+                return Err(anyhow!("{} 僅適用於 --protocol rdp", rdp_flags_used.join("、")).into());
             }
             let mut stdin_pwd = if password_stdin {
                 let mut s = String::new();
@@ -2739,20 +3734,38 @@ fn run_ctl_cli(args: &[String]) -> std::result::Result<String, CtlError> {
             } else {
                 None
             };
-            let payload = serde_json::json!({
-                "host": host,
-                "port": port,
-                "username": username,
-                "domain": domain,
-                "password_file": password_file,
-                "credential_target": credential_target,
-                "password": stdin_pwd,
-                "width": width,
-                "height": height,
-                "scale": scale,
-                "expected_fingerprint": expected_fp,
-                "timeout_ms": timeout_ms,
-            });
+            let payload = if protocol == "ms" {
+                let mut obj = serde_json::Map::new();
+                obj.insert("protocol".into(), serde_json::json!("ms"));
+                obj.insert("device_id".into(), serde_json::json!(device_id));
+                obj.insert("direct".into(), serde_json::json!(direct));
+                if !relays.is_empty() {
+                    obj.insert("relays".into(), serde_json::json!(relays));
+                }
+                obj.insert("password_file".into(), serde_json::json!(password_file));
+                obj.insert("credential_target".into(), serde_json::json!(credential_target));
+                obj.insert("password".into(), serde_json::json!(stdin_pwd));
+                obj.insert("timeout_ms".into(), serde_json::json!(timeout_ms));
+                obj.insert("wait".into(), serde_json::json!(!no_wait));
+                serde_json::Value::Object(obj)
+            } else {
+                serde_json::json!({
+                    "protocol": "rdp",
+                    "wait": !no_wait,
+                    "host": host,
+                    "port": port,
+                    "username": username,
+                    "domain": domain,
+                    "password_file": password_file,
+                    "credential_target": credential_target,
+                    "password": stdin_pwd,
+                    "width": width,
+                    "height": height,
+                    "scale": scale,
+                    "expected_fingerprint": expected_fp,
+                    "timeout_ms": timeout_ms,
+                })
+            };
             if let Some(ref mut p) = stdin_pwd {
                 p.zeroize();
             }
@@ -3242,4 +4255,90 @@ mod tests {
         assert!(!dir.join(RUNTIME_FILE_NAME).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn rdp_logon_notifications_map_to_notices_consent_denied_and_existing_errors() {
+        use crate::rdp::{classify_logon_error, LogonErrorAction};
+        use ironrdp_pdu::rdp::session_info::{
+            LogonErrorNotificationData, LogonErrorNotificationDataErrorCode,
+            LogonErrorNotificationType as T, LogonErrorsInfo,
+        };
+        let n = |ty: T| {
+            classify_logon_error(&LogonErrorsInfo {
+                error_type: ty,
+                error_data: LogonErrorNotificationData::SessionId(1),
+            })
+        };
+        // Waiting / informational notifications surface through logon_notice.
+        assert_eq!(n(T::SessionContinue), LogonErrorAction::Notice("session_continue"));
+        assert_eq!(n(T::SessionBusyOptions), LogonErrorAction::Notice("session_busy_options"));
+        assert_eq!(n(T::BumpOptions), LogonErrorAction::Notice("bump_options"));
+        assert_eq!(n(T::ReconnectOptions), LogonErrorAction::Notice("reconnect_options"));
+        assert_eq!(n(T::SessionTerminate), LogonErrorAction::Clear);
+        // Remote user answered "No" to the signed-in user's prompt.
+        assert!(matches!(n(T::DisconnectRefused), LogonErrorAction::ConsentDenied(_)));
+        // Rejections reuse existing automation error codes.
+        assert!(matches!(n(T::NoPermission), LogonErrorAction::Failure("no_remote_permission", _)));
+        assert!(matches!(n(T::AccessDenied), LogonErrorAction::Failure("no_remote_permission", _)));
+        assert!(matches!(n(T::NtStatus(0xC000_0234)), LogonErrorAction::Failure("account_locked", _)));
+        assert!(matches!(n(T::NtStatus(0xC000_006D)), LogonErrorAction::Failure("auth_failed", _)));
+        assert!(matches!(n(T::NtStatus(0xC000_015B)), LogonErrorAction::Failure("no_remote_permission", _)));
+        // Non-session-id data variant is parseable too (error codes used with AccessDenied/NtStatus).
+        let info = LogonErrorsInfo {
+            error_type: T::AccessDenied,
+            error_data: LogonErrorNotificationData::ErrorCode(
+                LogonErrorNotificationDataErrorCode::FailedBadPassword,
+            ),
+        };
+        assert!(matches!(classify_logon_error(&info), LogonErrorAction::Failure("no_remote_permission", _)));
+
+        // Markers produced by the RDP session classifier.
+        assert_eq!(classify_automation_error("[LOGON_CONSENT_DENIED] user said no").0, "consent_denied");
+        assert_eq!(classify_automation_error("[no_remote_permission] denied").0, "no_remote_permission");
+        assert_eq!(classify_automation_error("[account_locked] locked").0, "account_locked");
+        assert_eq!(classify_automation_error("[auth_failed] bad password").0, "auth_failed");
+        assert_eq!(classify_automation_error("[rdp_error] other").0, "rdp_error");
+    }
+
+    #[test]
+    fn connect_request_field_validation_separates_protocols() {
+        let ms_req: ConnectRequest = serde_json::from_value(serde_json::json!({
+            "protocol": "ms",
+            "direct": "127.0.0.1:7777",
+            "password_file": "pw.txt"
+        }))
+        .unwrap();
+        assert!(ms_req.rdp_only_fields().is_empty());
+        assert_eq!(ms_req.ms_only_fields(), vec!["direct"]);
+
+        let ms_with_rdp: ConnectRequest = serde_json::from_value(serde_json::json!({
+            "protocol": "ms",
+            "direct": "127.0.0.1:7777",
+            "host": "10.0.0.1",
+            "width": 1280,
+            "clipboard_enabled": true
+        }))
+        .unwrap();
+        assert_eq!(ms_with_rdp.rdp_only_fields(), vec!["host", "width", "clipboard_enabled"]);
+
+        let rdp_req: ConnectRequest = serde_json::from_value(serde_json::json!({
+            "host": "10.0.0.1"
+        }))
+        .unwrap();
+        assert!(rdp_req.protocol.is_none());
+        assert!(rdp_req.ms_only_fields().is_empty());
+        assert_eq!(rdp_req.rdp_only_fields(), vec!["host"]);
+
+        let rdp_with_ms: ConnectRequest = serde_json::from_value(serde_json::json!({
+            "protocol": "rdp",
+            "host": "10.0.0.1",
+            "device_id": "12345678",
+            "relays": ["relay.invalid"]
+        }))
+        .unwrap();
+        assert_eq!(rdp_with_ms.ms_only_fields(), vec!["device_id", "relays"]);
+    }
+
+    #[cfg(windows)]
+    mod ms_tests;
 }

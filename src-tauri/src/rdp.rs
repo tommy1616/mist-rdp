@@ -1154,11 +1154,73 @@ pub enum SessionLifecycleEvent {
         width: u16,
         height: u16,
     },
+    /// RDP `TS_LOGON_ERRORS_INFO` logon notice changed (`Some` while the server says a logon
+    /// notice such as "waiting for the signed-in user to allow this logon" is active).
+    LogonNotice {
+        notice: Option<String>,
+    },
     Disconnected,
     Error {
         code: String,
         message: String,
     },
+}
+
+/// Outcome of an RDP `TS_LOGON_ERRORS_INFO` (`ActiveStageOutput::LogonErrors`) notification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LogonErrorAction {
+    /// Waiting / informational notice, exposed through the session's `logon_notice` field.
+    Notice(&'static str),
+    /// Clear any previously reported logon notice.
+    Clear,
+    /// The user signed in on the remote computer refused this logon.
+    ConsentDenied(String),
+    /// Rejection that maps onto an existing automation error code.
+    Failure(&'static str, String),
+}
+
+/// Pure mapping from ironrdp-pdu logon error notifications onto automation session semantics.
+/// `DisconnectRefused` means the remote user answered "No" to the "another user is signed in"
+/// prompt; `SessionContinue`/options notifications mean the server is still waiting on a
+/// remote-side notice before the logon proceeds.
+pub fn classify_logon_error(
+    err: &ironrdp_pdu::rdp::session_info::LogonErrorsInfo,
+) -> LogonErrorAction {
+    use ironrdp_pdu::rdp::session_info::LogonErrorNotificationType as T;
+    match err.error_type {
+        T::SessionContinue => LogonErrorAction::Notice("session_continue"),
+        T::SessionBusyOptions => LogonErrorAction::Notice("session_busy_options"),
+        T::BumpOptions => LogonErrorAction::Notice("bump_options"),
+        T::ReconnectOptions => LogonErrorAction::Notice("reconnect_options"),
+        T::SessionTerminate => LogonErrorAction::Clear,
+        T::DisconnectRefused => LogonErrorAction::ConsentDenied(
+            "遠端使用者拒絕了這次登入請求".to_string(),
+        ),
+        T::NoPermission | T::AccessDenied => LogonErrorAction::Failure(
+            "no_remote_permission",
+            "遠端主機拒絕此帳號登入".to_string(),
+        ),
+        T::NtStatus(status) => match status {
+            0xC000_0234 => LogonErrorAction::Failure(
+                "account_locked",
+                format!("帳號已被鎖定 (0x{status:08X})"),
+            ),
+            0xC000_015B => LogonErrorAction::Failure(
+                "no_remote_permission",
+                format!("帳號沒有遠端登入權限 (0x{status:08X})"),
+            ),
+            0xC000_006D | 0xC000_006A | 0xC000_0072 | 0xC000_0071 | 0xC000_0224 => {
+                LogonErrorAction::Failure(
+                    "auth_failed",
+                    format!("帳號或密碼錯誤 (0x{status:08X})"),
+                )
+            }
+            _ => LogonErrorAction::Failure(
+                "rdp_error",
+                format!("遠端登入失敗 (0x{status:08X})"),
+            ),
+        },
+    }
 }
 
 pub type CertVerifier = Arc<dyn Fn(&str) -> std::result::Result<(), String> + Send + Sync>;
@@ -1413,6 +1475,15 @@ pub fn classify_automation_error(raw: &str) -> (&'static str, String) {
             .filter(|s| !s.is_empty())
             .unwrap_or("遠端憑證指紋已變更");
         return ("cert_fingerprint_mismatch", detail.to_string());
+    }
+    if lower.contains("[logon_consent_denied]") {
+        return ("consent_denied", "遠端使用者拒絕了這次登入請求".to_string());
+    }
+    if lower.contains("[no_remote_permission]") {
+        return ("no_remote_permission", "帳號沒有遠端登入權限".to_string());
+    }
+    if lower.contains("[account_locked]") {
+        return ("account_locked", "帳號已被鎖定".to_string());
     }
     if lower.contains("tcp 連線失敗")
         || lower.contains("連線逾時")
@@ -3324,6 +3395,11 @@ async fn run_session(
                                 graphics_updates = graphics_updates_since_activate,
                                 "Server SaveSessionInfo notification"
                             );
+                            if logon_complete {
+                                if let Some(ref obs) = params.observer {
+                                    obs(SessionLifecycleEvent::LogonNotice { notice: None });
+                                }
+                            }
                             if logon_complete && graphics_updates_since_activate == 0 {
                                 if let Ok(frames) = active_stage.request_full_redraw(
                                     fb_w,
@@ -3340,7 +3416,30 @@ async fn run_session(
                             }
                         }
                         ActiveStageOutput::LogonErrors(err_info) => {
-                            warn!(session_id = %sid, ?err_info, "Server sent LogonErrors notification");
+                            match classify_logon_error(&err_info) {
+                                LogonErrorAction::Notice(token) => {
+                                    info!(session_id = %sid, notice = token, ?err_info, "Server logon notice");
+                                    if let Some(ref obs) = params.observer {
+                                        obs(SessionLifecycleEvent::LogonNotice {
+                                            notice: Some(token.to_string()),
+                                        });
+                                    }
+                                }
+                                LogonErrorAction::Clear => {
+                                    info!(session_id = %sid, ?err_info, "Server logon notice cleared");
+                                    if let Some(ref obs) = params.observer {
+                                        obs(SessionLifecycleEvent::LogonNotice { notice: None });
+                                    }
+                                }
+                                LogonErrorAction::ConsentDenied(msg) => {
+                                    warn!(session_id = %sid, ?err_info, "Remote user refused logon (DisconnectRefused)");
+                                    return Err(anyhow!("[LOGON_CONSENT_DENIED] {msg}"));
+                                }
+                                LogonErrorAction::Failure(code, msg) => {
+                                    warn!(session_id = %sid, code, ?err_info, "Server logon error notification");
+                                    return Err(anyhow!("[{code}] {msg}"));
+                                }
+                            }
                         }
                         ActiveStageOutput::AutoReconnectFailed => {
                             warn!(session_id = %sid, "Server reported AutoReconnectFailed");
