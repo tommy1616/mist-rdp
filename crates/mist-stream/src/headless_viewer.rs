@@ -676,9 +676,11 @@ async fn dial_attempt(
     relays: &[String],
     cmd_rx: &mut Option<mpsc::UnboundedReceiver<ViewerStdinCmd>>,
     dial_timeout: Duration,
-) -> std::result::Result<(quinn::Connection, quinn::Endpoint), (String, String)> {
+) -> std::result::Result<(quinn::Connection, Option<ShimStatus>, quinn::Endpoint), (String, String)> {
     if let Some(direct) = spec.direct.as_deref() {
-        return viewer_session::dial_direct_host_with_timeout(direct, cmd_rx.as_mut(), dial_timeout).await;
+        return viewer_session::dial_direct_host_with_timeout(direct, cmd_rx.as_mut(), dial_timeout)
+            .await
+            .map(|(conn, ep)| (conn, None, ep));
     }
     let mut opts = ViewerLaunchOpts::default();
     opts.device_id = spec.device_id.clone();
@@ -695,7 +697,9 @@ async fn dial_attempt(
                 Duration::from_millis(200)
             };
             if let Some(addr) = crate::lan_discovery::discover_lan_host(&norm, wait).await {
-                return viewer_session::dial_direct_host_with_timeout(&addr.to_string(), cmd_rx.as_mut(), dial_timeout).await;
+                return viewer_session::dial_direct_host_with_timeout(&addr.to_string(), cmd_rx.as_mut(), dial_timeout)
+                    .await
+                    .map(|(conn, ep)| (conn, None, ep));
             }
             if relays.is_empty() {
                 return Err((
@@ -710,7 +714,7 @@ async fn dial_attempt(
     }
     viewer_session::dial_relays(&opts, cmd_rx.as_mut())
         .await
-        .map(|(conn, _status, ep)| (conn, ep))
+        .map(|(conn, status, ep)| (conn, Some(status), ep))
 }
 
 #[allow(unused_assignments)]
@@ -761,8 +765,9 @@ async fn run_session(
         }
 
         // ---- Dial ----
-        let (conn, endpoint) = match dial_attempt(&spec, &relays, &mut cmd_rx, dial_timeout).await {
-            Ok((conn, ep)) => (conn, ep),
+        // Dropping the ShimStatus aborts the relay shim tasks, so it must outlive this connection.
+        let (conn, _shim_status, endpoint) = match dial_attempt(&spec, &relays, &mut cmd_rx, dial_timeout).await {
+            Ok(dialed) => dialed,
             Err((code, message)) => {
                 if code == "cancelled" || shared.stop.load(Ordering::Acquire) {
                     set_closed(&shared);
@@ -1562,5 +1567,63 @@ mod tests {
         assert!(shared.held_buttons.lock().unwrap().is_empty());
         // A second call has nothing left to release.
         assert!(shared.queue_release_packets().is_empty());
+    }
+
+    /// Regression: the relay shim must keep running after the dial, or the auth request never
+    /// leaves this machine and the session ends in "auth timeout".
+    #[tokio::test]
+    async fn relay_transport_stays_alive_until_auth_request_reaches_host() {
+        let host = shim_server_endpoint().unwrap();
+        let host_addr = host.local_addr().unwrap();
+        let relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay.local_addr().unwrap();
+        let back = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let fake_relay = tokio::spawn(async move {
+            // Viewer data: ['x', 'V', id(8), tag(2), quic..]; relayed replies: ['D', quic..].
+            const HDR: usize = 12;
+            let (mut a, mut b) = (vec![0u8; 2064], vec![0u8; 2064]);
+            let mut viewer = None;
+            loop {
+                tokio::select! {
+                    Ok((n, from)) = relay.recv_from(&mut a) => {
+                        if n > HDR && a[0] == b'x' && a[1] == b'V' {
+                            viewer = Some(from);
+                            a[HDR - 1] = b'M'; // loopback marker expected by the shim endpoint
+                            let _ = back.send_to(&a[HDR - 1..n], host_addr).await;
+                        }
+                    }
+                    Ok((n, _)) = back.recv_from(&mut b) => {
+                        if let Some(viewer) = viewer {
+                            b[0] = b'D';
+                            let _ = relay.send_to(&b[..n], viewer).await;
+                        }
+                    }
+                }
+            }
+        });
+
+        let session = MsHeadlessSession::launch(MsConnectSpec {
+            device_id: Some("87654321".into()),
+            direct: None,
+            relays: vec![relay_addr.to_string()],
+            password: None,
+            client_name: Some("relay lifetime test".into()),
+            force_sw: true,
+            reconnect_backoff_ms: Some(Vec::new()),
+            dial_timeout_ms: None,
+        });
+        let request = tokio::time::timeout(Duration::from_secs(8), async {
+            let conn = host.accept().await.unwrap().await.unwrap();
+            let (_send, mut recv) = conn.accept_bi().await.unwrap();
+            let mut tag = [0u8; 1];
+            recv.read_exact(&mut tag).await.unwrap();
+            assert_eq!(tag[0], BI_AUTH);
+            host_config::read_auth_msg::<AuthRequest>(&mut recv).await.unwrap()
+        })
+        .await;
+        session.shutdown();
+        fake_relay.abort();
+        let request = request.expect("auth request must cross the relay after the dial completes");
+        assert_eq!(request.client_name, "relay lifetime test");
     }
 }
