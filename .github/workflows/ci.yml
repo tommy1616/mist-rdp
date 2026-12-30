@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-24.04]
+        os: [windows-latest, ubuntu-24.04]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -26,6 +26,24 @@ jobs:
       - name: Run cargo test
         working-directory: src-tauri
         run: cargo test --bins
+
+  test-rust-macos:
+    name: Rust Tests (macOS)
+    runs-on: ${{ (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor == github.repository_owner)) && fromJSON('["self-hosted","macOS","ARM64","mac-mini"]') || 'macos-latest' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        if: runner.environment != 'self-hosted'
+        with:
+          workspaces: src-tauri -> target
+      - name: Run cargo test
+        working-directory: src-tauri
+        run: |
+          if [ "${RUNNER_ENVIRONMENT:-}" = "self-hosted" ]; then
+            export CARGO_TARGET_DIR="$HOME/.cache/mist-rdp-target/app"
+          fi
+          cargo test --bins
 
   check-frontend:
     name: Frontend Syntax Check
