@@ -514,18 +514,73 @@ function renderVaultSettings() {
   }).join('') || `<p class="vault-caption">${tr('noWebdavVaults')}</p>`;
 }
 
+let editDavOriginal = null;
+let editDavBusy = false;
+let editDavPendingConfirm = null;
+
+function editDavUrlKey(value) {
+  return String(value || '').trim().replace(/\/+$/, '');
+}
+
+function editDavReusesSavedPassword() {
+  const original = editDavOriginal;
+  if (!original) return false;
+  return editDavUrlKey($('editDavUrl').value) === editDavUrlKey(original.webdav_url)
+    && $('editDavUser').value.trim() === String(original.webdav_username || '').trim()
+    && $('editDavInsecure').checked === Boolean(original.webdav_allow_invalid_certs);
+}
+
+function updateEditDavPasswordHint() {
+  const saved = Boolean(editDavOriginal?.has_webdav_password);
+  $('editDavPwd').placeholder = !saved || $('editDavForget').checked
+    ? tr('optional')
+    : tr(editDavReusesSavedPassword() ? 'passwordSavedKeep' : 'passwordReenterRequired');
+}
+
+function hideEditDavUploadConfirm() {
+  editDavPendingConfirm = null;
+  $('editDavUploadConfirm').classList.add('hidden');
+  if (!editDavBusy) $('btnEditDavSave').disabled = false;
+}
+
+function showEditDavConfirm(status) {
+  editDavPendingConfirm = status;
+  const merge = status === 'merge';
+  $('editDavUploadText').textContent = tr(merge ? 'mergeDifferentVault' : 'missingRemoteVault');
+  $('btnEditDavUploadConfirm').textContent = tr(merge ? 'mergeAndSwitch' : 'uploadVaultAndSwitch');
+  $('editDavUploadConfirm').classList.remove('hidden');
+  $('btnEditDavSave').disabled = true;
+}
+
+function setEditDavBusy(busy) {
+  editDavBusy = busy;
+  for (const id of ['btnEditDavSave','btnEditDavCancel','btnEditDavTest','btnEditDavUploadConfirm','btnEditDavUploadCancel']) $(id).disabled = busy;
+  if (!busy) $('btnEditDavSave').disabled = !$('editDavUploadConfirm').classList.contains('hidden');
+}
+
+function onEditDavFieldChange() {
+  updateEditDavPasswordHint();
+  if (!$('editDavUploadConfirm').classList.contains('hidden')) hideEditDavUploadConfirm();
+}
+
 function openWebDavEditor(vault) {
   const cfg = vault.config;
   const dialog = $('webdavDialog');
   dialog.dataset.vault = vault.id;
+  editDavOriginal = cfg;
+  editDavBusy = false;
   $('editDavName').value = vault.name;
-  $('editDavTarget').textContent = `${cfg.webdav_url}/${cfg.webdav_file_name}`;
+  $('editDavUrl').value = cfg.webdav_url;
+  $('editDavFile').value = cfg.webdav_file_name;
   $('editDavUser').value = cfg.webdav_username;
   $('editDavPwd').value = '';
-  $('editDavPwd').placeholder = cfg.has_webdav_password ? tr('passwordSavedKeep') : tr('optional');
   $('editDavForget').checked = false;
   $('editDavInsecure').checked = cfg.webdav_allow_invalid_certs;
   $('editDavFeedback').textContent = '';
+  editDavPendingConfirm = null;
+  $('editDavUploadConfirm').classList.add('hidden');
+  updateEditDavPasswordHint();
+  setEditDavBusy(false);
   dialog.showModal();
   setModalOpenFlag(true);
   $('editDavName').focus();
@@ -573,10 +628,44 @@ async function refreshShareCode() {
   }
 }
 
-function editConnectionInput(vault) {
-  return { mode:'webdav', webdav_url:vault.config.webdav_url, webdav_file_name:vault.config.webdav_file_name,
+function editConnectionInput() {
+  return { mode:'webdav', webdav_url:$('editDavUrl').value.trim(), webdav_file_name:$('editDavFile').value.trim(),
     webdav_username:$('editDavUser').value.trim(), webdav_password:$('editDavPwd').value || null,
     clear_webdav_password:$('editDavForget').checked, webdav_allow_invalid_certs:$('editDavInsecure').checked };
+}
+
+async function saveWebDavEdit(confirmed) {
+  if (editDavBusy) return;
+  const dialog = $('webdavDialog');
+  const vault = getVault(dialog.dataset.vault);
+  if (!vault) return;
+  setEditDavBusy(true);
+  $('editDavFeedback').textContent = '';
+  let outcome = 'error';
+  try {
+    const result = await invoke('sync_save_config',{
+      vaultId:vault.id, name:$('editDavName').value, input:editConnectionInput(), confirm:confirmed || null,
+    });
+    if (result?.status === 'missing_remote' || result?.status === 'different_vault') { outcome = result.status; return; }
+    if (result?.status !== 'saved' || !result.profile) throw new Error(tr('saveFailed'));
+    const previousTarget = `${vault.config?.webdav_url || ''}\n${vault.config?.webdav_file_name || ''}`;
+    const nextTarget = `${result.profile.config?.webdav_url || ''}\n${result.profile.config?.webdav_file_name || ''}`;
+    saveProfileView(result.profile);
+    if (nextTarget !== previousTarget) {
+      vault.syncError = '';
+      vault.testResult = '';
+      vault.adoptPrompted = false;
+    }
+    outcome = 'saved';
+    dialog.close();
+    renderVaultWorkspace();
+  } catch (e) {
+    $('editDavFeedback').textContent = String(e);
+  } finally {
+    setEditDavBusy(false);
+    if (outcome === 'missing_remote') showEditDavConfirm('upload');
+    else if (outcome === 'different_vault') showEditDavConfirm('merge');
+  }
 }
 
 async function testConnection(button, label, args) {
@@ -925,27 +1014,33 @@ function wireVaultUi() {
     }
   };
   const dialog = $('webdavDialog');
-  dialog.onclose = () => { $('editDavPwd').value = ''; setModalOpenFlag(false); };
-  dialog.oncancel = e => { if ($('btnEditDavSave').disabled || $('btnEditDavTest').disabled) e.preventDefault(); };
+  dialog.onclose = () => {
+    $('editDavPwd').value = '';
+    editDavOriginal = null;
+    editDavBusy = false;
+    editDavPendingConfirm = null;
+    $('editDavUploadConfirm').classList.add('hidden');
+    setModalOpenFlag(false);
+  };
+  dialog.oncancel = e => { if (editDavBusy) e.preventDefault(); };
   $('btnEditDavCancel').onclick = () => dialog.close();
+  for (const id of ['editDavUrl','editDavUser','editDavInsecure','editDavForget']) {
+    $(id).oninput = onEditDavFieldChange;
+    $(id).onchange = onEditDavFieldChange;
+  }
+  for (const id of ['editDavName','editDavFile','editDavPwd']) $(id).oninput = onEditDavFieldChange;
+  $('btnEditDavUploadCancel').onclick = hideEditDavUploadConfirm;
+  $('btnEditDavUploadConfirm').onclick = () => (editDavPendingConfirm ? saveWebDavEdit(editDavPendingConfirm) : undefined);
   $('btnEditDavTest').onclick = async () => {
     const vault = getVault(dialog.dataset.vault);
+    if (!vault || editDavBusy) return;
+    editDavBusy = true;
     $('btnEditDavCancel').disabled = true;
-    await testConnection($('btnEditDavTest'),$('editDavFeedback'),{vaultId:vault.id,input:editConnectionInput(vault)});
+    $('btnEditDavSave').disabled = true;
+    await testConnection($('btnEditDavTest'),$('editDavFeedback'),{vaultId:vault.id,input:editConnectionInput()});
+    editDavBusy = false;
     $('btnEditDavCancel').disabled = false;
+    $('btnEditDavSave').disabled = !$('editDavUploadConfirm').classList.contains('hidden');
   };
-  $('webdavEditForm').onsubmit = async (event) => {
-    event.preventDefault();
-    const controls = ['btnEditDavSave','btnEditDavCancel','btnEditDavTest'].map($);
-    if (controls.some(el => el.disabled)) return;
-    controls.forEach(el => { el.disabled = true; });
-    try {
-      const vault = getVault(dialog.dataset.vault);
-      const profile = await invoke('sync_save_config',{vaultId:vault.id,name:$('editDavName').value,input:editConnectionInput(vault)});
-      saveProfileView(profile);
-      dialog.close();
-      renderVaultWorkspace();
-    } catch (e) { $('editDavFeedback').textContent = String(e); }
-    finally { controls.forEach(el => { el.disabled = false; }); }
-  };
+  $('webdavEditForm').onsubmit = (event) => { event.preventDefault(); saveWebDavEdit(null); };
 }

@@ -576,6 +576,9 @@ body.is-fullscreen .titlebar {
 .group-dialog::backdrop { background: var(--bg-dialog-backdrop); }
 .group-dialog h2 { font-size: 16px; }
 .webdav-dialog { width: min(470px, 90vw); }
+.upload-confirm { display: flex; flex-direction: column; gap: 8px; padding: 10px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg-subtle); font-size: 12.5px; }
+.upload-confirm p { margin: 0; }
+.upload-confirm.hidden { display: none; }
 .vault-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
 .vault-caption, .gate-feedback { color: var(--ink-secondary); font-size: 12px; }
 .gate-feedback:empty { display: none; }

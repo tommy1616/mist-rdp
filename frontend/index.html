@@ -722,11 +722,16 @@
     <form class="gate-form" id="webdavEditForm">
       <h2 data-i18n="editWebdavVault" id="webdavDialogTitle">編輯 WebDAV 保管庫</h2>
       <div class="field"><label data-i18n="vaultName" for="editDavName">保管庫名稱</label><input id="editDavName" maxlength="60" required></div>
-      <p id="editDavTarget" class="vault-caption vault-mono"></p>
+      <div class="field"><label data-i18n="webdavUrl" for="editDavUrl">WebDAV 網址</label><input id="editDavUrl" class="mono" autocomplete="off" spellcheck="false" placeholder="https://nas.example.com/dav/mistrdp/" required></div>
+      <div class="field"><label data-i18n="vaultFileName" for="editDavFile">保管庫檔名</label><input id="editDavFile" class="mono" autocomplete="off" spellcheck="false" placeholder="mist-rdp.vault.json"></div>
       <div class="field"><label data-i18n="webdavUsername" for="editDavUser">WebDAV 帳號</label><input id="editDavUser"></div>
       <div class="field"><label data-i18n="webdavPassword" for="editDavPwd">WebDAV 密碼</label><input id="editDavPwd" type="password"></div>
       <label class="gate-dav-check"><input id="editDavForget" type="checkbox"> <span data-i18n="clearSavedWebdavPassword">清除已存 WebDAV 密碼</span></label>
       <label class="gate-dav-check"><input id="editDavInsecure" type="checkbox"> <span data-i18n="allowSelfSignedTls">允許自簽 TLS 憑證</span></label>
+      <div id="editDavUploadConfirm" class="upload-confirm hidden" role="alert">
+        <p id="editDavUploadText">新位置沒有保管庫檔案，要把目前的保管庫上傳過去嗎？</p>
+        <div class="vault-actions"><button data-i18n="cancel" type="button" class="btn" id="btnEditDavUploadCancel">取消</button><button type="button" class="btn btn-primary" id="btnEditDavUploadConfirm">上傳並切換</button></div>
+      </div>
       <p id="editDavFeedback" class="gate-feedback" role="status"></p>
       <div class="gate-actions"><div class="vault-actions"><button data-i18n="cancel" type="button" class="btn" id="btnEditDavCancel">取消</button><button data-i18n="testConnection" type="button" class="btn" id="btnEditDavTest">測試連線</button></div><button data-i18n="save" type="submit" class="btn btn-primary" id="btnEditDavSave">儲存</button></div>
     </form>

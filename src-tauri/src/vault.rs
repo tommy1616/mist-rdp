@@ -296,6 +296,22 @@ pub struct VaultPayload {
     pub device_id: String,
 }
 
+impl VaultPayload {
+    /// Zeroize and drop every secret in a decrypted payload once it is no longer needed.
+    pub fn clear_secrets(&mut self) {
+        for host in &mut self.hosts {
+            host.clear_secrets();
+        }
+        for account in &mut self.accounts {
+            if let Some(password) = account.password.as_mut() {
+                password.zeroize();
+            }
+            account.password = None;
+        }
+        self.accounts.clear();
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VaultPublicData {
     pub hosts: Vec<SavedHostView>,
@@ -414,6 +430,63 @@ fn migrate_legacy(payload: &mut VaultPayload) {
         }
         host.group_id = Some(id);
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultIdentityRelation {
+    /// At least one side has no hosts and no groups.
+    EmptySide,
+    /// Both sides have items and share at least one host/group id (tombstones included).
+    SharedId,
+    /// Both sides have items but share no host/group id.
+    DifferentVault,
+}
+
+/// Secret-free host/group identity of a vault payload after legacy normalization.
+pub struct VaultContentIdentity {
+    has_items: bool,
+    ids: HashSet<String>,
+}
+
+impl VaultContentIdentity {
+    pub fn from_payload(payload: &VaultPayload) -> Self {
+        let mut normalized = payload.clone();
+        migrate_legacy(&mut normalized);
+        let mut ids = HashSet::new();
+        for host in &normalized.hosts {
+            if let Some(id) = identity_id(&host.id, false) { ids.insert(id.to_owned()); }
+        }
+        for group in &normalized.groups {
+            if let Some(id) = identity_id(&group.id, true) { ids.insert(id.to_owned()); }
+        }
+        let has_items = !normalized.hosts.is_empty() || !normalized.groups.is_empty();
+        normalized.clear_secrets();
+        Self { has_items, ids }
+    }
+
+    pub fn relation_to(&self, remote: &VaultPayload) -> VaultIdentityRelation {
+        let remote = Self::from_payload(remote);
+        if !self.has_items || !remote.has_items {
+            VaultIdentityRelation::EmptySide
+        } else if self.ids.iter().any(|id| remote.ids.contains(id)) {
+            VaultIdentityRelation::SharedId
+        } else {
+            VaultIdentityRelation::DifferentVault
+        }
+    }
+}
+
+fn identity_id(raw: &str, group: bool) -> Option<&str> {
+    let id = raw.trim();
+    if id.is_empty() || matches!(id, "default" | "ungrouped" | "預設" | "未分組") {
+        return None;
+    }
+    // Legacy group ids are derived from the group name only, so unrelated vaults can
+    // collide on a shared group name; host ids and explicit group ids remain comparable.
+    if group && id.starts_with("legacy-") {
+        return None;
+    }
+    Some(id)
 }
 
 /// Decrypt an encrypted vault envelope JSON string using the given master password.
@@ -698,6 +771,12 @@ impl VaultManager {
         self.master_password
             .clone()
             .ok_or_else(|| anyhow!("保管庫尚未解鎖"))
+    }
+
+    /// Capture the unlocked vault's host/group ids without exposing payload secrets.
+    pub fn content_identity(&self) -> Result<VaultContentIdentity> {
+        let payload = self.payload.as_ref().ok_or_else(|| anyhow!("保管庫尚未解鎖"))?;
+        Ok(VaultContentIdentity::from_payload(payload))
     }
 
     pub fn create(&mut self, master_password: &str) -> Result<VaultPublicData> {
@@ -1864,6 +1943,141 @@ mod tests {
         for path in [&a_path, &b_path, &c_path] {
             cleanup_temp_vault(path);
         }
+    }
+
+    #[test]
+    fn vault_identity_uses_shared_ids_from_items_and_tombstones() {
+        let mut local = VaultPayload::default();
+        local.hosts.push(sample_host("host-shared", "Local", 1));
+        let mut remote = VaultPayload::default();
+        remote.hosts.push(sample_host("host-other", "Remote", 2));
+        assert_eq!(
+            VaultContentIdentity::from_payload(&local).relation_to(&remote),
+            VaultIdentityRelation::DifferentVault
+        );
+
+        let mut deleted = sample_host("host-shared", "Local", 1);
+        deleted.deleted_at = Some(10);
+        let mut remote_with_tombstone = VaultPayload::default();
+        remote_with_tombstone.hosts.push(deleted);
+        remote_with_tombstone.hosts.push(sample_host("host-extra", "Extra", 2));
+        assert_eq!(
+            VaultContentIdentity::from_payload(&local).relation_to(&remote_with_tombstone),
+            VaultIdentityRelation::SharedId
+        );
+
+        let mut local_group = VaultPayload::default();
+        local_group.groups.push(SavedGroup {
+            id: "group-1".into(), name: "Team".into(), updated_at: 1, deleted_at: Some(5),
+        });
+        let mut remote_group = VaultPayload::default();
+        remote_group.groups.push(SavedGroup {
+            id: "group-1".into(), name: "Team".into(), updated_at: 2, deleted_at: None,
+        });
+        remote_group.groups.push(SavedGroup {
+            id: "group-2".into(), name: "Other".into(), updated_at: 2, deleted_at: None,
+        });
+        assert_eq!(
+            VaultContentIdentity::from_payload(&local_group).relation_to(&remote_group),
+            VaultIdentityRelation::SharedId
+        );
+    }
+
+    #[test]
+    fn vault_identity_treats_either_empty_side_as_safe() {
+        let empty = VaultPayload::default();
+        let mut full = VaultPayload::default();
+        full.hosts.push(sample_host("h1", "Host", 1));
+        assert_eq!(
+            VaultContentIdentity::from_payload(&empty).relation_to(&full),
+            VaultIdentityRelation::EmptySide
+        );
+        assert_eq!(
+            VaultContentIdentity::from_payload(&full).relation_to(&empty),
+            VaultIdentityRelation::EmptySide
+        );
+        assert_eq!(
+            VaultContentIdentity::from_payload(&empty).relation_to(&empty),
+            VaultIdentityRelation::EmptySide
+        );
+    }
+
+    #[test]
+    fn vault_identity_ignores_default_ids_and_name_derived_legacy_groups() {
+        let mut first = VaultPayload::default();
+        first.groups.push(SavedGroup {
+            id: "default".into(), name: "Default".into(), updated_at: 0, deleted_at: None,
+        });
+        let mut second = VaultPayload::default();
+        second.groups.push(SavedGroup {
+            id: "default".into(), name: "Default".into(), updated_at: 0, deleted_at: None,
+        });
+        assert_eq!(
+            VaultContentIdentity::from_payload(&first).relation_to(&second),
+            VaultIdentityRelation::DifferentVault
+        );
+
+        let legacy_host = |id: &str| {
+            let mut host = sample_host(id, id, 1);
+            host.group = "Family".into();
+            host.group_id = None;
+            host
+        };
+        let mut legacy_a = VaultPayload::default();
+        legacy_a.hosts.push(legacy_host("host-a"));
+        let mut legacy_b = VaultPayload::default();
+        legacy_b.hosts.push(legacy_host("host-b"));
+        // migrate_legacy derives the same deterministic legacy-* group id from the shared
+        // group name, but different host ids still mean different vaults.
+        assert_eq!(
+            VaultContentIdentity::from_payload(&legacy_a).relation_to(&legacy_b),
+            VaultIdentityRelation::DifferentVault
+        );
+        assert_eq!(
+            VaultContentIdentity::from_payload(&legacy_a).relation_to(&legacy_a),
+            VaultIdentityRelation::SharedId
+        );
+    }
+
+    #[test]
+    fn migrate_legacy_group_ids_are_deterministic_and_idempotent() {
+        let mut first = VaultPayload::default();
+        let mut host = sample_host("h1", "Host", 1);
+        host.group = "Family".into();
+        host.group_id = None;
+        first.hosts.push(host);
+        let mut second = first.clone();
+        migrate_legacy(&mut first);
+        migrate_legacy(&mut second);
+        let first_ids: Vec<_> = first.groups.iter().map(|g| g.id.clone()).collect();
+        let second_ids: Vec<_> = second.groups.iter().map(|g| g.id.clone()).collect();
+        assert_eq!(first_ids, second_ids);
+        assert_eq!(first_ids, vec![format!("legacy-{}", B64.encode("Family"))]);
+        assert_eq!(first.hosts[0].group_id.as_deref(), Some(first_ids[0].as_str()));
+        assert!(first.hosts[0].group.is_empty());
+        migrate_legacy(&mut first);
+        assert_eq!(first.groups.len(), 1);
+        assert_eq!(first.hosts[0].group_id.as_deref(), Some(first_ids[0].as_str()));
+    }
+
+    #[test]
+    fn clearing_decrypted_payload_wipes_host_and_legacy_account_secrets() {
+        let mut payload = VaultPayload::default();
+        let mut host = sample_host("h1", "Host", 1);
+        host.save_password = true;
+        host.password = Some("HostSecret#1".into());
+        host.alternate_password = Some("AltSecret#2".into());
+        host.mist_unlock_secret = Some("UnlockSecret#3".into());
+        payload.hosts.push(host);
+        payload.accounts.push(LegacyVaultAccount {
+            id: "a1".into(), label: "Legacy".into(), username: "user".into(), domain: String::new(),
+            save_password: true, password: Some("AccountSecret#4".into()),
+        });
+        payload.clear_secrets();
+        assert!(payload.accounts.is_empty());
+        assert_eq!(payload.hosts[0].password, None);
+        assert_eq!(payload.hosts[0].alternate_password, None);
+        assert_eq!(payload.hosts[0].mist_unlock_secret, None);
     }
 
 }

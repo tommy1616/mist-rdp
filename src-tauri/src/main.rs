@@ -738,27 +738,16 @@ fn webdav_profiles(state: State<'_, AppState>) -> Result<Vec<WebDavProfileView>,
 }
 
 #[tauri::command]
-fn sync_save_config(
+async fn sync_save_config(
     state: State<'_, AppState>,
     vault_id: String,
     name: String,
-    mut input: SaveSyncConfigInput,
-) -> Result<WebDavProfileView, String> {
-    let profile = state.profiles.get(&vault_id)?;
-    let _guard = profile.gate.try_lock().map_err(|_| "請等待 WebDAV 操作完成")?;
-    let name = profile_name(&name)?;
-    input.mode = SyncMode::WebDav;
-    {
-        let mut sync = profile.sync.lock().map_err(|e| e.to_string())?;
-        let configured = sync.config_clone().target_url().map_err(|e| format!("{e:#}"))?;
-        let requested = input.connection_config().and_then(|cfg| cfg.target_url()).map_err(|e| format!("{e:#}"))?;
-        if requested != configured {
-            return Err("要使用不同的網址或檔名，請新增另一個 WebDAV 保管庫".into());
-        }
-        sync.save_config(input).map_err(|e| format!("{e:#}"))?;
-    }
-    profile.set_name(name).map_err(|e| format!("{e:#}"))?;
-    profile.view()
+    input: SaveSyncConfigInput,
+    confirm: Option<String>,
+) -> Result<crate::profiles::SaveConfigOutcome, String> {
+    state.profiles
+        .save_config(&vault_id, &name, input, confirm.as_deref())
+        .await
 }
 
 #[tauri::command]
@@ -803,7 +792,7 @@ async fn vault_webdav_login(
     input.mode = SyncMode::WebDav;
     let cfg = input.connection_config().map_err(|e| format!("{e:#}"))?;
     let target = cfg.target_url().map_err(|e| format!("{e:#}"))?;
-    if state.profiles.has_target(&target)? {
+    if state.profiles.has_target(&target, None)? {
         return Err("這個 WebDAV 保管庫已新增，請選擇該保管庫解鎖".into());
     }
     let pass = zeroize::Zeroizing::new(master_password);
