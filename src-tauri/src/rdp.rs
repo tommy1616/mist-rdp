@@ -92,12 +92,100 @@ fn default_cliprdr_temp_dir() -> String {
 }
 
 #[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CliprdrCallback {
+    /// Server FormatList arrived: native clipboard applies it by clearing/writing the local OS clipboard.
+    RemoteFormatList,
+    /// Server asks for local format data: native clipboard opens/reads the local OS clipboard.
+    FormatDataRequest,
+    /// Server answered a local paste/render: native clipboard writes the rendered bytes locally.
+    FormatDataResponse,
+    /// Local file-stream serving; already-copied file bytes, no OS clipboard read/write.
+    FileContentsRequest,
+    /// Remote file-stream chunks for a local download; no OS clipboard read/write.
+    FileContentsResponse,
+    /// Metadata for a remote file paste; no OS clipboard read/write.
+    RemoteFileList,
+    /// Protocol handshake: must always advance, using an empty list when clipboard IO is blocked.
+    MonitorReady,
+    /// Channel-ready state; native on_ready may offer local files unless deferred while blocked.
+    Ready,
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CliprdrCallbackPolicy {
+    Run,
+    Ignore,
+    ReplyError,
+    SendEmptyFormatList,
+    DeferInnerReady,
+}
+
+/// Decides whether a CLIPRDR callback may touch the real Windows clipboard.
+/// Protocol-necessary replies still go out, but never by reading/writing local clipboard data
+/// while the tab is inactive or the MistRDP window is not foreground.
+#[cfg(windows)]
+fn cliprdr_callback_policy(
+    callback: CliprdrCallback,
+    active_tab: bool,
+    foreground: bool,
+) -> CliprdrCallbackPolicy {
+    let clipboard_io_allowed = active_tab && foreground;
+    match callback {
+        CliprdrCallback::RemoteFormatList | CliprdrCallback::FormatDataResponse
+            if !clipboard_io_allowed =>
+        {
+            CliprdrCallbackPolicy::Ignore
+        }
+        CliprdrCallback::FormatDataRequest if !clipboard_io_allowed => {
+            CliprdrCallbackPolicy::ReplyError
+        }
+        CliprdrCallback::MonitorReady if !clipboard_io_allowed => {
+            CliprdrCallbackPolicy::SendEmptyFormatList
+        }
+        CliprdrCallback::Ready if !clipboard_io_allowed => {
+            CliprdrCallbackPolicy::DeferInnerReady
+        }
+        CliprdrCallback::FileContentsRequest | CliprdrCallback::FileContentsResponse
+            if !active_tab =>
+        {
+            CliprdrCallbackPolicy::ReplyError
+        }
+        CliprdrCallback::RemoteFileList if !active_tab => CliprdrCallbackPolicy::Ignore,
+        _ => CliprdrCallbackPolicy::Run,
+    }
+}
+
+#[cfg(windows)]
 #[derive(Debug)]
 struct LoggingCliprdrBackend {
     proxy: SessionClipboardProxy,
     inner: Box<dyn ironrdp_cliprdr::backend::CliprdrBackend>,
     gate: Arc<WinClipGate>,
     temp_dir: String,
+    /// Native `on_ready()` may read the local clipboard to offer files. It is replayed once
+    /// focus/tab access returns instead of touching the clipboard while the viewer is blocked.
+    inner_ready_pending: bool,
+}
+
+#[cfg(windows)]
+impl LoggingCliprdrBackend {
+    fn try_deliver_inner_ready(&mut self) {
+        if !self.inner_ready_pending {
+            return;
+        }
+        if self.gate.cliprdr_policy(CliprdrCallback::Ready) != CliprdrCallbackPolicy::Run {
+            return;
+        }
+        self.inner_ready_pending = false;
+        self.inner.on_ready();
+    }
+
+    /// Called from `SessionInput::SyncClipboard` when the active tab regains foreground.
+    fn resume_after_focus(&mut self) {
+        self.try_deliver_inner_ready();
+    }
 }
 
 #[cfg(windows)]
@@ -114,12 +202,25 @@ impl ironrdp_cliprdr::backend::CliprdrBackend for LoggingCliprdrBackend {
     fn on_ready(&mut self) {
         info!("CLIPRDR backend: channel initialized (on_ready)");
         self.gate.ready.store(true, Ordering::Release);
-        self.inner.on_ready()
+        self.inner_ready_pending = true;
+        self.try_deliver_inner_ready();
     }
     fn on_request_format_list(&mut self) {
         let seq = self.gate.note_monitor_ready();
-        info!(seq, "CLIPRDR backend: server MonitorReady received; initial format list requested");
-        self.inner.on_request_format_list()
+        self.inner_ready_pending = false;
+        match self.gate.cliprdr_policy(CliprdrCallback::MonitorReady) {
+            CliprdrCallbackPolicy::Run => {
+                info!(seq, "CLIPRDR backend: server MonitorReady received; initial format list requested");
+                self.inner.on_request_format_list();
+            }
+            CliprdrCallbackPolicy::SendEmptyFormatList => {
+                // Keep the CLIPRDR state machine moving without reading the local clipboard.
+                // On focus return SyncClipboard forwards the real local formats.
+                info!(seq, "CLIPRDR backend: clipboard IO blocked; answering MonitorReady with an empty format list");
+                self.proxy.send_clipboard_message(ClipboardMessage::SendInitiateCopy(Vec::new()));
+            }
+            _ => {}
+        }
     }
     fn on_format_list_response(&mut self, ok: bool) {
         info!(ok, "CLIPRDR backend: server answered our format list");
@@ -136,27 +237,27 @@ impl ironrdp_cliprdr::backend::CliprdrBackend for LoggingCliprdrBackend {
         self.inner.on_process_negotiated_capabilities(capabilities)
     }
     fn on_remote_copy(&mut self, available_formats: &[ironrdp_cliprdr::pdu::ClipboardFormat]) {
-        if !self.gate.is_active() {
+        if self.gate.cliprdr_policy(CliprdrCallback::RemoteFormatList) != CliprdrCallbackPolicy::Run {
             return;
         }
         info!(count = available_formats.len(), "CLIPRDR backend: server copied (format list)");
         self.inner.on_remote_copy(available_formats)
     }
     fn on_format_data_request(&mut self, request: ironrdp_cliprdr::pdu::FormatDataRequest) {
-        if !self.gate.is_active() {
+        if self.gate.cliprdr_policy(CliprdrCallback::FormatDataRequest) == CliprdrCallbackPolicy::ReplyError {
             self.proxy.send_clipboard_message(ClipboardMessage::SendFormatData(ironrdp_cliprdr::pdu::OwnedFormatDataResponse::new_error()));
             return;
         }
         self.inner.on_format_data_request(request)
     }
     fn on_format_data_response(&mut self, response: ironrdp_cliprdr::pdu::FormatDataResponse<'_>) {
-        if !self.gate.is_active() {
+        if self.gate.cliprdr_policy(CliprdrCallback::FormatDataResponse) != CliprdrCallbackPolicy::Run {
             return;
         }
         self.inner.on_format_data_response(response)
     }
     fn on_file_contents_request(&mut self, request: ironrdp_cliprdr::pdu::FileContentsRequest) {
-        if !self.gate.is_active() {
+        if self.gate.cliprdr_policy(CliprdrCallback::FileContentsRequest) == CliprdrCallbackPolicy::ReplyError {
             self.proxy.send_clipboard_message(ClipboardMessage::SendFileContentsResponse(ironrdp_cliprdr::pdu::FileContentsResponse::new_error(request.stream_id)));
             return;
         }
@@ -179,7 +280,7 @@ impl ironrdp_cliprdr::backend::CliprdrBackend for LoggingCliprdrBackend {
         self.inner.on_file_contents_request(request)
     }
     fn on_file_contents_response(&mut self, response: ironrdp_cliprdr::pdu::FileContentsResponse<'_>) {
-        if !self.gate.is_active() {
+        if self.gate.cliprdr_policy(CliprdrCallback::FileContentsResponse) == CliprdrCallbackPolicy::ReplyError {
             self.inner.on_file_contents_response(ironrdp_cliprdr::pdu::FileContentsResponse::new_error(response.stream_id()));
             return;
         }
@@ -210,7 +311,7 @@ impl ironrdp_cliprdr::backend::CliprdrBackend for LoggingCliprdrBackend {
         files: &[ironrdp_cliprdr::pdu::FileDescriptor],
         clip_data_id: Option<u32>,
     ) {
-        if !self.gate.is_active() {
+        if self.gate.cliprdr_policy(CliprdrCallback::RemoteFileList) != CliprdrCallbackPolicy::Run {
             return;
         }
         info!(count = files.len(), clip_data_id = ?clip_data_id, "CLIPRDR backend: server file list");
@@ -299,24 +400,37 @@ impl WinClipGate {
         }
     }
 
+    fn is_active(&self) -> bool {
+        self.active_gen.load(Ordering::Acquire) == self.session_gen
+    }
+
+    /// Actual local OS clipboard reads/writes require both the active tab and foreground.
+    fn can_use_local_clipboard(&self) -> bool {
+        self.is_active() && self.foreground.load(Ordering::Acquire)
+    }
+
+    fn cliprdr_policy(&self, callback: CliprdrCallback) -> CliprdrCallbackPolicy {
+        cliprdr_callback_policy(
+            callback,
+            self.is_active(),
+            self.foreground.load(Ordering::Acquire),
+        )
+    }
+
     fn should_forward_clipboard_update(&self, owner_is_mist_origin: bool) -> bool {
         if !(self.ready.load(Ordering::Acquire) || self.monitor_ready.load(Ordering::Acquire)) {
             return false;
         }
-        if owner_is_mist_origin || !self.foreground.load(Ordering::Acquire) {
+        if owner_is_mist_origin {
             return false;
         }
-        self.is_active()
+        self.can_use_local_clipboard()
     }
 
     fn should_resync_clipboard(&self, cur_seq: u32, owner_is_mist_origin: bool) -> bool {
         cur_seq != 0
             && cur_seq != self.last_forwarded_seq.load(Ordering::Acquire)
             && self.should_forward_clipboard_update(owner_is_mist_origin)
-    }
-
-    fn is_active(&self) -> bool {
-        self.active_gen.load(Ordering::Acquire) == self.session_gen
     }
 }
 
@@ -582,6 +696,7 @@ fn spawn_win_clipboard(
                             inner: win_cb.backend_factory().build_cliprdr_backend(),
                             gate: gate_for_backend,
                             temp_dir,
+                            inner_ready_pending: false,
                         });
                     let _ = init_tx.send(Ok((backend, tid, hwnd_raw)));
 
@@ -3120,18 +3235,28 @@ async fn run_session(
                                     #[cfg(windows)]
                                     if win_clip_hwnd != 0 {
                                         if let Some(ref gate) = win_clip_gate {
-                                            let cur_seq = current_clipboard_seq();
-                                            if gate.should_resync_clipboard(
-                                                cur_seq,
-                                                is_clipboard_owned_by_current_process(),
-                                            ) {
-                                                unsafe {
-                                                    let _ = windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
-                                                        win_clip_hwnd as windows_sys::Win32::Foundation::HWND,
-                                                        windows_sys::Win32::UI::WindowsAndMessaging::WM_CLIPBOARDUPDATE,
-                                                        0,
-                                                        0,
-                                                    );
+                                            if gate.can_use_local_clipboard() {
+                                                // Replay a native on_ready that was deferred while this
+                                                // tab was unfocused/inactive, even when the clipboard
+                                                // sequence itself did not change.
+                                                if let Some(cliprdr) = active_stage.get_svc_processor_mut::<ironrdp_cliprdr::CliprdrClient>() {
+                                                    if let Some(backend) = cliprdr.downcast_backend_mut::<LoggingCliprdrBackend>() {
+                                                        backend.resume_after_focus();
+                                                    }
+                                                }
+                                                let cur_seq = current_clipboard_seq();
+                                                if gate.should_resync_clipboard(
+                                                    cur_seq,
+                                                    is_clipboard_owned_by_current_process(),
+                                                ) {
+                                                    unsafe {
+                                                        let _ = windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                                                            win_clip_hwnd as windows_sys::Win32::Foundation::HWND,
+                                                            windows_sys::Win32::UI::WindowsAndMessaging::WM_CLIPBOARDUPDATE,
+                                                            0,
+                                                            0,
+                                                        );
+                                                    }
                                                 }
                                             }
                                         }
@@ -3140,8 +3265,31 @@ async fn run_session(
                                 SessionInput::Clipboard(cb_msg) => {
                                     // Recheck at dequeue: focus can change while native clipboard work runs.
                                     let is_active_tab = active_clip_gen.load(Ordering::Acquire) == session_gen;
+                                    #[cfg(windows)]
+                                    let clipboard_io_allowed = win_clip_gate
+                                        .as_ref()
+                                        .is_some_and(|g| g.can_use_local_clipboard());
+                                    #[cfg(not(windows))]
+                                    let clipboard_io_allowed = true;
                                     let cb_msg = if is_active_tab {
-                                        cb_msg
+                                        use ironrdp_cliprdr::pdu::OwnedFormatDataResponse;
+                                        use ClipboardMessage::{SendFormatData, SendInitiateCopy, SendInitiateFileCopy, SendInitiatePaste};
+                                        if !clipboard_io_allowed {
+                                            match cb_msg {
+                                                // Handshake/empty offers remain valid protocol traffic;
+                                                // never let a queued clipboard snapshot leak out later.
+                                                SendInitiateCopy(_) | SendInitiateFileCopy(_) =>
+                                                    SendInitiateCopy(Vec::new()),
+                                                SendFormatData(_) =>
+                                                    SendFormatData(OwnedFormatDataResponse::new_error()),
+                                                SendInitiatePaste(_) => continue,
+                                                // File-stream and error replies do not carry local
+                                                // clipboard snapshots; keep them on the active tab.
+                                                other => other,
+                                            }
+                                        } else {
+                                            cb_msg
+                                        }
                                     } else {
                                         use ironrdp_cliprdr::pdu::{FileContentsResponse, OwnedFormatDataResponse};
                                         match cb_msg {
@@ -3167,7 +3315,10 @@ async fn run_session(
                                                 | ClipboardMessage::SendInitiateFileCopy(_)
                                         );
                                         #[cfg(windows)]
-                                        let forwarded_seq = (is_active_tab && is_copy_msg).then(current_clipboard_seq);
+                                        let forwarded_seq = (is_active_tab
+                                            && is_copy_msg
+                                            && clipboard_io_allowed)
+                                            .then(current_clipboard_seq);
                                         let kind = match &cb_msg {
                                             ClipboardMessage::SendInitiateCopy(f) if f.is_empty() => "SendInitiateCopy(empty)",
                                             ClipboardMessage::SendInitiateCopy(_) => "SendInitiateCopy",
@@ -4429,6 +4580,55 @@ mod tests {
         let tmp = default_cliprdr_temp_dir();
         assert!(std::path::Path::new(&tmp).is_absolute(), "temp dir must be absolute: {tmp}");
         assert!(tmp.encode_utf16().count() <= 259);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cliprdr_callback_policy_separates_local_clipboard_io_from_protocol_replies() {
+        use CliprdrCallback::*;
+        use CliprdrCallbackPolicy::*;
+
+        // Local clipboard reads/writes require active tab AND foreground.
+        for cb in [RemoteFormatList, FormatDataRequest, FormatDataResponse] {
+            assert_eq!(cliprdr_callback_policy(cb, true, true), Run);
+            assert_eq!(cliprdr_callback_policy(cb, false, true), expected_when_blocked(cb));
+            assert_eq!(cliprdr_callback_policy(cb, true, false), expected_when_blocked(cb));
+            assert_eq!(cliprdr_callback_policy(cb, false, false), expected_when_blocked(cb));
+        }
+
+        // Remote Copy while unfocused must not touch the local clipboard; the protocol still acks.
+        assert_eq!(cliprdr_callback_policy(RemoteFormatList, true, false), Ignore);
+        // Remote FormatDataRequest still receives an error PDU instead of a hang or clipboard read.
+        assert_eq!(cliprdr_callback_policy(FormatDataRequest, true, false), ReplyError);
+        // A late local paste response must not write rendered remote data after focus loss.
+        assert_eq!(cliprdr_callback_policy(FormatDataResponse, true, false), Ignore);
+
+        // MonitorReady must still complete: answer with an empty list when local clipboard IO is blocked.
+        assert_eq!(cliprdr_callback_policy(MonitorReady, true, true), Run);
+        assert_eq!(cliprdr_callback_policy(MonitorReady, true, false), SendEmptyFormatList);
+        assert_eq!(cliprdr_callback_policy(MonitorReady, false, true), SendEmptyFormatList);
+
+        // Native on_ready may offer local files (clipboard read), so defer it until focus returns.
+        assert_eq!(cliprdr_callback_policy(Ready, true, true), Run);
+        assert_eq!(cliprdr_callback_policy(Ready, true, false), DeferInnerReady);
+        assert_eq!(cliprdr_callback_policy(Ready, false, true), DeferInnerReady);
+
+        // File-stream callbacks operate on already-copied file bytes, not the OS clipboard:
+        // they stay on the active tab even while unfocused, and error on inactive tabs.
+        for cb in [FileContentsRequest, FileContentsResponse] {
+            assert_eq!(cliprdr_callback_policy(cb, true, true), Run);
+            assert_eq!(cliprdr_callback_policy(cb, true, false), Run);
+            assert_eq!(cliprdr_callback_policy(cb, false, true), ReplyError);
+        }
+        assert_eq!(cliprdr_callback_policy(RemoteFileList, true, false), Run);
+        assert_eq!(cliprdr_callback_policy(RemoteFileList, false, true), Ignore);
+
+        fn expected_when_blocked(cb: CliprdrCallback) -> CliprdrCallbackPolicy {
+            match cb {
+                FormatDataRequest => ReplyError,
+                _ => Ignore,
+            }
+        }
     }
 
     fn feed_gfx(gfx: &mut GraphicsPipelineClient, pdu: ironrdp_egfx::pdu::GfxPdu) {
