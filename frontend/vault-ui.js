@@ -32,11 +32,23 @@ function saveProfileView(profile) {
 async function initializeVaults(localStatus, profiles) {
   state.vaults.set(LOCAL_VAULT, { id:LOCAL_VAULT, name:tr('local'), status:localStatus });
   profiles.forEach(saveProfileView);
-  await Promise.all([...state.vaults.values()].filter(v => v.status.exists).map(async vault => {
-    const data = await invoke('vault_try_auto_unlock', vaultArgs(vault.id)).catch(() => null);
-    if (data) applyVaultData(data,vault.id);
-  }));
+  const existingVaults = [...state.vaults.values()].filter(v => v.status.exists);
+  let biometricCancelled = false;
+  if (existingVaults.length) {
+    const result = await invoke('vault_auto_unlock_all', { interactive: false }).catch(() => null);
+    if (result && result.unlocked) {
+      for (const [id, data] of Object.entries(result.unlocked)) {
+        if (data) applyVaultData(data, id);
+      }
+    }
+    biometricCancelled = Boolean(result?.cancelled);
+  }
+  if (typeof refreshBiometricStatus === 'function') await refreshBiometricStatus();
   if (!unlockedVaults().length && !state.activeVault) state.activeVault = LOCAL_VAULT;
+  if (biometricCancelled && !unlockedVaults().length && existingVaults.length) {
+    state.gateVisible = true;
+    prepareVaultGate(existingVaults[0].id);
+  }
   renderVaultWorkspace();
 }
 
@@ -71,12 +83,67 @@ function prepareVaultGate(mode) {
     ...locked.map(v => new Option(tr('unlockNamed',{name:v.name}),v.id)),
     new Option(tr('connectAnExistingWebdav'),'webdav'), new Option(tr('createAWebdavVault'),'create_webdav'));
   select.value = mode || (getVault(LOCAL_VAULT)?.status.exists ? LOCAL_VAULT : locked[0]?.id || LOCAL_VAULT);
-  for (const id of ['gateDavName','gateDavUrl','gateDavUser','gateDavPwd','gateDavFile','gatePwd','gatePwdConfirm']) $(id).value = '';
+  for (const id of ['gateDavName','gateDavUrl','gateDavUser','gateDavPwd','gateDavFile','gateDavShareCode','gatePwd','gatePwdConfirm']) $(id).value = '';
   $('gateDavInsecure').checked = false;
   updateGateMode();
 }
 
 function isNewWebDav() { return ['webdav','create_webdav'].includes($('gateMode').value); }
+
+function updateGateBiometricButton() {
+  const button = $('btnGateTouchId');
+  if (!button) return;
+  const bio = typeof biometricState !== 'undefined' ? biometricState : null;
+  const mode = $('gateMode')?.value || LOCAL_VAULT;
+  const remote = ['webdav','create_webdav'].includes(mode);
+  const targetExists = Boolean(getVault(mode)?.status?.exists);
+  const hasLockedExisting = [...state.vaults.values()].some(v => v.status?.exists && !v.data);
+  const show = Boolean(
+    bio && bio.supported && bio.enabled && bio.has_saved_secrets && !remote && (targetExists || hasLockedExisting)
+  );
+  button.classList.toggle('hidden', !show);
+}
+
+async function unlockVaultsWithBiometrics() {
+  const button = $('btnGateTouchId');
+  if (!button || button.disabled) return false;
+  const controls = [button, $('btnGateSubmit'), $('gateMode'), $('btnGateImport'), $('btnGateBack'), $('btnGateTest'), $('btnGateDavRestore')].filter(Boolean);
+  $('gateError').classList.add('hidden');
+  $('gateFeedback').textContent = '';
+  controls.forEach(el => { el.disabled = true; });
+  try {
+    const result = await invoke('vault_auto_unlock_all', { interactive: true });
+    const entries = Object.entries(result?.unlocked || {});
+    if (entries.length) {
+      for (const [id, data] of entries) {
+        if (data) applyVaultData(data, id);
+      }
+      state.gateVisible = false;
+      state.activeVault = entries[0][0];
+      state.activeGroup = null;
+      state.activeNav = 'hosts';
+      for (const field of ['gatePwd','gatePwdConfirm','gateDavPwd']) {
+        if ($(field)) $(field).value = '';
+      }
+      if (typeof refreshBiometricStatus === 'function') await refreshBiometricStatus();
+      renderVaultWorkspace();
+      return true;
+    }
+    if (result?.cancelled) {
+      $('gateFeedback').textContent = tr('touchIdCancelled');
+      return false;
+    }
+    if (typeof refreshBiometricStatus === 'function') await refreshBiometricStatus();
+    $('gateFeedback').textContent = tr('touchIdNoSavedVaults');
+    return false;
+  } catch (error) {
+    showGateError(error);
+    return false;
+  } finally {
+    controls.forEach(el => { el.disabled = false; });
+    updateGateBiometricButton();
+  }
+}
 
 function updateGateMode() {
   const mode = $('gateMode').value;
@@ -87,6 +154,8 @@ function updateGateMode() {
   $('btnGateSubmit').textContent = create ? tr('createVault') : remote ? tr('connectAndUnlock') : tr('unlock');
   $('gateDavFields').classList.toggle('hidden', !remote);
   $('gateDavFields').disabled = !remote;
+  $('gateDavShare').classList.toggle('hidden', mode !== 'webdav');
+  updateShareRequired();
   $('gateConfirmWrap').classList.toggle('hidden', !create);
   $('gatePwdConfirm').disabled = !create;
   $('gatePwdConfirm').required = create;
@@ -97,12 +166,63 @@ function updateGateMode() {
   $('gateFeedback').textContent = '';
   state.gateRemember = Boolean(getVault(mode)?.status.remember_keychain);
   setSwitchState($('toggleGateRemember'), state.gateRemember);
+  updateGateBiometricButton();
 }
 
 function gateConnectionInput() {
   return { mode:'webdav', webdav_url:$('gateDavUrl').value.trim(), webdav_username:$('gateDavUser').value.trim(),
     webdav_password:$('gateDavPwd').value || null, webdav_file_name:$('gateDavFile').value.trim(),
     webdav_allow_invalid_certs:$('gateDavInsecure').checked };
+}
+
+function gateShareCode() { return $('gateMode').value === 'webdav' ? $('gateDavShareCode').value.trim() : ''; }
+
+// A pasted share code fills these on submit, so the browser must not block the form first.
+function updateShareRequired() {
+  for (const id of ['gateDavName','gateDavUrl']) $(id).required = !gateShareCode();
+}
+
+function showGateError(error) {
+  const label = $('gateError');
+  label.textContent = error instanceof Error ? error.message : String(error);
+  label.classList.remove('hidden');
+}
+
+// Fills the form from the share code. Returns true when it can connect without more input.
+async function restoreShareCode() {
+  const vaultPassword = $('gatePwd').value;
+  $('gateFeedback').textContent = '';
+  if (!gateShareCode()) { $('gateDavShareCode').focus(); throw new Error(tr('shareCodeMissing')); }
+  if (!vaultPassword) { $('gatePwd').focus(); throw new Error(tr('shareNeedsVaultPassword')); }
+  const share = await invoke('decode_webdav_share_code', { code:gateShareCode(), vaultPassword });
+  if (appGate.locked) return false;
+  // Never carry a password typed for one server over to another.
+  const typed = ['',share.webdav_url].includes($('gateDavUrl').value.trim()) ? $('gateDavPwd').value : '';
+  $('gateDavName').value = share.name;
+  $('gateDavUrl').value = share.webdav_url;
+  $('gateDavUser').value = share.webdav_username;
+  $('gateDavPwd').value = share.webdav_password || typed;
+  $('gateDavFile').value = share.webdav_file_name;
+  $('gateDavInsecure').checked = share.webdav_allow_invalid_certs;
+  $('gateDavShareCode').value = '';
+  updateShareRequired();
+  if (share.webdav_allow_invalid_certs || share.webdav_file_name !== $('gateDavFile').placeholder) $('gateDavFile').closest('details').open = true;
+  const ready = !share.webdav_username || Boolean($('gateDavPwd').value);
+  $('gateFeedback').textContent = [tr('shareRestored',{name:share.name}), !ready && tr('shareRestoredNoPassword'),
+    share.webdav_allow_invalid_certs && tr('shareRestoredInsecure')].filter(Boolean).join(' · ');
+  if (!ready) $('gateDavPwd').focus();
+  return ready;
+}
+
+async function restoreGateShare() {
+  const controls = ['btnGateDavRestore','btnGateSubmit','btnGateTest','btnGateBack','gateMode'].map($);
+  if (controls.some(el => el.disabled)) return false;
+  $('gateError').classList.add('hidden');
+  controls.forEach(el => { el.disabled = true; });
+  try { return await restoreShareCode(); }
+  catch (error) { showGateError(error); }
+  finally { controls.forEach(el => { el.disabled = false; }); }
+  return false;
 }
 
 async function submitVaultGate(event) {
@@ -113,12 +233,13 @@ async function submitVaultGate(event) {
   let id = mode;
   const pass = $('gatePwd').value;
   const create = !$('gatePwdConfirm').disabled;
-  const controls = [submit,$('gateMode'),$('btnGateImport'),$('btnGateBack'),$('btnGateTest')];
+  const controls = [submit,$('gateMode'),$('btnGateImport'),$('btnGateBack'),$('btnGateTest'),$('btnGateDavRestore')];
   $('gateError').classList.add('hidden');
   try {
     if (create && [...pass].length < 4) throw new Error(tr('passwordMin4'));
     if (create && pass !== $('gatePwdConfirm').value) throw new Error(tr('passwordMismatch'));
     controls.forEach(el => { el.disabled = true; });
+    if (gateShareCode() && !await restoreShareCode()) return;
     const credentials = { masterPassword:pass, rememberKeychain:state.gateRemember };
     let data;
     if (isNewWebDav()) {
@@ -135,10 +256,9 @@ async function submitVaultGate(event) {
     state.activeNav = 'hosts';
     for (const field of ['gatePwd','gatePwdConfirm','gateDavPwd']) $(field).value = '';
     applyVaultData(data,id);
+    if (typeof refreshBiometricStatus === 'function') refreshBiometricStatus();
   } catch (error) {
-    const label = $('gateError');
-    label.textContent = error instanceof Error ? error.message : String(error);
-    label.classList.remove('hidden');
+    showGateError(error);
   } finally { controls.forEach(el => { el.disabled = false; }); }
 }
 
@@ -295,7 +415,7 @@ function recentDevice(item, saved) {
 }
 
 function renderHosts() {
-  if (appGate.locked || state.activeNav === 'settings') return;
+  if (appGate.locked || state.activeNav === 'settings' || state.activeNav === 'lan') return;
   const selected = getVault(state.activeVault);
   const open = Boolean(selected?.data);
   if (open && state.activeGroup && state.activeGroup !== UNGROUPED && !selected.data.groups.some((group) => group.id === state.activeGroup)) {
@@ -365,6 +485,7 @@ function renderVaultWorkspace() {
   if (appGate.locked) return;
   updateNavPanels();
   renderHosts();
+  if (typeof renderLanHosts === 'function') renderLanHosts();
   renderSidebarGroups();
   renderVaultSettings();
 }
@@ -387,6 +508,7 @@ function renderVaultSettings() {
     const status = v.syncRunning ? tr('syncing') : v.syncError || (cfg.last_sync_status && v.data ? cfg.last_sync_status : v.data ? tr('unlockedState') : tr('lockedState'));
     return `<div class="webdav-row" data-profile="${escapeHtml(v.id)}"><div><strong>${escapeHtml(v.name)}</strong><div class="vault-caption vault-mono">${escapeHtml(address)}</div><div class="vault-caption" role="status">${escapeHtml(v.testResult || status)}</div></div><div class="vault-actions">
       <button class="btn btn-sm" data-profile-action="test"${v.testRunning?' disabled':''}>${tr('testConnection')}</button><button class="btn btn-sm" data-profile-action="edit">${tr('edit')}</button>
+      <button class="btn btn-sm" data-profile-action="share">${tr('share')}</button>
       ${v.data ? `<button class="btn btn-sm" data-profile-action="sync"${v.syncRunning?' disabled':''}>${tr('syncNow')}</button>` : ''}
       <button class="btn btn-sm" data-profile-action="${v.data?'lock':'unlock'}">${v.data?tr('lock'):tr('unlock')}</button></div></div>`;
   }).join('') || `<p class="vault-caption">${tr('noWebdavVaults')}</p>`;
@@ -407,6 +529,48 @@ function openWebDavEditor(vault) {
   dialog.showModal();
   setModalOpenFlag(true);
   $('editDavName').focus();
+}
+
+function openWebDavShare(vault) {
+  const cfg = vault.config;
+  const dialog = $('webdavShareDialog');
+  const unlocked = Boolean(vault.data);
+  dialog.dataset.vault = vault.id;
+  $('webdavShareName').textContent = vault.name;
+  $('webdavShareTarget').textContent = `${cfg.webdav_url}/${cfg.webdav_file_name}`;
+  $('webdavSharePwd').checked = cfg.has_webdav_password;
+  $('webdavSharePwd').disabled = !cfg.has_webdav_password;
+  $('webdavShareLocked').classList.toggle('hidden', unlocked);
+  $('btnWebdavShareUnlock').classList.toggle('hidden', unlocked);
+  $('webdavShareBody').classList.toggle('hidden', !unlocked);
+  $('btnWebdavShareCopy').classList.toggle('hidden', !unlocked);
+  dialog.showModal();
+  setModalOpenFlag(true);
+  if (unlocked) refreshShareCode();
+}
+
+let shareRequest = 0;
+
+function clearShareCode() {
+  shareRequest += 1;
+  $('webdavShareCode').value = '';
+  $('btnWebdavShareCopy').disabled = true;
+  $('webdavShareError').classList.add('hidden');
+}
+
+async function refreshShareCode() {
+  clearShareCode();
+  const request = shareRequest;
+  try {
+    const code = await invoke('export_webdav_share_code',{ vaultId:$('webdavShareDialog').dataset.vault, includeWebdavPassword:$('webdavSharePwd').checked });
+    if (request !== shareRequest) return;
+    $('webdavShareCode').value = code;
+    $('btnWebdavShareCopy').disabled = false;
+  } catch (error) {
+    if (request !== shareRequest) return;
+    $('webdavShareError').textContent = String(error);
+    $('webdavShareError').classList.remove('hidden');
+  }
 }
 
 function editConnectionInput(vault) {
@@ -639,7 +803,11 @@ function wireVaultUi() {
   $('gateMode').onchange = updateGateMode;
   $('gateForm').onsubmit = submitVaultGate;
   $('btnGateBack').onclick = () => { state.gateVisible = false; renderVaultGate(); };
+  if ($('btnGateTouchId')) $('btnGateTouchId').onclick = () => unlockVaultsWithBiometrics();
+  $('gateDavShareCode').oninput = updateShareRequired;
+  $('btnGateDavRestore').onclick = restoreGateShare;
   $('btnGateTest').onclick = async () => {
+    if (gateShareCode() && !await restoreGateShare()) return;
     $('gateMode').disabled = true;
     await testConnection($('btnGateTest'),$('gateFeedback'),{input:gateConnectionInput()});
     $('gateMode').disabled = false;
@@ -677,6 +845,7 @@ function wireVaultUi() {
     try {
       const data = await invoke('vault_set_remember_keychain',{...vaultArgs(owner.id),enabled:!owner.data.remember_keychain});
       applyVaultData(data,owner.id);
+      if (typeof refreshBiometricStatus === 'function') refreshBiometricStatus();
     } catch (e) { notify(String(e),true); }
   };
   $('toggleMacCmd').onclick = () => updateVaultSetting('mac_cmd_to_ctrl');
@@ -690,6 +859,7 @@ function wireVaultUi() {
     if (action === 'lock') lockVault(vault.id);
     if (action === 'sync') runSyncNow(vault.id);
     if (action === 'edit') openWebDavEditor(vault);
+    if (action === 'share') openWebDavShare(vault);
     if (action === 'test' && !vault.testRunning) {
       vault.testRunning = true;
       vault.testResult = tr('testing');
@@ -739,6 +909,20 @@ function wireVaultUi() {
       notify(vault.name + ' · ' + result.summary);
     } catch (e) { $('vaultAdoptFeedback').textContent = String(e); }
     finally { button.disabled = false; renderVaultWorkspace(); }
+  };
+  const shareDialog = $('webdavShareDialog');
+  shareDialog.onclose = () => { clearShareCode(); setModalOpenFlag(false); };
+  $('webdavSharePwd').onchange = refreshShareCode;
+  $('btnWebdavShareClose').onclick = () => shareDialog.close();
+  $('btnWebdavShareUnlock').onclick = () => { shareDialog.close(); openVaultGate(shareDialog.dataset.vault); };
+  $('btnWebdavShareCopy').onclick = async () => {
+    try {
+      await navigator.clipboard.writeText($('webdavShareCode').value);
+      notify(tr('shareCodeCopied'));
+    } catch (_) {
+      $('webdavShareCode').select();
+      notify(tr('shareCodeCopyFailed'),true);
+    }
   };
   const dialog = $('webdavDialog');
   dialog.onclose = () => { $('editDavPwd').value = ''; setModalOpenFlag(false); };

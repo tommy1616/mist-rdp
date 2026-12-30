@@ -1,0 +1,45 @@
+﻿<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="bgF1" x1="80" y1="20" x2="432" y2="496" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22303B"/>
+      <stop offset="52%" stop-color="#141D25"/>
+      <stop offset="100%" stop-color="#0B1117"/>
+    </linearGradient>
+    <radialGradient id="auraF1" cx="54%" cy="46%" r="48%">
+      <stop offset="0%" stop-color="#39C5BB" stop-opacity="0.28"/>
+      <stop offset="55%" stop-color="#1F8A85" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#0B1117" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rimF1" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.24"/>
+      <stop offset="35%" stop-color="#7AF7E4" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.02"/>
+    </linearGradient>
+    <linearGradient id="silverF1" x1="100" y1="116" x2="412" y2="352" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="55%" stop-color="#D7E1EB"/>
+      <stop offset="100%" stop-color="#9FB0C0"/>
+    </linearGradient>
+    <linearGradient id="mistF1" x1="116" y1="280" x2="396" y2="174" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#24B5AC"/>
+      <stop offset="50%" stop-color="#45E2D2"/>
+      <stop offset="100%" stop-color="#B8FFF5"/>
+    </linearGradient>
+    <clipPath id="clipF1"><rect x="16" y="16" width="480" height="480" rx="112"/></clipPath>
+  </defs>
+
+  <g clip-path="url(#clipF1)">
+    <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#bgF1)"/>
+    <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#auraF1)"/>
+  </g>
+  <rect x="18" y="18" width="476" height="476" rx="110" stroke="url(#rimF1)" stroke-width="3"/>
+
+  <!-- F Geometry -->
+  <path d="M100 220 V156 C100 134 118 116 140 116 H286"
+        stroke="url(#silverF1)" stroke-width="20" stroke-linecap="round"/>
+  <path d="M412 248 V312 C412 334 394 352 372 352 H226"
+        stroke="url(#silverF1)" stroke-width="20" stroke-linecap="round"/>
+  <path d="M116 278 C174 218, 228 282, 286 220 C324 180, 358 192, 396 176"
+        stroke="url(#mistF1)" stroke-width="24" stroke-linecap="round"/>
+  <line x1="214" y1="394" x2="298" y2="394" stroke="#5BF2DC" stroke-width="18" stroke-linecap="round"/>
+</svg>

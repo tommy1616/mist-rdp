@@ -14,7 +14,6 @@ use zeroize::Zeroizing;
 
 const SYNC_CONFIG_FILE_NAME: &str = "mist-rdp.sync.json";
 const DEFAULT_SYNC_FILE_NAME: &str = "mist-rdp.vault.json";
-const KEYCHAIN_SERVICE: &str = "pw.shxj.mistrdp";
 const KEYCHAIN_WEBDAV_ACCOUNT: &str = "sync-webdav-password";
 const MAX_REMOTE_VAULT_BYTES: usize = 10 * 1024 * 1024; // 10 MiB safety cap
 const MAX_WEBDAV_RETRIES: usize = 3;
@@ -43,6 +42,8 @@ pub struct SyncConfig {
     #[serde(default)]
     pub webdav_allow_invalid_certs: bool,
     #[serde(default)]
+    pub has_saved_password: Option<bool>,
+    #[serde(default)]
     pub last_sync_at: Option<u64>,
     #[serde(default)]
     pub last_sync_status: String,
@@ -60,6 +61,7 @@ impl Default for SyncConfig {
             webdav_username: String::new(),
             webdav_file_name: default_sync_filename(),
             webdav_allow_invalid_certs: false,
+            has_saved_password: None,
             last_sync_at: None,
             last_sync_status: String::new(),
         }
@@ -136,30 +138,17 @@ pub struct SyncOutcome {
 }
 
 fn webdav_password_save(account: &str, password: &str) -> Result<()> {
-    let entry = keyring::Entry::new(KEYCHAIN_SERVICE, account)
-        .map_err(|e| anyhow!("鑰匙圈初始化失敗：{e}"))?;
-    entry
-        .set_password(password)
-        .map_err(|e| anyhow!("寫入 WebDAV 密碼失敗：{e}"))?;
-    Ok(())
+    crate::keychain_store::global().set_secret(account, password)
 }
 
 fn webdav_password_load(account: &str) -> Option<Zeroizing<String>> {
-    let entry = keyring::Entry::new(KEYCHAIN_SERVICE, account).ok()?;
-    entry
-        .get_password()
-        .ok()
+    crate::keychain_store::global()
+        .get_secret(account)
         .filter(|s| !s.is_empty())
-        .map(Zeroizing::new)
 }
 
 fn webdav_password_delete(account: &str) -> Result<()> {
-    let entry = keyring::Entry::new(KEYCHAIN_SERVICE, account)
-        .map_err(|e| anyhow!("鑰匙圈初始化失敗：{e}"))?;
-    match entry.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(e) => Err(anyhow!("移除 WebDAV 密碼失敗：{e}")),
-    }
+    crate::keychain_store::global().delete_secret(account)
 }
 
 pub struct SyncManager {
@@ -206,12 +195,30 @@ impl SyncManager {
     }
 
     pub fn discard_unregistered(&self) {
-        if self.stored_password().is_some() { let _ = webdav_password_delete(&self.account); }
+        let should_delete = self.config.has_saved_password.unwrap_or(false)
+            || crate::keychain_store::global()
+                .peek_cached_presence(&self.account)
+                .unwrap_or(false);
+        if should_delete {
+            let _ = webdav_password_delete(&self.account);
+        }
         let _ = fs::remove_file(&self.config_path);
     }
 
     pub fn public_config(&self) -> SyncConfigPublic {
-        Self::to_public(&self.config, self.stored_password().is_some())
+        self.public_config_with_store(crate::keychain_store::global())
+    }
+
+    fn public_config_with_store(
+        &self,
+        store: &crate::keychain_store::KeychainStore,
+    ) -> SyncConfigPublic {
+        let has_webdav_password = self
+            .config
+            .has_saved_password
+            .or_else(|| store.peek_cached_presence(&self.account))
+            .unwrap_or(false);
+        Self::to_public(&self.config, has_webdav_password)
     }
 
     fn to_public(cfg: &SyncConfig, has_webdav_password: bool) -> SyncConfigPublic {
@@ -238,7 +245,12 @@ impl SyncManager {
             return None;
         }
         input.webdav_password.as_ref().filter(|pwd| !pwd.is_empty()).cloned().map(Zeroizing::new)
-            .or_else(|| self.same_account(cfg).then(|| self.stored_password()).flatten())
+            .or_else(|| {
+                if !self.same_account(cfg) || self.config.has_saved_password == Some(false) {
+                    return None;
+                }
+                self.stored_password()
+            })
     }
 
     pub fn save_config(&mut self, input: SaveSyncConfigInput) -> Result<SyncConfigPublic> {
@@ -247,8 +259,23 @@ impl SyncManager {
             cfg.last_sync_at = self.config.last_sync_at;
             cfg.last_sync_status = self.config.last_sync_status.clone();
         }
-        let previous_password = self.stored_password();
-        let next_password = self.connection_password(&cfg, &input);
+        let previous_password = if self.config.has_saved_password == Some(false)
+            || (self.config.has_saved_password.is_none() && !self.config_path.exists())
+        {
+            None
+        } else {
+            self.stored_password()
+        };
+        let next_password = if input.clear_webdav_password || cfg.webdav_username.is_empty() {
+            None
+        } else if let Some(pwd) = input.webdav_password.as_ref().filter(|pwd| !pwd.is_empty()) {
+            Some(Zeroizing::new(pwd.clone()))
+        } else if self.same_account(&cfg) {
+            previous_password.clone()
+        } else {
+            None
+        };
+        cfg.has_saved_password = Some(next_password.is_some());
         let credentials_changed = previous_password.as_deref() != next_password.as_deref();
         if credentials_changed {
             match next_password.as_deref() {
@@ -273,6 +300,11 @@ impl SyncManager {
     pub fn record_sync_result(&mut self, synced_at: u64, status: String) -> SyncConfigPublic {
         self.config.last_sync_at = Some(synced_at);
         self.config.last_sync_status = status;
+        if self.config.has_saved_password.is_none() {
+            if let Some(present) = crate::keychain_store::global().peek_cached_presence(&self.account) {
+                self.config.has_saved_password = Some(present);
+            }
+        }
         let _ = self.persist();
         self.public_config()
     }
@@ -1081,6 +1113,61 @@ mod tests {
         v.unlock("OldPass#1").unwrap();
         drop(v);
         task.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn public_config_never_reads_os_keychain() {
+        use crate::keychain_store::{BackendRead, KeychainBackend, KeychainStore};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingBackend(Arc<AtomicUsize>);
+        impl KeychainBackend for CountingBackend {
+            fn read(&self, _service: &str, _account: &str) -> BackendRead {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                BackendRead::NotFound
+            }
+            fn write(&self, _service: &str, _account: &str, _value: &str) -> Result<()> {
+                Ok(())
+            }
+            fn delete(&self, _service: &str, _account: &str) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = mk_temp_dir("public_cfg_no_kc");
+        let reads = Arc::new(AtomicUsize::new(0));
+        let store = KeychainStore::new(Box::new(CountingBackend(reads.clone())), None);
+
+        // Legacy sync config without `has_saved_password` must still NOT read the OS keychain.
+        fs::write(
+            dir.join(SYNC_CONFIG_FILE_NAME),
+            r#"{"mode":"webdav","webdav_url":"https://nas.local/dav","webdav_username":"alice"}"#,
+        )
+        .unwrap();
+        let mgr = SyncManager::new(dir.clone(), "profile-1");
+        let pub_cfg = mgr.public_config_with_store(&store);
+        assert!(!pub_cfg.has_webdav_password);
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+
+        // Config with `has_saved_password: true` reports true without touching OS keychain.
+        fs::write(
+            dir.join(SYNC_CONFIG_FILE_NAME),
+            r#"{"mode":"webdav","webdav_url":"https://nas.local/dav","webdav_username":"alice","has_saved_password":true}"#,
+        )
+        .unwrap();
+        let mgr2 = SyncManager::new(dir.clone(), "profile-1");
+        let pub_cfg2 = mgr2.public_config_with_store(&store);
+        assert!(pub_cfg2.has_webdav_password);
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+
+        // If `has_saved_password` is None but the bundle is already loaded in memory, use cache (0 new reads).
+        store.set_secret("sync-webdav-password:profile-1", "DavSecret").unwrap();
+        let reads_after_set = reads.load(Ordering::SeqCst);
+        let pub_cfg3 = mgr.public_config_with_store(&store);
+        assert!(pub_cfg3.has_webdav_password);
+        assert_eq!(reads.load(Ordering::SeqCst), reads_after_set);
+
         let _ = fs::remove_dir_all(&dir);
     }
 

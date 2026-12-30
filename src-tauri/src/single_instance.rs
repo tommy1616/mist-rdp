@@ -31,6 +31,20 @@ struct InstanceInfo {
 type WakeCallback = Arc<dyn Fn() + Send + Sync>;
 type WakeSlot = Arc<Mutex<Option<WakeCallback>>>;
 
+/// 解析 Linux XDG 資料目錄：優先 `XDG_DATA_HOME`（空字串視為未設定），其次 `HOME/.local/share`。
+/// 兩者皆不可用時回傳 `None`，由呼叫端退回暫存目錄。
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn linux_app_data_dir(
+    xdg_data_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(xdg) = xdg_data_home.filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(xdg).join("pw.shxj.mistrdp"));
+    }
+    home.filter(|value| !value.is_empty())
+        .map(|value| PathBuf::from(value).join(".local/share/pw.shxj.mistrdp"))
+}
+
 /// 與 Tauri `app_data_dir()` 相同的預設位置，讓 `main()` 在建立 Tauri 之前就能防雙開。
 pub fn default_app_data_dir() -> PathBuf {
     #[cfg(windows)]
@@ -40,6 +54,16 @@ pub fn default_app_data_dir() -> PathBuf {
     #[cfg(target_os = "macos")]
     if let Some(home) = std::env::var_os("HOME") {
         return PathBuf::from(home).join("Library/Application Support/pw.shxj.mistrdp");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let resolved = linux_app_data_dir(
+            std::env::var_os("XDG_DATA_HOME").as_deref(),
+            std::env::var_os("HOME").as_deref(),
+        );
+        if let Some(dir) = resolved {
+            return dir;
+        }
     }
     std::env::temp_dir().join("MistRDP")
 }
@@ -552,5 +576,32 @@ mod tests {
             p.cleanup();
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linux_app_data_dir_prefers_xdg_then_home_then_fallback() {
+        use std::ffi::OsStr;
+
+        let base = PathBuf::from("/home/tester");
+        let xdg = PathBuf::from("/var/lib/flatpak-data");
+
+        // 1. XDG_DATA_HOME 有值時優先採用
+        assert_eq!(
+            linux_app_data_dir(Some(xdg.as_os_str()), Some(base.as_os_str())),
+            Some(xdg.join("pw.shxj.mistrdp"))
+        );
+        // 2. XDG_DATA_HOME 為空字串時忽略，退回 $HOME/.local/share
+        assert_eq!(
+            linux_app_data_dir(Some(OsStr::new("")), Some(base.as_os_str())),
+            Some(base.join(".local/share/pw.shxj.mistrdp"))
+        );
+        // 3. 未設定 XDG_DATA_HOME 同樣退回 $HOME/.local/share
+        assert_eq!(
+            linux_app_data_dir(None, Some(base.as_os_str())),
+            Some(base.join(".local/share/pw.shxj.mistrdp"))
+        );
+        // 4. 兩者皆不可用時回傳 None，讓呼叫端退回暫存目錄
+        assert_eq!(linux_app_data_dir(None, None), None);
+        assert_eq!(linux_app_data_dir(Some(OsStr::new("")), Some(OsStr::new(""))), None);
     }
 }

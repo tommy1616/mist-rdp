@@ -206,6 +206,41 @@ pub fn build_macos_launch_agent_plist(exe_path: &str) -> String {
     )
 }
 
+/// 依 FreeDesktop Exec 規範跳脫雙引號內的程式路徑：`\`、`"`、`` ` ``、`$` 前加反斜線，
+/// `%` 改寫為 `%%`（避免被當成欄位代碼）。
+fn escape_desktop_exec_quoted(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '"' | '`' | '$' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '%' => out.push_str("%%"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Linux XDG autostart 的 `.desktop` 內容：`"<exe>" --autostart`。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn build_linux_desktop_entry(exe: &Path) -> String {
+    let exec = escape_desktop_exec_quoted(&exe.to_string_lossy());
+    format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Version=1.0\n\
+         Name=MistRDP\n\
+         Comment=MistRDP Remote Desktop Client\n\
+         Exec=\"{exec}\" --autostart\n\
+         Icon=mistrdp\n\
+         Terminal=false\n\
+         Categories=Network;RemoteAccess;\n\
+         X-GNOME-Autostart-enabled=true\n"
+    )
+}
+
 /// 判斷字串是否為網路路徑（UNC `\\server\share` 或 `\\?\UNC\`）；`\\?\C:\` 本機長路徑不算。
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn is_network_path_str(path: &str) -> bool {
@@ -494,7 +529,74 @@ mod platform {
     }
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(target_os = "linux")]
+mod platform {
+    use super::*;
+
+    pub(super) const SUPPORTED: bool = true;
+    const DESKTOP_FILE_NAME: &str = "pw.shxj.mistrdp.desktop";
+
+    fn autostart_dir() -> Option<PathBuf> {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
+            return Some(PathBuf::from(xdg).join("autostart"));
+        }
+        std::env::var_os("HOME")
+            .filter(|value| !value.is_empty())
+            .map(|home| PathBuf::from(home).join(".config/autostart"))
+    }
+
+    fn desktop_file_path() -> Option<PathBuf> {
+        autostart_dir().map(|dir| dir.join(DESKTOP_FILE_NAME))
+    }
+
+    pub(super) fn is_enabled() -> bool {
+        desktop_file_path().is_some_and(|path| path.is_file())
+    }
+
+    pub(super) fn apply_enabled(enabled: bool, exe: &Path) -> Result<()> {
+        let path = desktop_file_path().context("找不到設定目錄，無法設定 XDG 自動啟動")?;
+        if enabled {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("無法建立自動啟動目錄：{}", parent.display()))?;
+            }
+            std::fs::write(&path, build_linux_desktop_entry(exe))
+                .with_context(|| format!("無法寫入 XDG 自動啟動檔：{}", path.display()))?;
+        } else {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("無法移除 XDG 自動啟動檔：{}", path.display()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn refresh_if_enabled(exe: &Path) {
+        if !is_enabled() {
+            return;
+        }
+        let Some(path) = desktop_file_path() else {
+            return;
+        };
+        let desired = build_linux_desktop_entry(exe);
+        let current = std::fs::read_to_string(&path).unwrap_or_default();
+        if current != desired {
+            if let Err(error) = std::fs::write(&path, desired) {
+                tracing::warn!(%error, "無法更新 XDG 自動啟動的程式路徑");
+            }
+        }
+    }
+
+    pub(super) fn network_drive_warning(_exe: &Path) -> bool {
+        false
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 mod platform {
     use super::*;
 
@@ -663,5 +765,43 @@ mod tests {
         assert!(!reloaded.prefs().close_to_tray);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linux_desktop_entry_has_required_fields_and_plain_path() {
+        let entry = build_linux_desktop_entry(Path::new("/usr/bin/mist-rdp"));
+        assert_eq!(
+            entry,
+            "[Desktop Entry]\n\
+             Type=Application\n\
+             Version=1.0\n\
+             Name=MistRDP\n\
+             Comment=MistRDP Remote Desktop Client\n\
+             Exec=\"/usr/bin/mist-rdp\" --autostart\n\
+             Icon=mistrdp\n\
+             Terminal=false\n\
+             Categories=Network;RemoteAccess;\n\
+             X-GNOME-Autostart-enabled=true\n"
+        );
+        assert!(!entry.contains('\r'));
+        assert!(entry.ends_with('\n'));
+    }
+
+    #[test]
+    fn linux_desktop_entry_quotes_paths_with_spaces() {
+        let entry = build_linux_desktop_entry(Path::new("/home/Ming Jun/Apps/Mist RDP/mist-rdp"));
+        assert!(entry.contains("Exec=\"/home/Ming Jun/Apps/Mist RDP/mist-rdp\" --autostart\n"));
+    }
+
+    #[test]
+    fn linux_desktop_entry_escapes_special_characters_in_exec() {
+        let raw = r#"/opt/My "RDP" $HOME `id` 100%/back\slash/mist-rdp"#;
+        let entry = build_linux_desktop_entry(Path::new(raw));
+        let expected_exec =
+            r#"Exec="/opt/My \"RDP\" \$HOME \`id\` 100%%/back\\slash/mist-rdp" --autostart"#;
+        assert!(
+            entry.lines().any(|line| line == expected_exec),
+            "entry was:\n{entry}"
+        );
     }
 }

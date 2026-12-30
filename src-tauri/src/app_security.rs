@@ -13,7 +13,7 @@ struct Settings {
 
 #[derive(Serialize)]
 pub struct AppSecurityStatus {
-    configured: bool,
+    pub configured: bool,
     pub locked: bool,
     idle_minutes: u16,
 }
@@ -77,6 +77,12 @@ impl AppSecurity {
         self.locked = false;
         Ok(self.status())
     }
+
+    pub fn unlock_biometric(&mut self) -> Result<AppSecurityStatus> {
+        ensure!(self.settings.password_hash.is_some(), "請先設定 App 主密碼");
+        self.locked = false;
+        Ok(self.status())
+    }
 }
 
 #[cfg(test)]
@@ -104,6 +110,7 @@ mod tests {
         assert!(app.status().locked);
         assert!(!app.unlock("App-only#2").unwrap().locked);
         assert!(app.lock().unwrap().locked);
+        assert!(!app.unlock_biometric().unwrap().locked);
         fs::remove_file(path).unwrap();
     }
 }

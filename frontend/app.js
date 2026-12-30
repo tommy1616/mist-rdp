@@ -452,9 +452,20 @@ async function bootstrap() {
   });
 
   if (!invoke) return;
-  updateAppSecurity(await invoke('app_security_status'));
-  if (appGate.locked) $('appUnlockPassword').focus();
-  else await loadWorkspace();
+  const [secStatus, bioStatus] = await Promise.all([
+    invoke('app_security_status'),
+    invoke('biometric_status').catch(() => ({ supported: false, enabled: false, has_saved_secrets: false })),
+  ]);
+  updateBiometricStatus(bioStatus);
+  updateAppSecurity(secStatus);
+  if (appGate.locked) {
+    $('appUnlockPassword').focus();
+    if (biometricState.supported && biometricState.enabled) {
+      await unlockAppWithBiometrics({ silentCancel: true });
+    }
+  } else {
+    await loadWorkspace();
+  }
 }
 
 async function loadWorkspace() {
@@ -478,6 +489,7 @@ async function loadWorkspace() {
   await loadAutomationStatus();
   renderVaultGate();
   if (typeof refreshMistHostStatus === 'function') refreshMistHostStatus(true);
+  if (typeof triggerLanScan === 'function') triggerLanScan({ silent: true });
 }
 
 const wsTextDecoder = new TextDecoder();
@@ -1491,6 +1503,9 @@ function wireUiEvents() {
       state.inlineUnlockVault = null;
       renderVaultWorkspace();
       if (el.dataset.nav === 'settings') { loadAutostartStatus(); loadAutomationStatus(); }
+      if (el.dataset.nav === 'lan' && typeof triggerLanScan === 'function') {
+        triggerLanScan({ silent: false });
+      }
     };
   });
 
@@ -1533,6 +1548,7 @@ function wireUiEvents() {
     cancelQuickDetection();
     updateQuickKind();
     renderHosts();
+    if (typeof renderLanHosts === 'function') renderLanHosts();
   });
   $('quickPort')?.addEventListener('input', () => {
     cancelQuickDetection();
@@ -1595,7 +1611,8 @@ function wireUiEvents() {
       document.querySelectorAll('[data-settings-panel]').forEach((panel) => {
         panel.classList.toggle('hidden', panel.dataset.settingsPanel !== selected);
       });
-      if (selected === 'general') { loadAutostartStatus(); loadAutomationStatus(); }
+      if (selected === 'general') loadAutostartStatus();
+      if (selected === 'advanced') loadAutomationStatus();
     };
   });
   if ($('toggleAutostart')) {
@@ -1781,7 +1798,9 @@ function updateNavPanels() {
     else button.removeAttribute('aria-current');
   });
   const settings = state.activeNav === 'settings';
-  $('panelHosts').classList.toggle('hidden', settings);
+  const lan = state.activeNav === 'lan';
+  $('panelHosts').classList.toggle('hidden', settings || lan);
+  $('panelLan')?.classList.toggle('hidden', !lan);
   $('panelSettings').classList.toggle('hidden', !settings);
   $('quickCommandBar')?.classList.toggle('hidden', settings);
 }
@@ -2347,6 +2366,7 @@ window.addEventListener('i18n-changed', () => {
   populateSharePresets();
   keep.forEach(([id, v]) => { $(id).value = v; });
   renderTabs();
+  updateBiometricStatus({});
   updateAppSecurity({});
   renderVaultWorkspace();
   updateQuickKind();
@@ -2361,7 +2381,7 @@ window.addEventListener('i18n-changed', () => {
 
 bootstrap().catch(error => notify(String(error),true));
 
-// ---- Autostart & tray (Settings → General) ----
+// ---- Autostart & tray (Settings → General & Startup) ----
 function renderAutostartStatus(status) {
   const card = $('autostartCard');
   if (!card || !status) return;
@@ -2411,7 +2431,7 @@ async function saveAutostartSettings(next) {
   }
 }
 
-// ---- Local AI Automation API (Settings → General) ----
+// ---- Local AI Automation API (Settings → Advanced & Updates) ----
 function renderAutomationStatus(status) {
   const card = $('automationCard');
   if (!card || !status) return;

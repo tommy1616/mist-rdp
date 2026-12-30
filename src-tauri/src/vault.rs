@@ -18,7 +18,6 @@ use zeroize::{Zeroize, Zeroizing};
 const VAULT_FILE_NAME: &str = "mist-rdp.vault.json";
 const BACKUP_DIR_NAME: &str = ".mist-rdp-backups";
 const MAX_ROLLING_BACKUPS: usize = 5;
-const KEYCHAIN_SERVICE: &str = "pw.shxj.mistrdp";
 const KEYCHAIN_ACCOUNT: &str = "vault-master-password";
 /// Error text for a master password that cannot decrypt the vault.
 pub const WRONG_PASSWORD: &str = "保管庫密碼錯誤";
@@ -31,26 +30,15 @@ pub fn now_epoch_ms() -> u64 {
 }
 
 fn keychain_save(account: &str, password: &str) -> Result<()> {
-    let entry = keyring::Entry::new(KEYCHAIN_SERVICE, account)
-        .map_err(|e| anyhow!("鑰匙圈初始化失敗：{e}"))?;
-    entry
-        .set_password(password)
-        .map_err(|e| anyhow!("寫入系統鑰匙圈失敗：{e}"))?;
-    Ok(())
+    crate::keychain_store::global().set_secret(account, password)
 }
 
 fn keychain_load(account: &str) -> Option<Zeroizing<String>> {
-    let entry = keyring::Entry::new(KEYCHAIN_SERVICE, account).ok()?;
-    entry.get_password().ok().map(Zeroizing::new)
+    crate::keychain_store::global().get_secret(account)
 }
 
 fn keychain_delete(account: &str) -> Result<()> {
-    let entry = keyring::Entry::new(KEYCHAIN_SERVICE, account)
-        .map_err(|e| anyhow!("鑰匙圈初始化失敗：{e}"))?;
-    match entry.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(e) => Err(anyhow!("移除系統鑰匙圈項目失敗：{e}")),
-    }
+    crate::keychain_store::global().delete_secret(account)
 }
 
 /// Legacy separate account record (kept only for automatic migration of older vault files).
@@ -747,12 +735,15 @@ impl VaultManager {
         self.public_data()
     }
 
-    pub fn try_auto_unlock_from_keychain(&mut self) -> Option<VaultPublicData> {
+    pub fn keychain_account(&self) -> &str {
+        &self.keychain_account
+    }
+
+    pub fn try_auto_unlock_with_password(&mut self, pwd: &str) -> Option<VaultPublicData> {
         if !self.path.exists() {
             return None;
         }
-        let pwd = keychain_load(&self.keychain_account)?;
-        match self.unlock(&pwd) {
+        match self.unlock(pwd) {
             Ok(_) => {
                 self.remember_keychain = true;
                 self.public_data().ok()
@@ -767,6 +758,14 @@ impl VaultManager {
                 None
             }
         }
+    }
+
+    pub fn try_auto_unlock_from_keychain(&mut self) -> Option<VaultPublicData> {
+        if !self.path.exists() {
+            return None;
+        }
+        let pwd = keychain_load(&self.keychain_account)?;
+        self.try_auto_unlock_with_password(&pwd)
     }
 
     pub fn set_remember_keychain(&mut self, enable: bool) -> Result<VaultPublicData> {
@@ -1207,7 +1206,7 @@ fn migrate_local_vault(legacy: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
-fn derive_key(password: &str, salt: &[u8; 16]) -> Result<[u8; 32]> {
+pub fn derive_key(password: &str, salt: &[u8; 16]) -> Result<[u8; 32]> {
     let params = Params::new(19 * 1024, 2, 1, Some(32))
         .map_err(|e| anyhow!("Argon2 參數錯誤：{e}"))?;
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);

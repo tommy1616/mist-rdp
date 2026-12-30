@@ -9,6 +9,14 @@ use uuid::Uuid;
 
 const LEGACY_ID: &str = "legacy-webdav";
 
+pub fn profile_name(raw: &str) -> Result<&str, String> {
+    let name = raw.trim();
+    if name.is_empty() || name.chars().count() > 60 {
+        return Err("請輸入 1 到 60 字的保管庫名稱".into());
+    }
+    Ok(name)
+}
+
 pub struct WebDavProfile {
     pub id: String,
     pub vault: Mutex<VaultManager>,
@@ -41,10 +49,14 @@ impl WebDavProfile {
         write_atomic_text(&self.name_path, &serde_json::to_string(name)?)
     }
 
-    pub fn view(&self) -> Result<WebDavProfileView, String> {
-        let name = fs::read_to_string(&self.name_path).ok()
+    pub fn name(&self) -> Result<String, String> {
+        fs::read_to_string(&self.name_path).ok()
             .and_then(|raw| serde_json::from_str(&raw).ok())
-            .ok_or_else(|| "無法讀取 WebDAV 保管庫名稱".to_string())?;
+            .ok_or_else(|| "無法讀取 WebDAV 保管庫名稱".to_string())
+    }
+
+    pub fn view(&self) -> Result<WebDavProfileView, String> {
+        let name = self.name()?;
         let status = self.vault.lock().map_err(|e| e.to_string())?.status();
         let config = self.sync.lock().map_err(|e| e.to_string())?.public_config();
         Ok(WebDavProfileView { id: self.id.clone(), name, status, config })
@@ -129,8 +141,12 @@ impl WebDavProfiles {
         Ok(())
     }
 
+    pub fn all(&self) -> Result<Vec<Arc<WebDavProfile>>, String> {
+        Ok(self.entries.lock().map_err(|e| e.to_string())?.clone())
+    }
+
     pub fn list(&self) -> Result<Vec<WebDavProfileView>, String> {
-        let entries = self.entries.lock().map_err(|e| e.to_string())?.clone();
+        let entries = self.all()?;
         let mut views = entries.iter().map(|profile| profile.view()).collect::<Result<Vec<_>, _>>()?;
         views.sort_by(|a,b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
         Ok(views)

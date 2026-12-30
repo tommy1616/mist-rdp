@@ -6,6 +6,7 @@
   <title>MistRDP</title>
   <link rel="icon" type="image/png" href="brand-icon.png">
   <link rel="stylesheet" href="style.css">
+  <script src="theme.js"></script>
 </head>
 <body>
 <div class="app-window">
@@ -13,7 +14,7 @@
   <header class="titlebar" id="titlebar">
     <div class="brand" id="dragBrand">
       <div class="brand-mark">
-        <img src="brand-icon.png" alt="MistRDP" class="brand-icon-img" draggable="false">
+        <img src="brand-icon-light.svg" alt="MistRDP" class="brand-icon-img" draggable="false">
       </div>
       <span>MistRDP</span>
     </div>
@@ -46,11 +47,14 @@
 
   <main class="workspace">
     <section class="vault-gate hidden" id="viewAppLock">
-      <form class="gate-card" id="appUnlockForm">
+      <form class="gate-card gate-form" id="appUnlockForm">
         <div class="gate-head"><h2 data-i18n="mistrdpIsLocked">MistRDP 已鎖定</h2></div>
         <div class="field"><label data-i18n="appMasterPassword" for="appUnlockPassword">App 主密碼</label><input id="appUnlockPassword" type="password" autocomplete="current-password" required></div>
         <p class="gate-feedback" id="appUnlockFeedback" role="alert"></p>
-        <button data-i18n="unlock" class="btn btn-primary" id="btnAppUnlock">解鎖</button>
+        <div class="gate-actions">
+          <button data-i18n="unlockWithTouchId" type="button" class="btn hidden" id="btnAppTouchId">使用 Touch ID 解鎖</button>
+          <button data-i18n="unlock" type="submit" class="btn btn-primary" id="btnAppUnlock">解鎖</button>
+        </div>
       </form>
     </section>
     <!-- Vault Gate -->
@@ -73,6 +77,13 @@
             </select>
           </div>
           <fieldset id="gateDavFields" class="gate-dav-fields hidden" disabled>
+            <div class="field gate-dav-share" id="gateDavShare">
+              <label data-i18n="restoreFromShareCode" for="gateDavShareCode">從分享碼還原</label>
+              <div class="field-row">
+                <input id="gateDavShareCode" class="mono" autocomplete="off" spellcheck="false" placeholder="貼上 mistrdp-dav1:... 分享碼" data-i18n-placeholder="shareCodePlaceholder">
+                <button data-i18n="restore" type="button" class="btn" id="btnGateDavRestore">還原</button>
+              </div>
+            </div>
             <div class="field">
               <label data-i18n="vaultName" for="gateDavName">保管庫名稱</label>
               <input id="gateDavName" maxlength="60" required>
@@ -119,6 +130,7 @@
               <button data-i18n="back" type="button" class="btn" id="btnGateBack">返回</button>
               <button data-i18n="importToLocal" type="button" class="btn" id="btnGateImport">匯入本機</button>
               <button data-i18n="testConnection" type="button" class="btn hidden" id="btnGateTest">測試連線</button>
+              <button data-i18n="unlockWithTouchId" type="button" class="btn hidden" id="btnGateTouchId">使用 Touch ID 解鎖</button>
             </div>
             <button data-i18n="unlock" type="submit" class="btn btn-primary" id="btnGateSubmit">解鎖</button>
           </div>
@@ -136,6 +148,10 @@
           </button>
           <button type="button" class="nav-item" data-nav="recent">
             <span class="nav-left"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span data-i18n="recentSessions">最近連線</span></span>
+          </button>
+          <button type="button" class="nav-item" data-nav="lan">
+            <span class="nav-left"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="20" r="1"/></svg><span data-i18n="nearbyLan">附近區網</span></span>
+            <span class="nav-count hidden" id="navLanCount">0</span>
           </button>
           <div class="source-caption" data-i18n="source">來源</div>
           <div id="groupNavWrap"><div id="groupNavList"></div></div>
@@ -234,127 +250,209 @@
           <div data-i18n="noHostsYet" class="empty-state hidden" id="hostEmpty">尚無主機</div>
         </div>
 
-        <!-- Settings Panel -->
-        <div id="panelSettings" class="panel-stack hidden">
-          <div class="section-head">
-            <div data-i18n="settings" class="section-title">設定</div>
+        <!-- Nearby LAN Discovery Panel -->
+        <div id="panelLan" class="panel-stack lan-panel hidden">
+          <div class="lan-head">
+            <div class="lan-head-left">
+              <div class="lan-head-title"><span class="lan-pulse" aria-hidden="true"></span><span data-i18n="lanTitle">附近區網裝置（MistStream）</span></div>
+              <p class="lan-head-sub" data-i18n="lanSubtitle">同網段自動廣播偵測 · 連入時仍需對方同意或家門密碼（已自動略過本機）</p>
+            </div>
+            <button type="button" class="btn" id="btnRescanLan" data-i18n="lanRescan">重新掃描</button>
           </div>
+          <div class="lan-list" id="lanHostList"></div>
+          <div class="empty-state hidden" id="lanEmpty" data-i18n="lanEmptyNoDevices">同網段目前沒有開啟被控的 MistStream 裝置</div>
+          <div class="lan-note" id="lanNote">
+            <strong data-i18n="lanTipPrefix">提示：</strong><span data-i18n="lanTipBody">不點清單、直接在上方的快速連線列輸入 8 碼 ID，免填中繼也會先在同區網自動找並走區網直連；若目標在不同網段，直接輸入對方 IP 即可連線</span>
+          </div>
+        </div>
 
-          <nav class="settings-tabs" data-i18n-aria-label="settings">
-            <button type="button" class="active" data-settings-tab="general" aria-pressed="true" aria-controls="settingsGeneral" data-i18n="settingsGeneral">一般</button>
-            <button type="button" data-settings-tab="network" aria-pressed="false" aria-controls="settingsNetwork" data-i18n="settingsNetwork">網路</button>
-            <button type="button" data-settings-tab="sources" aria-pressed="false" aria-controls="settingsSources" data-i18n="settingsSources">主機清單</button>
+        <!-- Settings Panel -->
+        <div id="panelSettings" class="hidden">
+          <nav class="settings-nav" data-i18n-aria-label="settings">
+            <h1 data-i18n="settings">設定</h1>
+            <button type="button" class="active" data-settings-tab="general" aria-pressed="true" aria-controls="settingsGeneralPanel"><svg viewBox="0 0 24 24" aria-hidden="true"><g id="iconSettingsGeneral"><path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="2.5"/><circle cx="8" cy="17" r="2.5"/></g></svg><span data-i18n="settingsGeneral">一般與啟動</span></button>
+            <button type="button" data-settings-tab="connect" aria-pressed="false" aria-controls="settingsConnectPanel"><svg viewBox="0 0 24 24" aria-hidden="true"><g id="iconSettingsConnect"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></g></svg><span data-i18n="settingsConnect">連線與中繼</span></button>
+            <button type="button" data-settings-tab="vault" aria-pressed="false" aria-controls="settingsVaultPanel"><svg viewBox="0 0 24 24" aria-hidden="true"><g id="iconSettingsVault"><rect x="3" y="4" width="18" height="15" rx="2.5"/><circle cx="12" cy="11.5" r="3"/><path d="M15 11.5h2.5M7 19v2M17 19v2"/></g></svg><span data-i18n="settingsVaults">保管庫與同步</span></button>
+            <button type="button" data-settings-tab="security" aria-pressed="false" aria-controls="settingsSecurityPanel"><svg viewBox="0 0 24 24" aria-hidden="true"><g id="iconSettingsSecurity"><path d="M12 3l7 2.8v5.4c0 4.4-2.9 8-7 9.8-4.1-1.8-7-5.4-7-9.8V5.8z"/><path d="m9 11.8 2.1 2.1 3.9-3.9"/></g></svg><span data-i18n="settingsSecurity">安全與鎖定</span></button>
+            <button type="button" data-settings-tab="advanced" aria-pressed="false" aria-controls="settingsAdvancedPanel"><svg viewBox="0 0 24 24" aria-hidden="true"><g id="iconSettingsAdvanced"><path d="M20 10.5A8 8 0 0 0 6 6.6L4 8.8M4 4.5v4.3h4.3M4 13.5a8 8 0 0 0 14 3.9l2-2.2M20 19.5v-4.3h-4.3"/></g></svg><span data-i18n="settingsAdvanced">進階與更新</span></button>
           </nav>
-          <section id="settingsGeneral" data-settings-panel="general" class="panel-stack">
-              <div class="settings-card">
-                <div class="field"><label data-i18n="language" for="settingsLang">語言</label><select id="settingsLang"><option value="zh-TW">繁體中文</option><option value="en">English</option></select></div>
-              </div>
-              <div class="settings-card" id="autostartCard">
-                <strong data-i18n="autostartTitle">開機與系統匣</strong>
-                <div class="switch-row"><strong data-i18n="autostartEnable">開機自動啟動</strong><button type="button" class="toggle" id="toggleAutostart" role="switch" aria-checked="false" data-i18n-aria-label="autostartEnable"></button></div>
-                <div class="switch-row"><strong data-i18n="autostartMinimized">開機時隱藏在系統匣啟動</strong><button type="button" class="toggle on" id="toggleAutostartMinimized" role="switch" aria-checked="true" data-i18n-aria-label="autostartMinimized"></button></div>
-                <div class="switch-row"><strong data-i18n="closeToTray">關閉視窗時縮到系統匣常駐</strong><button type="button" class="toggle on" id="toggleCloseToTray" role="switch" aria-checked="true" data-i18n-aria-label="closeToTray"></button></div>
-                <p class="vault-caption hidden" id="autostartNetWarn" data-i18n="autostartNetworkDriveWarn">目前從網路磁碟執行，開機網路尚未掛載時可能無法自動啟動，建議將程式移至本機磁碟</p>
-              </div>
-              <div class="settings-card" id="automationCard">
-                <strong data-i18n="automationTitle">本機 AI 自動化 API</strong>
-                <div class="switch-row"><strong data-i18n="automationEnable">啟用本機控制介面（僅 127.0.0.1）</strong><button type="button" class="toggle" id="toggleAutomationApi" role="switch" aria-checked="false" data-i18n-aria-label="automationEnable"></button></div>
-                <p class="vault-caption" data-i18n="automationDesc">提供獨立背景 RDP 連線、遠端像素截圖與鍵鼠操作，僅限本機 Bearer Token 存取，且與手動分頁完全隔離</p>
-                <div class="muted hidden" id="automationEndpointInfo"></div>
-                <div class="field-row hidden" id="automationActionsRow">
-                  <button data-i18n="automationCopyTokenFile" type="button" class="btn btn-sm" id="btnCopyAutomationFile">複製連線資訊檔路徑</button>
-                  <button data-i18n="automationRotateToken" type="button" class="btn btn-sm" id="btnRotateAutomationToken">重設 Token</button>
+          <section id="settingsGeneralPanel" data-settings-panel="general" class="settings-pane">
+            <header class="settings-head">
+              <span class="settings-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#iconSettingsGeneral"/></svg></span>
+              <div><h2 data-i18n="settingsGeneral">一般與啟動</h2><p data-i18n="settingsGeneralDesc">顯示語言、外觀主題、開機啟動與系統匣行為</p></div>
+            </header>
+            <div class="settings-section">
+              <h3 data-i18n="settingsDisplay">顯示</h3>
+              <div class="settings-group">
+                <div class="settings-row">
+                  <label class="settings-label" for="settingsLang"><strong data-i18n="language">語言</strong><small data-i18n="languageDesc">切換後立即套用，不必重新啟動</small></label>
+                  <div class="settings-control"><select id="settingsLang"><option value="zh-TW">繁體中文</option><option value="en">English</option></select></div>
+                </div>
+                <div class="settings-row">
+                  <label class="settings-label" for="themeSelect"><strong data-i18n="appearanceTheme">外觀主題</strong><small data-i18n="appearanceThemeDesc">切換淺色、暗黑模式，或自動跟隨系統設定</small></label>
+                  <div class="settings-control"><select id="themeSelect"><option value="system" data-i18n="themeSystem">跟隨系統</option><option value="light" data-i18n="themeLight">淺色</option><option value="dark" data-i18n="themeDark">暗黑</option></select></div>
                 </div>
               </div>
-              <div class="settings-card" id="updateCard">
-                <strong data-i18n="appUpdate">軟體更新</strong>
-                <div class="muted" id="updateStatus">—</div>
-                <div class="update-bar hidden" id="updateBar"><span id="updateBarFill"></span></div>
-                <div class="field-row">
-                  <button data-i18n="checkUpdate" type="button" class="btn" id="btnCheckUpdate">檢查更新</button>
-                  <button data-i18n="installUpdate" type="button" class="btn btn-primary hidden" id="btnInstallUpdate">下載並更新</button>
+            </div>
+            <div class="settings-section" id="autostartCard">
+              <h3 data-i18n="autostartTitle">開機與系統匣</h3>
+              <div class="settings-group">
+                <div class="settings-row">
+                  <div class="settings-label"><strong data-i18n="autostartEnable">開機自動啟動</strong><small data-i18n="autostartEnableDesc">登入系統後自動開啟 MistRDP</small></div>
+                  <button type="button" class="toggle" id="toggleAutostart" role="switch" aria-checked="false" data-i18n-aria-label="autostartEnable"></button>
                 </div>
-                <label class="check-row"><input type="checkbox" id="chkAutoUpdateCheck" /> <span data-i18n="autoCheckUpdate">啟動時自動檢查更新</span></label>
+                <div class="settings-row">
+                  <div class="settings-label"><strong data-i18n="autostartMinimized">開機時隱藏在系統匣啟動</strong><small data-i18n="autostartMinimizedDesc">只在系統匣顯示圖示，不跳出主視窗</small></div>
+                  <button type="button" class="toggle on" id="toggleAutostartMinimized" role="switch" aria-checked="true" data-i18n-aria-label="autostartMinimized"></button>
+                </div>
+                <div class="settings-row">
+                  <div class="settings-label"><strong data-i18n="closeToTray">關閉視窗時縮到系統匣常駐</strong><small data-i18n="closeToTrayDesc">需要時可從系統匣圖示重新開啟</small></div>
+                  <button type="button" class="toggle on" id="toggleCloseToTray" role="switch" aria-checked="true" data-i18n-aria-label="closeToTray"></button>
+                </div>
               </div>
-              <div class="settings-card" id="appSecuritySettings">
-                <strong data-i18n="appLock">App 鎖定</strong>
-                <details id="appPasswordSettings">
-                  <summary data-i18n="setAppMasterPassword" id="appPasswordSummary">設定 App 主密碼</summary>
-                  <form class="gate-form app-security-form" id="appPasswordForm">
-                    <div class="field hidden" id="appCurrentPasswordRow"><label data-i18n="currentMasterPassword" for="appCurrentPassword">目前主密碼</label><input id="appCurrentPassword" type="password" autocomplete="current-password" disabled></div>
-                    <div class="field"><label data-i18n="newMasterPassword" for="appNewPassword">新主密碼</label><input id="appNewPassword" type="password" autocomplete="new-password" required></div>
-                    <div class="field"><label data-i18n="confirmNewMasterPassword" for="appNewPasswordConfirm">確認新主密碼</label><input id="appNewPasswordConfirm" type="password" autocomplete="new-password" required></div>
-                    <button data-i18n="saveMasterPassword" class="btn" id="btnAppPasswordSave">儲存主密碼</button>
-                  </form>
-                </details>
-                <form class="app-security-form" id="appIdleForm">
-                  <div class="field"><label data-i18n="autoLockAfterIdle" for="appIdleMinutes">閒置多久後鎖定（分鐘）</label><input id="appIdleMinutes" type="number" min="0" max="1440" step="1" required></div>
-                  <p data-i18n="0DisablesItAuto" class="vault-caption">0 分鐘代表停用。有遠端桌面分頁開啟時，會暫停自動鎖定</p>
-                  <button data-i18n="saveAutoLock" class="btn" id="btnAppIdleSave">儲存自動鎖定</button>
-                </form>
-                <button data-i18n="lock" type="button" class="btn" id="btnAppLock">鎖定</button>
-                <p class="gate-feedback" id="appSettingsFeedback" role="status"></p>
-              </div>
-
-          </section>
-          <section id="settingsNetwork" data-settings-panel="network" class="panel-stack hidden">
-            <div class="settings-card">
-              <strong data-i18n="rdpLabel">遠端桌面</strong>
-              <div class="field-row">
-                <div class="field"><label for="quickPort" data-i18n="rdpPort">連線埠</label><input id="quickPort" class="mono" type="number" min="1" max="65535" placeholder="3389"></div>
-                <div class="field"><label for="quickRes" data-i18n="resolution">解析度</label><select id="quickRes"></select></div>
-              </div>
-            </div>
-            <div class="settings-card">
-              <strong data-i18n="relayPopoverTitle">中繼 · 連出去和被連共用</strong>
-              <div><button type="button" class="btn" id="btnRelaySettings" aria-controls="mistRelayPopover" aria-expanded="false" data-i18n="manageRelays">管理中繼</button></div>
+              <p class="settings-note warn hidden" id="autostartNetWarn" data-i18n="autostartNetworkDriveWarn">目前從網路磁碟執行，開機網路尚未掛載時可能無法自動啟動，建議將程式移至本機磁碟</p>
             </div>
           </section>
-          <section id="settingsSources" data-settings-panel="sources" class="panel-stack hidden">
-              <div class="settings-card">
-                <div class="field"><label data-i18n="vault" for="settingsVault">保管庫</label><select id="settingsVault"></select></div>
-                <div class="switch-row">
-                  <strong data-i18n="rememberVaultPasswordIn">系統鑰匙圈記住保管庫密碼</strong>
+          <section id="settingsConnectPanel" data-settings-panel="connect" class="settings-pane hidden">
+            <header class="settings-head">
+              <span class="settings-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#iconSettingsConnect"/></svg></span>
+              <div><h2 data-i18n="settingsConnect">連線與中繼</h2><p data-i18n="settingsConnectDesc">遠端桌面預設值與 MistStream 中繼</p></div>
+            </header>
+            <div class="settings-section">
+              <h3 data-i18n="settingsRdpDefaults">遠端桌面預設</h3>
+              <div class="settings-group">
+                <div class="settings-row">
+                  <label class="settings-label" for="quickPort"><strong data-i18n="rdpPort">連線埠</strong><small data-i18n="rdpPortDesc">快速連線未指定連接埠時使用，預設 3389</small></label>
+                  <div class="settings-control"><input id="quickPort" class="mono" type="number" min="1" max="65535" placeholder="3389"></div>
+                </div>
+                <div class="settings-row">
+                  <label class="settings-label" for="quickRes"><strong data-i18n="resolution">解析度</strong><small data-i18n="quickResDesc">快速連線開啟遠端桌面時的畫面大小</small></label>
+                  <div class="settings-control"><select id="quickRes"></select></div>
+                </div>
+                <div class="settings-row">
+                  <div class="settings-label"><strong data-i18n="allowSelfSignedTls">允許自簽 TLS 憑證</strong><small data-i18n="allowSelfSignedTlsDesc">套用至「保管庫與同步」目前選擇的保管庫</small></div>
+                  <button type="button" class="toggle on" id="toggleSelfSigned" role="switch" aria-checked="true" data-i18n-aria-label="allowSelfSignedTls"></button>
+                </div>
+                <div class="settings-row">
+                  <div class="settings-label"><strong data-i18n="macosMapCommandTo">macOS Command 對應 Ctrl</strong><small data-i18n="macosMapCommandToDesc">從 Mac 連線時以 Command 代替 Ctrl，套用至目前選擇的保管庫</small></div>
+                  <button type="button" class="toggle on" id="toggleMacCmd" role="switch" aria-checked="true" data-i18n-aria-label="macosMapCommandTo"></button>
+                </div>
+              </div>
+            </div>
+            <div class="settings-section">
+              <h3 data-i18n="settingsMistRelay">MistStream 中繼</h3>
+              <div class="settings-group">
+                <div class="settings-row">
+                  <div class="settings-label"><strong data-i18n="relayServers">中繼伺服器</strong><small data-i18n="relayServersDesc">連出去和被連共用同一份本機清單</small></div>
+                  <div class="settings-control"><button data-i18n="manageRelays" type="button" class="btn" id="btnRelaySettings" aria-controls="mistRelayPopover" aria-expanded="false">管理中繼</button></div>
+                </div>
+              </div>
+            </div>
+          </section>
+          <section id="settingsVaultPanel" data-settings-panel="vault" class="settings-pane hidden">
+            <header class="settings-head">
+              <span class="settings-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#iconSettingsVault"/></svg></span>
+              <div><h2 data-i18n="settingsVaults">保管庫與同步</h2><p data-i18n="settingsVaultsDesc">保管庫密碼、檔案備份與 WebDAV 同步</p></div>
+            </header>
+            <div class="settings-section">
+              <h3 data-i18n="settingsCurrentVault">目前保管庫</h3>
+              <div class="settings-group">
+                <div class="settings-row">
+                  <label class="settings-label" for="settingsVault"><strong data-i18n="vault">保管庫</strong><small data-i18n="settingsVaultDesc">以下設定只套用至選擇的保管庫</small></label>
+                  <div class="settings-control"><select id="settingsVault"></select></div>
+                </div>
+                <div class="settings-row">
+                  <div class="settings-label"><strong data-i18n="rememberVaultPasswordIn">系統鑰匙圈記住保管庫密碼</strong><small data-i18n="rememberVaultPasswordInDesc">下次啟動時自動解鎖這個保管庫</small></div>
                   <button type="button" class="toggle" id="toggleRememberKeychain" role="switch" aria-checked="false" data-i18n-aria-label="rememberVaultPasswordIn"></button>
                 </div>
                 <details id="vaultPasswordSettings">
-                  <summary data-i18n="changeVaultPassword">修改保管庫密碼</summary>
-                  <form class="gate-form app-security-form" id="vaultPasswordForm">
+                  <summary class="settings-row"><span class="settings-label"><strong data-i18n="changeVaultPassword">修改保管庫密碼</strong><small data-i18n="changeVaultPasswordDesc">更換這個保管庫的加密密碼</small></span><svg class="settings-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></summary>
+                  <form class="settings-form" id="vaultPasswordForm">
                     <div class="field"><label data-i18n="currentVaultPassword" for="vaultCurrentPassword">目前保管庫密碼</label><input id="vaultCurrentPassword" type="password" autocomplete="current-password" required></div>
                     <div class="field"><label data-i18n="newVaultPassword" for="vaultNewPassword">新的保管庫密碼</label><input id="vaultNewPassword" type="password" autocomplete="new-password" minlength="4" required></div>
                     <div class="field"><label data-i18n="confirmNewVaultPassword" for="vaultNewPasswordConfirm">確認新的保管庫密碼</label><input id="vaultNewPasswordConfirm" type="password" autocomplete="new-password" minlength="4" required></div>
-                    <p data-i18n="vaultPasswordRemoteHint" class="vault-caption hidden" id="vaultPasswordRemoteHint">會先更新 WebDAV 上的保管庫，其他裝置下次同步時會要求輸入新密碼。若伺服器有保留檔案版本（例如 Nextcloud），舊版本仍是舊密碼加密，請到伺服器上清除</p>
-                    <button data-i18n="changeVaultPassword" class="btn" id="btnVaultPasswordSave">修改保管庫密碼</button>
+                    <p data-i18n="vaultPasswordRemoteHint" class="settings-note hidden" id="vaultPasswordRemoteHint">會先更新 WebDAV 上的保管庫，其他裝置下次同步時會要求輸入新密碼。若伺服器有保留檔案版本（例如 Nextcloud），舊版本仍是舊密碼加密，請到伺服器上清除</p>
+                    <button data-i18n="changeVaultPassword" class="btn btn-primary" id="btnVaultPasswordSave">修改保管庫密碼</button>
                     <p class="gate-feedback" id="vaultPasswordFeedback" role="status"></p>
                   </form>
                 </details>
-
-                <div class="switch-row">
-                  <strong data-i18n="macosMapCommandTo">macOS Command 對應 Ctrl</strong>
-                  <button type="button" class="toggle on" id="toggleMacCmd" role="switch" aria-checked="true" data-i18n-aria-label="macosMapCommandTo"></button>
-                </div>
-
-                <div class="switch-row">
-                  <strong data-i18n="allowSelfSignedTls">允許自簽 TLS 憑證</strong>
-                  <button type="button" class="toggle on" id="toggleSelfSigned" role="switch" aria-checked="true" data-i18n-aria-label="allowSelfSignedTls"></button>
-                </div>
-
-                <div class="switch-row">
-                  <strong data-i18n="vaultFile">保管庫檔案</strong>
-                  <div style="display:flex; gap:8px;">
-                    <button data-i18n="export" class="btn btn-sm" id="btnExportVault">匯出</button>
-                    <button data-i18n="import" class="btn btn-sm" id="btnImportVault">匯入</button>
-                  </div>
-                </div>
-
-                <div class="vault-path-box">
-                  <code id="settingsVaultPath">—</code>
+                <div class="settings-row">
+                  <div class="settings-label"><strong data-i18n="vaultFile">保管庫檔案</strong><code id="settingsVaultPath">—</code></div>
+                  <div class="settings-control"><button data-i18n="export" type="button" class="btn" id="btnExportVault">匯出</button><button data-i18n="import" type="button" class="btn" id="btnImportVault">匯入</button></div>
                 </div>
               </div>
-
-            <div class="settings-card" id="syncCard">
-              <div class="sync-head"><strong data-i18n="webdavVaults">WebDAV 保管庫</strong><button data-i18n="addWebdavVault" class="btn btn-primary" id="btnAddWebdav">新增 WebDAV 保管庫</button></div>
-              <div id="webdavList"></div>
+            </div>
+            <div class="settings-section" id="syncCard">
+              <div class="settings-caption"><h3 data-i18n="webdavVaults">WebDAV 保管庫</h3><button data-i18n="addWebdavVault" type="button" class="btn btn-sm" id="btnAddWebdav">新增 WebDAV 保管庫</button></div>
+              <div class="settings-group">
+                <div id="webdavList"></div>
+              </div>
+            </div>
+          </section>
+          <section id="settingsSecurityPanel" data-settings-panel="security" class="settings-pane hidden">
+            <header class="settings-head">
+              <span class="settings-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#iconSettingsSecurity"/></svg></span>
+              <div><h2 data-i18n="settingsSecurity">安全與鎖定</h2><p data-i18n="settingsSecurityDesc">App 主密碼與閒置自動鎖定</p></div>
+            </header>
+            <div class="settings-section" id="appSecuritySettings">
+              <h3 data-i18n="appLock">App 鎖定</h3>
+              <div class="settings-group">
+                <details id="appPasswordSettings">
+                  <summary class="settings-row"><span class="settings-label"><strong id="appPasswordSummary" data-i18n="setAppMasterPassword">設定 App 主密碼</strong><small data-i18n="appPasswordDesc">設定後，開啟或鎖定 MistRDP 都需要輸入主密碼</small></span><svg class="settings-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></summary>
+                  <form class="settings-form" id="appPasswordForm">
+                    <div class="field hidden" id="appCurrentPasswordRow"><label data-i18n="currentMasterPassword" for="appCurrentPassword">目前主密碼</label><input id="appCurrentPassword" type="password" autocomplete="current-password" disabled></div>
+                    <div class="field"><label data-i18n="newMasterPassword" for="appNewPassword">新主密碼</label><input id="appNewPassword" type="password" autocomplete="new-password" required></div>
+                    <div class="field"><label data-i18n="confirmNewMasterPassword" for="appNewPasswordConfirm">確認新主密碼</label><input id="appNewPasswordConfirm" type="password" autocomplete="new-password" required></div>
+                    <button data-i18n="saveMasterPassword" class="btn btn-primary" id="btnAppPasswordSave">儲存主密碼</button>
+                  </form>
+                </details>
+                <form class="settings-row" id="appIdleForm">
+                  <label class="settings-label" for="appIdleMinutes"><strong data-i18n="autoLockAfterIdle">閒置多久後鎖定（分鐘）</strong><small data-i18n="0DisablesItAuto">0 分鐘代表停用。有遠端桌面分頁開啟時，會暫停自動鎖定</small></label>
+                  <div class="settings-control"><input id="appIdleMinutes" type="number" min="0" max="1440" step="1" required><button data-i18n="saveAutoLock" class="btn" id="btnAppIdleSave">儲存自動鎖定</button></div>
+                </form>
+                <div class="settings-row hidden" id="biometricSettingRow">
+                  <div class="settings-label"><strong data-i18n="touchIdUnlock">Touch ID 指紋解鎖</strong><small data-i18n="touchIdUnlockDesc">使用 Touch ID 快速解鎖 App 與已記住的保管庫</small></div>
+                  <button type="button" class="toggle" id="toggleBiometricUnlock" role="switch" aria-checked="false" data-i18n-aria-label="touchIdUnlock"></button>
+                </div>
+                <div class="settings-row">
+                  <div class="settings-label"><strong data-i18n="lockNow">立即鎖定</strong><small data-i18n="lockNowDesc">需輸入 App 主密碼才能繼續使用</small></div>
+                  <div class="settings-control"><button data-i18n="lock" type="button" class="btn" id="btnAppLock">鎖定</button></div>
+                </div>
+              </div>
+              <p class="gate-feedback" id="appSettingsFeedback" role="status"></p>
+            </div>
+          </section>
+          <section id="settingsAdvancedPanel" data-settings-panel="advanced" class="settings-pane hidden">
+            <header class="settings-head">
+              <span class="settings-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#iconSettingsAdvanced"/></svg></span>
+              <div><h2 data-i18n="settingsAdvanced">進階與更新</h2><p data-i18n="settingsAdvancedDesc">軟體更新與本機 AI 自動化</p></div>
+            </header>
+            <div class="settings-section" id="updateCard">
+              <h3 data-i18n="appUpdate">軟體更新</h3>
+              <div class="settings-group">
+                <div class="settings-row">
+                  <div class="settings-label"><strong data-i18n="appVersion">MistRDP 版本</strong><small id="updateStatus">—</small><div class="update-bar hidden" id="updateBar"><span id="updateBarFill"></span></div></div>
+                  <div class="settings-control"><button data-i18n="checkUpdate" type="button" class="btn" id="btnCheckUpdate">檢查更新</button><button data-i18n="installUpdate" type="button" class="btn btn-primary hidden" id="btnInstallUpdate">下載並更新</button></div>
+                </div>
+                <label class="settings-row">
+                  <span class="settings-label"><strong data-i18n="autoCheckUpdate">啟動時自動檢查更新</strong><small data-i18n="autoCheckUpdateDesc">有新版本時顯示通知，不會自動安裝</small></span>
+                  <input type="checkbox" class="toggle" id="chkAutoUpdateCheck">
+                </label>
+              </div>
+            </div>
+            <div class="settings-section" id="automationCard">
+              <h3 data-i18n="automationTitle">本機 AI 自動化 API</h3>
+              <div class="settings-group">
+                <div class="settings-row">
+                  <div class="settings-label"><strong data-i18n="automationEnable">啟用本機控制介面（僅 127.0.0.1）</strong><small data-i18n="automationDesc">提供獨立背景 RDP 連線、遠端像素截圖與鍵鼠操作，僅限本機 Bearer Token 存取，且與手動分頁完全隔離</small></div>
+                  <button type="button" class="toggle" id="toggleAutomationApi" role="switch" aria-checked="false" data-i18n-aria-label="automationEnable"></button>
+                </div>
+                <div class="settings-row settings-info hidden" id="automationEndpointInfo"></div>
+                <div class="settings-row hidden" id="automationActionsRow">
+                  <div class="settings-label"><strong data-i18n="automationConnectionFile">連線資訊檔</strong><small data-i18n="automationConnectionFileDesc">內含連接埠與 Token，重設後舊 Token 立即失效</small></div>
+                  <div class="settings-control"><button data-i18n="automationCopyTokenFile" type="button" class="btn" id="btnCopyAutomationFile">複製連線資訊檔路徑</button><button data-i18n="automationRotateToken" type="button" class="btn" id="btnRotateAutomationToken">重設 Token</button></div>
+                </div>
+              </div>
             </div>
           </section>
         </div>
@@ -633,6 +731,20 @@
       <div class="gate-actions"><div class="vault-actions"><button data-i18n="cancel" type="button" class="btn" id="btnEditDavCancel">取消</button><button data-i18n="testConnection" type="button" class="btn" id="btnEditDavTest">測試連線</button></div><button data-i18n="save" type="submit" class="btn btn-primary" id="btnEditDavSave">儲存</button></div>
     </form>
   </dialog>
+  <dialog class="group-dialog webdav-dialog" id="webdavShareDialog" aria-labelledby="webdavShareTitle">
+    <div class="gate-form">
+      <h2 data-i18n="shareWebdavVault" id="webdavShareTitle">分享 WebDAV 保管庫</h2>
+      <div><strong id="webdavShareName"></strong><p id="webdavShareTarget" class="vault-caption vault-mono"></p></div>
+      <p data-i18n="shareNeedsUnlock" id="webdavShareLocked" class="vault-caption">請先解鎖這個 WebDAV 保管庫再產生分享碼</p>
+      <div class="gate-form" id="webdavShareBody">
+        <label class="gate-dav-check"><input id="webdavSharePwd" type="checkbox"> <span data-i18n="shareIncludePassword">包含 WebDAV 登入密碼</span></label>
+        <div class="field"><label data-i18n="shareCode" for="webdavShareCode">分享碼</label><textarea id="webdavShareCode" class="mono" rows="5" readonly spellcheck="false"></textarea></div>
+        <p data-i18n="shareCodeHint" class="vault-caption">分享碼已用此保管庫的密碼加密，對方貼上後輸入同一組保管庫密碼即可還原並連線。請用其他管道告知密碼，不要和分享碼一起傳送</p>
+        <div class="gate-error hidden" id="webdavShareError" role="alert"></div>
+      </div>
+      <div class="gate-actions"><button data-i18n="close" type="button" class="btn" id="btnWebdavShareClose">關閉</button><button data-i18n="goUnlock" type="button" class="btn btn-primary" id="btnWebdavShareUnlock">前往解鎖</button><button data-i18n="copyShareCode" type="button" class="btn btn-primary" id="btnWebdavShareCopy">複製分享碼</button></div>
+    </div>
+  </dialog>
   <script src="locales/zh-TW.js"></script>
   <script src="locales/en.js"></script>
   <script src="i18n.js"></script>
@@ -722,6 +834,7 @@
   </dialog>
   <script src="quick-protocol.js"></script>
   <script src="hud-layout.js"></script>
+  <script src="lan-discovery.js"></script>
   <script src="vault-ui.js"></script>
   <script src="mist-ui.js"></script>
   <script src="app.js"></script>

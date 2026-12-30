@@ -18,6 +18,7 @@ mod mf_intel_tests;
 mod video_processor;
 pub mod detect;
 pub mod host_config;
+pub mod lan_discovery;
 pub mod net;
 pub mod relay_settings;
 mod viewer_session;

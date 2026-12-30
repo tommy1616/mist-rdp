@@ -1,8 +1,33 @@
 const appGate = { configured:false, locked:false, idle_minutes:0 };
+const biometricState = { supported:false, enabled:false, has_saved_secrets:false };
 let lastAppInput = Date.now();
 let appLockPending = false;
+let appBiometricPending = false;
 
 function markAppActivity() { lastAppInput = Date.now(); }
+
+function updateBiometricStatus(status) {
+  if (status && typeof status === 'object') Object.assign(biometricState, status);
+  const row = $('biometricSettingRow');
+  if (row) row.classList.toggle('hidden', !biometricState.supported);
+  const toggle = $('toggleBiometricUnlock');
+  if (toggle && typeof setSwitchState === 'function') {
+    setSwitchState(toggle, biometricState.supported && biometricState.enabled);
+  }
+  renderAppLock();
+  if (typeof updateGateBiometricButton === 'function') updateGateBiometricButton();
+}
+
+async function refreshBiometricStatus() {
+  if (!invoke) return biometricState;
+  try {
+    const status = await invoke('biometric_status');
+    updateBiometricStatus(status);
+    return status;
+  } catch (_) {
+    return biometricState;
+  }
+}
 
 function updateAppSecurity(status) {
   Object.assign(appGate,status);
@@ -21,7 +46,50 @@ function renderAppLock() {
   $('viewAppLock').classList.toggle('hidden',!appGate.locked);
   $('tabStrip').classList.toggle('hidden',appGate.locked);
   $('btnAddTab').classList.toggle('hidden',appGate.locked);
+  const touchBtn = $('btnAppTouchId');
+  if (touchBtn) {
+    const showTouch = Boolean(appGate.locked && appGate.configured && biometricState.supported && biometricState.enabled);
+    touchBtn.classList.toggle('hidden', !showTouch);
+  }
   if (appGate.locked) $('btnTitlebarHook').classList.add('hidden');
+}
+
+async function finishAppUnlock(status) {
+  updateAppSecurity(status);
+  setModalOpenFlag(false);
+  await loadWorkspace();
+  if (state.sessions.has(state.activeTabId)) {
+    await invoke('set_active_rdp_tab', {sessionId: state.activeTabId});
+  }
+  if (!$('viewVaultGate').classList.contains('hidden')) $('gatePwd').focus();
+}
+
+async function unlockAppWithBiometrics({ silentCancel = false } = {}) {
+  if (!invoke || !appGate.locked || !biometricState.supported || !biometricState.enabled || appBiometricPending) return false;
+  const button = $('btnAppTouchId');
+  const submit = $('btnAppUnlock');
+  appBiometricPending = true;
+  if (button) button.disabled = true;
+  if (submit) submit.disabled = true;
+  $('appUnlockFeedback').textContent = '';
+  try {
+    const status = await invoke('biometric_unlock_app');
+    if (status && !status.locked) {
+      await finishAppUnlock(status);
+      return true;
+    }
+    if (!silentCancel) $('appUnlockFeedback').textContent = tr('touchIdCancelled');
+    $('appUnlockPassword')?.focus();
+    return false;
+  } catch (error) {
+    $('appUnlockFeedback').textContent = String(error);
+    if (appGate.locked) $('appUnlockPassword')?.focus();
+    return false;
+  } finally {
+    appBiometricPending = false;
+    if (button) button.disabled = false;
+    if (submit) submit.disabled = false;
+  }
 }
 
 async function lockApp(auto = false) {
@@ -61,6 +129,25 @@ function wireAppSecurity() {
     if (appGate.configured && appGate.idle_minutes && elapsed >= appGate.idle_minutes * 60000) lockApp(true);
   },1000);
   $('btnAppLock').onclick = () => lockApp();
+  if ($('btnAppTouchId')) {
+    $('btnAppTouchId').onclick = () => unlockAppWithBiometrics();
+  }
+  if ($('toggleBiometricUnlock')) {
+    $('toggleBiometricUnlock').onclick = async () => {
+      if (!invoke || !biometricState.supported) return;
+      const toggle = $('toggleBiometricUnlock');
+      if (toggle.disabled) return;
+      toggle.disabled = true;
+      try {
+        const status = await invoke('biometric_set_enabled', { enabled: !biometricState.enabled });
+        updateBiometricStatus(status);
+      } catch (error) {
+        notify(String(error), true);
+      } finally {
+        toggle.disabled = false;
+      }
+    };
+  }
 
   $('appUnlockForm').onsubmit = async (event) => {
     event.preventDefault();
@@ -72,13 +159,7 @@ function wireAppSecurity() {
     button.disabled = true;
     $('appUnlockFeedback').textContent = '';
     try {
-      updateAppSecurity(await invoke('app_unlock',{password}));
-      setModalOpenFlag(false);
-      await loadWorkspace();
-      if (state.sessions.has(state.activeTabId)) {
-        await invoke('set_active_rdp_tab', {sessionId: state.activeTabId});
-      }
-      if (!$('viewVaultGate').classList.contains('hidden')) $('gatePwd').focus();
+      await finishAppUnlock(await invoke('app_unlock',{password}));
     } catch (error) {
       $('appUnlockFeedback').textContent = String(error);
       if (appGate.locked) field.focus();

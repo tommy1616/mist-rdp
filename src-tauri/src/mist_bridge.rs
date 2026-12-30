@@ -773,6 +773,30 @@ pub fn mist_host_status(app: AppHandle) -> Result<MistHostStatusDto, String> {
 }
 
 #[tauri::command]
+pub async fn mist_lan_discover(
+) -> Result<Vec<mist_stream::lan_discovery::DiscoveredLanHost>, String> {
+    #[cfg(windows)]
+    let local_id = {
+        let cfg = load_public_config_graceful();
+        if !cfg.device_id.is_empty() {
+            Some(cfg.device_id)
+        } else {
+            host_config::load_host_status()
+                .map(|st| st.device_id)
+                .filter(|id| !id.is_empty())
+        }
+    };
+    #[cfg(not(windows))]
+    let local_id: Option<String> = None;
+
+    Ok(mist_stream::lan_discovery::scan_lan_hosts(
+        local_id.as_deref(),
+        std::time::Duration::from_millis(550),
+    )
+    .await)
+}
+
+#[tauri::command]
 pub async fn mist_host_save_config(
     mut input: MistHostConfigInput,
 ) -> Result<MistHostStatusDto, String> {
@@ -986,7 +1010,7 @@ pub async fn mist_host_service_action(action: String) -> Result<MistHostStatusDt
 }
 
 #[tauri::command]
-pub fn mist_connect(
+pub async fn mist_connect(
     app: AppHandle,
     state: State<'_, AppState>,
     req: MistConnectRequest,
@@ -1054,12 +1078,33 @@ pub fn mist_connect(
         let disp = host_config::format_device_id(&norm);
         let relays: Vec<_> = state.relays.list()?.into_iter().map(|node| node.address).collect();
         if relays.is_empty() {
-            return Err(
-                "尚未設定中繼伺服器，請先新增中繼，或輸入 MistStream 區網 IP / IP:埠號直連"
-                    .into(),
-            );
+            match mist_stream::lan_discovery::discover_lan_host(
+                &norm,
+                std::time::Duration::from_millis(600),
+            )
+            .await
+            {
+                Some(addr) => {
+                    let display = format!("{disp} ({addr})");
+                    (None, Some(addr.to_string()), Vec::new(), display)
+                }
+                None => {
+                    return Err(format!(
+                        "在目前區網內找不到裝置 {disp}（未設定中繼伺服器；若對方在不同網段請改輸入 IP，或先設定中繼伺服器）"
+                    ));
+                }
+            }
+        } else if let Some(addr) = mist_stream::lan_discovery::discover_lan_host(
+            &norm,
+            std::time::Duration::from_millis(200),
+        )
+        .await
+        {
+            let display = format!("{disp} ({addr})");
+            (None, Some(addr.to_string()), Vec::new(), display)
+        } else {
+            (Some(norm), None, relays, disp)
         }
-        (Some(norm), None, relays, disp)
     } else {
         return Err("請輸入裝置 ID、IP:埠號或 mist://IP".into());
     };

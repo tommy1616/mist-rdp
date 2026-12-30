@@ -38,7 +38,7 @@ Please share your Windows build, GPU and driver version, and whether MistVDD and
 - **Zero-knowledge vaults with BYOS**: hosts and passwords are encrypted locally with Argon2id + AES-256-GCM before syncing through your own WebDAV / NAS (Nextcloud, Synology, Apache / nginx, etc.). No third-party cloud and zero plaintext on the server, plus in-app vault master password changes for both local and WebDAV vaults.
 - **Shared multi-relay list with automatic failover**: incoming and outgoing MistStream connections share one local relay list, ranked automatically by measured latency with failover to the next relay. When empty, connect directly over LAN with `ms://IP`.
 - **Host privacy controls**: Windows hosts can switch between consent popup and Home password, block local keyboard/mouse input, auto-lock Windows on disconnect, and turn off physical displays during sessions (with MistVDD).
-- **In-app updates**: check for and install updates under *Settings → General* (Windows and macOS). Releases are downloaded from GitHub, verified by SHA-256, and replaced in place; startup update checks can be turned off in Settings. Self-updated macOS builds do not receive the quarantine flag; the first install still needs manual approval.
+- **In-app updates**: check for and install updates under *Settings → Advanced & Updates* (Windows and macOS). Releases are downloaded from GitHub, verified by SHA-256, and replaced in place; startup update checks can be turned off in Settings. Self-updated macOS builds do not receive the quarantine flag; the first install still needs manual approval.
 - **App lock**: a separate app master password. Auto-lock is off by default; when enabled it is **suspended while any remote tab is open**.
 - **Two-way clipboard, audio and folder sharing**: copy and paste text, images and files across both platforms (with foreground-window and active-tab isolation), play remote sound, and mount a local folder as a drive in the remote session.
 - **Same experience on both platforms**: one UI and feature set on Windows and macOS (Apple Silicon), with Traditional Chinese and English built in.
@@ -59,7 +59,7 @@ Please share your Windows build, GPU and driver version, and whether MistVDD and
 
 MistStream device-ID connections across networks use a self-hosted relay. Download the appropriate Linux MistRelay archive from GitHub Releases, extract it, run `sudo bash ./install-linux-systemd.sh`, and allow inbound UDP port 7701 on the VPS firewall. Follow the [MistRelay deployment guide](relay/README.md) to verify the service, configure systemd, and access the dashboard.
 
-Open the relay bar at the bottom-left of the sidebar (or go to **Settings → Network → Manage relays**) to add or remove IPv4 addresses and hostnames. The default port is UDP 7701; to specify a custom port, enter an address like `relay-a.example.com:8801`. Each machine keeps one shared local list used by both outgoing and incoming connections. On Windows, editing the list requests administrator authorization so the host service reads the same list.
+Open the relay bar at the bottom-left of the sidebar (or go to **Settings → Connection & Relays → Manage relays**) to add or remove IPv4 addresses and hostnames. The default port is UDP 7701; to specify a custom port, enter an address like `relay-a.example.com:8801`. Each machine keeps one shared local list used by both outgoing and incoming connections. On Windows, editing the list requests administrator authorization so the host service reads the same list.
 
 MistRDP measures latency (RTT) at startup and when you open the relay popover. Device-ID connections automatically try the lowest-latency relay first and fail over to the next available node. Public builds ship with an empty relay list and no built-in third-party servers. For direct LAN connections without a relay, enter `ms://` followed by the MistStream host's LAN IP (optionally `:port`). Relays saved in older vault or host configs are migrated automatically into the shared list on startup.
 
@@ -105,7 +105,7 @@ MistRDP has two shortcut modes. Switch between them with the button on the right
 | Keys | Action |
 |---|---|
 | `Ctrl+Option+Esc` | Emergency switch back to local shortcuts |
-| `Cmd` → `Ctrl` | Enable "macOS: map Command to Ctrl" under *Settings → Device lists* |
+| `Cmd` → `Ctrl` | Enable "macOS: map Command to Ctrl" under *Settings → Connection & Relays* |
 | `Ctrl+Alt+End` / `Home` | Remote `Ctrl+Alt+Del` / show the toolbar |
 
 ### In the interface
@@ -117,7 +117,7 @@ MistRDP has two shortcut modes. Switch between them with the button on the right
 | Click a device row's secondary address | Connect immediately with the secondary protocol (MistStream or RDP) |
 | Hover a device row and click `⋯` | Swap primary/secondary protocols, edit, or delete |
 | `Enter` in the top search / connect bar | Quick connect (6/8-digit ID → MistStream, IP/hostname → RDP; override with `ms://`, `mist://`, or `rdp://`) |
-| *Settings → General → App lock → Lock* | Lock the app immediately |
+| *Settings → Security & Lock → Lock now* | Lock the app immediately |
 
 When you switch tabs or the window loses focus, MistRDP releases `Ctrl / Alt / Shift / Win` automatically so no key stays stuck on the remote machine.
 
@@ -152,13 +152,14 @@ When you switch tabs or the window loses focus, MistRDP releases `Ctrl / Alt / S
   - Create, rename and delete groups independently in each vault; hosts of a deleted group move to Ungrouped.
 - **Zero-knowledge WebDAV sync**:
   - Create or connect any number of WebDAV vaults and test, sync, or lock each one independently.
+  - Generate an encrypted share code: the recipient pastes it and enters the same vault password to restore the connection settings. You choose whether it includes the WebDAV password.
   - While the app is unlocked, every unlocked WebDAV vault syncs every 10 seconds, one sync per vault at a time.
   - First creation uses `If-None-Match: *`; updates use a strong `ETag` with `If-Match`. On a version conflict MistRDP fetches, merges again and retries.
   - Hosts and groups merge locally after decryption. Deleted items are kept as tombstones, so a device that was offline for a long time cannot revive deleted data.
 - **Local vault & security file locations**:
   - On Windows, the local vault is stored at `%ProgramData%\MistRDP\mist-rdp.vault.json`. If empty, an existing encrypted vault is copied there while keeping the old file intact.
   - **App master password** is stored only as a hash in the local `app-security.json` and is **never synced** to WebDAV.
-- **i18n**: Traditional Chinese and English built in; switch live under *Settings → General → Language*. To add a language, copy `frontend/locales/en.js`, translate it and register it. See [CONTRIBUTING.md](CONTRIBUTING.md).
+- **i18n**: Traditional Chinese and English built in; switch live under *Settings → General & Startup → Language*. To add a language, copy `frontend/locales/en.js`, translate it and register it. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Zero-knowledge sync flow
 
@@ -196,6 +197,7 @@ mist-rdp/
 │       ├── relays.rs          # Shared relay list, migration and latency probes
 │       ├── vault.rs           # Argon2id + AES-256-GCM vault, LWW merge & rolling backups
 │       ├── profiles.rs        # WebDAV vault registry and isolated caches
+│       ├── share_code.rs      # Encrypted WebDAV vault share codes
 │       ├── sync.rs            # Zero-knowledge WebDAV sync engine
 │       ├── app_security.rs    # App master password and idle-lock settings
 │       ├── update.rs          # In-app GitHub Releases checker & SHA-256 verified updater

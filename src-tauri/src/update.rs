@@ -20,7 +20,16 @@ const MAX_ASSET_BYTES: u64 = 300 * 1024 * 1024;
 const ASSET_SUFFIX: &str = "windows-x64.exe";
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 const ASSET_SUFFIX: &str = "macos-arm64.zip";
-#[cfg(not(any(windows, all(target_os = "macos", target_arch = "aarch64"))))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const ASSET_SUFFIX: &str = "linux-amd64.deb";
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const ASSET_SUFFIX: &str = "linux-arm64.deb";
+#[cfg(not(any(
+    windows,
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "aarch64")
+)))]
 const ASSET_SUFFIX: &str = "";
 
 #[derive(Debug, Deserialize)]
@@ -155,9 +164,11 @@ async fn fetch_latest() -> Result<(GhRelease, bool)> {
 
 fn info_from(release: &GhRelease) -> UpdateInfo {
     let asset = pick_asset(&release.assets);
-    let installable = asset
-        .map(|a| a.digest.as_deref().and_then(parse_digest).is_some())
-        .unwrap_or(false);
+    // 只有內建就地更新的平台（Windows、macOS）才顯示可安裝；Linux 的 .deb 交由使用者以套件管理員更新。
+    let installable = cfg!(any(windows, target_os = "macos"))
+        && asset
+            .map(|a| a.digest.as_deref().and_then(parse_digest).is_some())
+            .unwrap_or(false);
     UpdateInfo {
         current: current_version().to_string(),
         latest: release.tag_name.trim_start_matches(['v', 'V']).to_string(),
@@ -505,12 +516,18 @@ mod tests {
             mk("MistRDP-v1-macos-arm64.dmg"),
             mk("MistRDP-v1-macos-arm64.zip"),
             mk("MistRDP-v1-windows-x64.exe"),
+            mk("MistRDP-v1-linux-amd64.deb"),
+            mk("MistRDP-v1-linux-arm64.deb"),
         ];
         let got = pick_asset(&assets).map(|a| a.name.clone());
         #[cfg(windows)]
         assert_eq!(got.as_deref(), Some("MistRDP-v1-windows-x64.exe"));
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         assert_eq!(got.as_deref(), Some("MistRDP-v1-macos-arm64.zip"));
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        assert_eq!(got.as_deref(), Some("MistRDP-v1-linux-amd64.deb"));
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        assert_eq!(got.as_deref(), Some("MistRDP-v1-linux-arm64.deb"));
         let _ = got;
     }
 }

@@ -3,14 +3,17 @@
 mod app_security;
 mod automation;
 mod autostart;
+mod biometrics;
 mod dib;
 mod keyboard_hook;
+mod keychain_store;
 #[cfg(target_os = "macos")]
 mod mac_clipboard;
 mod mist_bridge;
 mod profiles;
 mod rdp;
 mod relays;
+mod share_code;
 mod single_instance;
 mod sync;
 mod update;
@@ -18,7 +21,7 @@ mod vault;
 mod ws_stream;
 
 use crate::keyboard_hook::{start_hook, HookAction, KeyboardHookState};
-use crate::profiles::{PendingProfile, WebDavProfileView, WebDavProfiles};
+use crate::profiles::{profile_name, PendingProfile, WebDavProfileView, WebDavProfiles};
 use crate::rdp::{ConnectParams, RdpManager};
 use crate::sync::{
     build_sync_outcome, change_remote_password, create_webdav_vault, fetch_webdav_vault, run_sync_with_vault,
@@ -39,6 +42,7 @@ use uuid::Uuid;
 
 pub(crate) struct AppState {
     security: Mutex<app_security::AppSecurity>,
+    biometrics: Mutex<biometrics::BiometricsManager>,
     pub(crate) vault: Mutex<VaultManager>,
     pub(crate) profiles: WebDavProfiles,
     pub(crate) relays: relays::Relays,
@@ -49,6 +53,8 @@ pub(crate) struct AppState {
     autostart: Mutex<autostart::AutostartManager>,
     pub(crate) automation: Mutex<automation::AutomationManager>,
     quitting: Arc<AtomicBool>,
+    /// 系統匣圖示是否成功建立；Linux 沒有 AppIndicator 時為 false，關閉視窗就要正常退出。
+    tray_available: Arc<AtomicBool>,
 }
 
 #[tauri::command]
@@ -113,6 +119,9 @@ fn app_security_idle(state: State<'_, AppState>, minutes: u16) -> Result<app_sec
 #[tauri::command]
 fn app_lock(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<app_security::AppSecurityStatus, String> {
     let status = state.security.lock().map_err(|e| e.to_string())?.lock().map_err(|e| format!("{e:#}"))?;
+    if let Ok(mut bio) = state.biometrics.lock() {
+        bio.clear_recent_auth();
+    }
     if let Ok(auto) = state.automation.lock() {
         auto.set_app_locked(status.locked);
     }
@@ -130,6 +139,217 @@ fn app_unlock(state: State<'_, AppState>, password: String) -> Result<app_securi
         auto.set_app_locked(status.locked);
     }
     Ok(status)
+}
+
+fn existing_vault_keychain_accounts(state: &AppState) -> Vec<String> {
+    let mut keys = Vec::new();
+    if let Ok(v) = state.vault.lock() {
+        if v.status().exists {
+            keys.push(v.keychain_account().to_owned());
+        }
+    }
+    if let Ok(profiles) = state.profiles.all() {
+        for profile in profiles {
+            if let Ok(v) = profile.vault.lock() {
+                if v.status().exists {
+                    keys.push(v.keychain_account().to_owned());
+                }
+            }
+        }
+    }
+    keys
+}
+
+fn has_saved_vault_secrets(state: &AppState) -> bool {
+    let keys = existing_vault_keychain_accounts(state);
+    keychain_store::global().has_saved_any(&keys)
+}
+
+#[tauri::command]
+fn biometric_status(state: State<'_, AppState>) -> Result<biometrics::BiometricStatus, String> {
+    let has_saved = has_saved_vault_secrets(&state);
+    let bio = state.biometrics.lock().map_err(|e| e.to_string())?;
+    Ok(bio.status(has_saved))
+}
+
+#[tauri::command]
+fn biometric_set_enabled(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<biometrics::BiometricStatus, String> {
+    let has_saved = has_saved_vault_secrets(&state);
+    let mut bio = state.biometrics.lock().map_err(|e| e.to_string())?;
+    bio.set_enabled(enabled, has_saved)
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn biometric_unlock_app(
+    state: State<'_, AppState>,
+) -> Result<app_security::AppSecurityStatus, String> {
+    {
+        let sec = state.security.lock().map_err(|e| e.to_string())?.status();
+        if !sec.configured {
+            return Err("請先設定 App 主密碼".into());
+        }
+        if !sec.locked {
+            return Ok(sec);
+        }
+    }
+    {
+        let bio = state.biometrics.lock().map_err(|e| e.to_string())?;
+        if !bio.is_supported() || !bio.is_enabled() {
+            return Err("Touch ID 指紋解鎖未啟用".into());
+        }
+    }
+    match biometrics::authenticate_detailed("使用 Touch ID 解鎖 MistRDP")
+        .await
+        .map_err(|e| format!("{e:#}"))?
+    {
+        biometrics::AuthOutcome::Authenticated => {
+            let status = state
+                .security
+                .lock()
+                .map_err(|e| e.to_string())?
+                .unlock_biometric()
+                .map_err(|e| format!("{e:#}"))?;
+            if let Ok(mut bio) = state.biometrics.lock() {
+                bio.mark_authenticated();
+            }
+            if let Ok(auto) = state.automation.lock() {
+                auto.set_app_locked(status.locked);
+            }
+            Ok(status)
+        }
+        biometrics::AuthOutcome::Cancelled => Ok(state
+            .security
+            .lock()
+            .map_err(|e| e.to_string())?
+            .status()),
+        biometrics::AuthOutcome::Unavailable => Err("目前無法使用 Touch ID 驗證".into()),
+    }
+}
+
+#[derive(Serialize)]
+struct VaultAutoUnlockAllResult {
+    unlocked: std::collections::HashMap<String, VaultPublicData>,
+    cancelled: bool,
+    biometric_required: bool,
+    biometric_available: bool,
+}
+
+#[tauri::command]
+async fn vault_auto_unlock_all(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    interactive: Option<bool>,
+) -> Result<VaultAutoUnlockAllResult, String> {
+    let interactive = interactive.unwrap_or(false);
+    let mut targets: Vec<(String, Option<Arc<profiles::WebDavProfile>>, String)> = Vec::new();
+    {
+        let v = state.vault.lock().map_err(|e| e.to_string())?;
+        let st = v.status();
+        if st.exists && !st.unlocked {
+            targets.push(("local".to_owned(), None, v.keychain_account().to_owned()));
+        }
+    }
+    for profile in state.profiles.all()? {
+        let v = profile.vault.lock().map_err(|e| e.to_string())?;
+        let st = v.status();
+        if st.exists && !st.unlocked {
+            targets.push((
+                profile.id.clone(),
+                Some(Arc::clone(&profile)),
+                v.keychain_account().to_owned(),
+            ));
+        }
+    }
+
+    let (bio_supported, bio_enabled, recent_auth) = {
+        let bio = state.biometrics.lock().map_err(|e| e.to_string())?;
+        (bio.is_supported(), bio.is_enabled(), bio.has_recent_auth())
+    };
+    let biometric_available = bio_supported && bio_enabled;
+
+    if targets.is_empty() {
+        return Ok(VaultAutoUnlockAllResult {
+            unlocked: std::collections::HashMap::new(),
+            cancelled: false,
+            biometric_required: false,
+            biometric_available,
+        });
+    }
+
+    let account_keys: Vec<String> = targets.iter().map(|(_, _, k)| k.clone()).collect();
+    if !interactive && !keychain_store::global().might_have_any(&account_keys) {
+        return Ok(VaultAutoUnlockAllResult {
+            unlocked: std::collections::HashMap::new(),
+            cancelled: false,
+            biometric_required: false,
+            biometric_available,
+        });
+    }
+
+    let need_biometric = biometric_available && (interactive || !recent_auth);
+    if need_biometric {
+        match biometrics::authenticate_detailed("使用 Touch ID 解鎖 MistRDP 保管庫")
+            .await
+            .map_err(|e| format!("{e:#}"))?
+        {
+            biometrics::AuthOutcome::Authenticated => {
+                if let Ok(mut bio) = state.biometrics.lock() {
+                    bio.mark_authenticated();
+                }
+            }
+            biometrics::AuthOutcome::Cancelled => {
+                return Ok(VaultAutoUnlockAllResult {
+                    unlocked: std::collections::HashMap::new(),
+                    cancelled: true,
+                    biometric_required: true,
+                    biometric_available,
+                });
+            }
+            biometrics::AuthOutcome::Unavailable => {
+                if interactive {
+                    return Err("目前無法使用 Touch ID 驗證".into());
+                }
+                return Ok(VaultAutoUnlockAllResult {
+                    unlocked: std::collections::HashMap::new(),
+                    cancelled: true,
+                    biometric_required: true,
+                    biometric_available,
+                });
+            }
+        }
+    }
+
+    if interactive {
+        keychain_store::global().reset_denied();
+    }
+    let secrets = keychain_store::global().load_secrets_for_auto_unlock(&account_keys);
+    let mut unlocked = std::collections::HashMap::new();
+    for (ui_id, profile_opt, account_key) in targets {
+        let Some(pwd) = secrets.get(&account_key) else {
+            continue;
+        };
+        let vault_mutex = profile_opt.as_ref().map_or(&state.vault, |p| &p.vault);
+        let data = {
+            let mut v = vault_mutex.lock().map_err(|e| e.to_string())?;
+            v.try_auto_unlock_with_password(pwd)
+        };
+        if let Some(data) = data {
+            let migrate_id = profile_opt.as_ref().map(|p| p.id.as_str());
+            relays::migrate_vault(&app, migrate_id, &data);
+            unlocked.insert(ui_id, data);
+        }
+    }
+
+    Ok(VaultAutoUnlockAllResult {
+        unlocked,
+        cancelled: false,
+        biometric_required: need_biometric,
+        biometric_available,
+    })
 }
 
 #[derive(Serialize)]
@@ -344,6 +564,9 @@ fn vault_lock(state: State<'_, AppState>, vault_id: Option<String>) -> Result<Va
     let vault = profile.as_ref().map_or(&state.vault, |profile| &profile.vault);
     let mut v = vault.lock().map_err(|e| e.to_string())?;
     v.lock();
+    if let Ok(mut bio) = state.biometrics.lock() {
+        bio.clear_recent_auth();
+    }
     Ok(v.status())
 }
 
@@ -512,14 +735,6 @@ fn vault_export_json(state: State<'_, AppState>, vault_id: Option<String>) -> Re
 #[tauri::command]
 fn webdav_profiles(state: State<'_, AppState>) -> Result<Vec<WebDavProfileView>, String> {
     state.profiles.list()
-}
-
-fn profile_name(raw: &str) -> Result<&str, String> {
-    let name = raw.trim();
-    if name.is_empty() || name.chars().count() > 60 {
-        return Err("請輸入 1 到 60 字的保管庫名稱".into());
-    }
-    Ok(name)
 }
 
 #[tauri::command]
@@ -741,6 +956,32 @@ async fn sync_now(state: State<'_, AppState>, vault_id: String) -> Result<SyncOu
     let (stats, uploaded, pulled, vault_data) = run_sync_with_vault(&profile.vault, &cfg, password)
         .await.map_err(|e| format!("{e:#}"))?;
     Ok(build_sync_outcome(stats, uploaded, pulled, vault_data, &profile.sync))
+}
+
+#[tauri::command(async)]
+fn export_webdav_share_code(
+    state: State<'_, AppState>,
+    vault_id: String,
+    include_webdav_password: bool,
+) -> Result<String, String> {
+    let profile = state.profiles.get(&vault_id)?;
+    let vault_password = profile.vault.lock().map_err(|e| e.to_string())?.master_password_clone()
+        .map_err(|_| "請先解鎖這個 WebDAV 保管庫再產生分享碼")?;
+    let (cfg, webdav_password) = {
+        let sync = profile.sync.lock().map_err(|e| e.to_string())?;
+        (sync.config_clone(), include_webdav_password.then(|| sync.stored_password()).flatten())
+    };
+    share_code::encode(&profile.name()?, &cfg, webdav_password.as_ref().map(|s| s.as_str()), &vault_password)
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command(async)]
+fn decode_webdav_share_code(
+    code: String,
+    vault_password: String,
+) -> Result<share_code::WebDavSharePayload, String> {
+    let vault_password = zeroize::Zeroizing::new(vault_password);
+    share_code::decode(&code, &vault_password).map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
@@ -1072,6 +1313,47 @@ fn win_start_drag(window: Window) -> Result<(), String> {
     window.start_dragging().map_err(|e| e.to_string())
 }
 
+const APP_ICON_LIGHT_PNG: &[u8] = include_bytes!("../icons/icon.png");
+const APP_ICON_DARK_PNG: &[u8] = include_bytes!("../icons/icon-dark.png");
+
+fn parse_app_theme(theme: &str) -> Result<tauri::Theme, String> {
+    match theme {
+        "light" => Ok(tauri::Theme::Light),
+        "dark" => Ok(tauri::Theme::Dark),
+        _ => Err(format!("不支援的主題值：{theme}")),
+    }
+}
+
+fn app_icon_bytes_for_theme(theme: tauri::Theme) -> &'static [u8] {
+    match theme {
+        tauri::Theme::Dark => APP_ICON_DARK_PNG,
+        _ => APP_ICON_LIGHT_PNG,
+    }
+}
+
+#[tauri::command]
+fn set_app_theme(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    theme: String,
+) -> Result<(), String> {
+    let parsed = parse_app_theme(&theme)?;
+    window
+        .set_theme(Some(parsed))
+        .map_err(|e| format!("切換視窗主題失敗：{e}"))?;
+    let icon = tauri::image::Image::from_bytes(app_icon_bytes_for_theme(parsed))
+        .map_err(|e| format!("載入應用程式圖示失敗：{e}"))?;
+    if let Err(error) = window.set_icon(icon.clone()) {
+        tracing::debug!(%error, "略過視窗圖示切換（目前平台不支援或失敗）");
+    }
+    if let Some(tray) = app.tray_by_id("mistrdp-tray") {
+        if let Err(error) = tray.set_icon(Some(icon)) {
+            tracing::debug!(%error, "略過系統匣圖示切換");
+        }
+    }
+    Ok(())
+}
+
 /// 在主執行緒把主視窗叫回前景（系統匣點擊、第二個實例喚醒）。
 fn show_main_window_now(app: &tauri::AppHandle) {
     #[cfg(target_os = "macos")]
@@ -1096,10 +1378,32 @@ fn runtime_log_path() -> PathBuf {
             .map(|h| PathBuf::from(h).join("Library/Logs/MistRDP.log"))
             .unwrap_or_else(|| std::env::temp_dir().join("MistRDP.log"))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_state_dir()
+            .map(|dir| dir.join("MistRDP.log"))
+            .unwrap_or_else(|| std::env::temp_dir().join("MistRDP.log"))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         std::env::temp_dir().join("MistRDP.log")
     }
+}
+
+/// Linux XDG 狀態目錄：`$XDG_STATE_HOME/pw.shxj.mistrdp`（空字串視為未設定），
+/// 其次 `$HOME/.local/state/pw.shxj.mistrdp`；兩者皆不可用時回傳 `None`。
+#[cfg(target_os = "linux")]
+fn linux_state_dir() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_STATE_HOME").filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(xdg).join("pw.shxj.mistrdp"));
+    }
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(|home| {
+            PathBuf::from(home)
+                .join(".local/state")
+                .join("pw.shxj.mistrdp")
+        })
 }
 
 #[derive(Clone)]
@@ -1182,7 +1486,11 @@ fn install_panic_logger() {
         let log_path = std::env::var_os("HOME")
             .map(|h| std::path::PathBuf::from(h).join("Library/Logs/MistRDP-panic.log"))
             .unwrap_or_else(|| std::env::temp_dir().join("MistRDP-panic.log"));
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        let log_path = linux_state_dir()
+            .map(|dir| dir.join("MistRDP-panic.log"))
+            .unwrap_or_else(|| std::env::temp_dir().join("MistRDP-panic.log"));
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let log_path = std::env::temp_dir().join("MistRDP-panic.log");
 
         if let Some(parent) = log_path.parent() {
@@ -1226,6 +1534,8 @@ fn main() {
     let quitting = Arc::new(AtomicBool::new(false));
     let quitting_for_events = quitting.clone();
     let quitting_for_tray = quitting.clone();
+    let tray_available = Arc::new(AtomicBool::new(false));
+    let tray_available_for_setup = tray_available.clone();
     let guard_for_setup = instance_guard.clone();
     let guard_for_exit = instance_guard.clone();
 
@@ -1271,8 +1581,9 @@ fn main() {
                     .lock()
                     .map(|manager| manager.prefs().close_to_tray)
                     .unwrap_or(true);
-                if close_to_tray {
-                    // 自訂標題列的 win_close 與系統 X 都走這裡：縮到系統匣，不結束程式。
+                let tray_available = state.tray_available.load(Ordering::SeqCst);
+                if close_to_tray && tray_available {
+                    // 自訂標題列的 win_close 與系統 X 都走這裡：收進系統匣，不結束程式。
                     api.prevent_close();
                     let _ = window.hide();
                     mist_bridge::sync_embedded_viewers_for_window(window);
@@ -1314,8 +1625,10 @@ fn main() {
                 .path()
                 .app_data_dir()
                 .unwrap_or_else(|_| std::env::temp_dir().join("MistRDP"));
+            keychain_store::init_index_dir(&fallback_dir);
             let profiles = WebDavProfiles::new(&fallback_dir)?;
             let security = app_security::AppSecurity::load(fallback_dir.join("app-security.json"))?;
+            let biometrics = biometrics::BiometricsManager::load(&fallback_dir);
             // 開機與系統匣偏好（本地檔，解鎖前就要能讀）；可攜版換路徑後靜默更新註冊路徑。
             let autostart = match autostart::AutostartManager::load(&fallback_dir) {
                 Ok(manager) => manager,
@@ -1372,7 +1685,19 @@ fn main() {
                 if let Some(icon) = app.default_window_icon().cloned() {
                     tray = tray.icon(icon);
                 }
-                tray.build(app)?;
+                match tray.build(app) {
+                    Ok(_) => {
+                        tray_available_for_setup.store(true, Ordering::SeqCst);
+                    }
+                    Err(error) => {
+                        // Linux 桌面（尤其 Wayland 或未安裝 AppIndicator 的環境）可能無法建立系統匣；
+                        // 記錄警告後照常啟動，不可讓整個程式因缺少系統匣而閃退。
+                        #[cfg(target_os = "linux")]
+                        tracing::warn!(%error, "無法建立系統匣圖示，將在沒有系統匣的情況下繼續啟動");
+                        #[cfg(not(target_os = "linux"))]
+                        return Err(error.into());
+                    }
+                }
             }
 
             #[cfg(windows)]
@@ -1438,6 +1763,7 @@ fn main() {
             let start_minimized = autostart.prefs().start_minimized;
             app.manage(AppState {
                 security: Mutex::new(security),
+                biometrics: Mutex::new(biometrics),
                 vault: Mutex::new(vault),
                 profiles,
                 relays: relays::Relays::default(),
@@ -1448,10 +1774,15 @@ fn main() {
                 autostart: Mutex::new(autostart),
                 automation: Mutex::new(automation),
                 quitting: quitting_for_events,
+                tray_available: tray_available.clone(),
             });
             relays::initialize(app.handle().clone());
             // 開機帶 --autostart 且偏好隱藏啟動時留在系統匣（不閃視窗）；其他情況立刻顯示。
-            if !(is_autostart && start_minimized) {
+            // 沒有系統匣時不可藏起視窗，否則使用者叫不回程式。
+            let hidden_start = is_autostart
+                && start_minimized
+                && tray_available.load(Ordering::SeqCst);
+            if !hidden_start {
                 show_main_window_now(app.handle());
             }
             Ok(())
@@ -1463,6 +1794,9 @@ fn main() {
             app_security_idle,
             app_lock,
             app_unlock,
+            biometric_status,
+            biometric_set_enabled,
+            biometric_unlock_app,
             get_bootstrap_info,
             autostart_status,
             autostart_set,
@@ -1474,6 +1808,7 @@ fn main() {
             get_default_share_folders,
             vault_status,
             vault_try_auto_unlock,
+            vault_auto_unlock_all,
             vault_create,
             vault_unlock,
             vault_set_remember_keychain,
@@ -1494,6 +1829,8 @@ fn main() {
             sync_save_config,
             sync_test_connection,
             sync_now,
+            export_webdav_share_code,
+            decode_webdav_share_code,
             rdp_connect,
             detect_remote_protocols,
             rdp_disconnect,
@@ -1519,7 +1856,9 @@ fn main() {
             win_is_fullscreen,
             win_close,
             win_start_drag,
+            set_app_theme,
             mist_bridge::mist_host_status,
+            mist_bridge::mist_lan_discover,
             relays::mist_relay_list,
             relays::mist_relay_refresh,
             relays::mist_relay_add,
@@ -1537,7 +1876,8 @@ fn main() {
         move |invoke: tauri::ipc::Invoke<tauri::Wry>| {
             let command = invoke.message.command();
             let allowed_while_locked = matches!(command, "app_security_status" | "app_unlock" |
-                "mist_sync_embed_layout" |
+                "biometric_status" | "biometric_unlock_app" |
+                "mist_sync_embed_layout" | "set_app_theme" |
                 "win_minimize" | "win_toggle_maximize" | "win_set_fullscreen" | "win_is_fullscreen" | "win_start_drag" | "win_close");
             if !allowed_while_locked {
                 let webview = invoke.message.webview();
@@ -1574,4 +1914,29 @@ fn main() {
                 guard_for_exit.cleanup();
             }
         });
+}
+
+#[cfg(test)]
+mod theme_tests {
+    use super::*;
+
+    #[test]
+    fn parse_app_theme_accepts_only_light_and_dark() {
+        assert_eq!(parse_app_theme("light"), Ok(tauri::Theme::Light));
+        assert_eq!(parse_app_theme("dark"), Ok(tauri::Theme::Dark));
+        assert!(parse_app_theme("system").is_err());
+        assert!(parse_app_theme("").is_err());
+        assert!(parse_app_theme("DARK").is_err());
+    }
+
+    #[test]
+    fn embedded_theme_icons_decode_as_valid_png_images() {
+        let light = tauri::image::Image::from_bytes(app_icon_bytes_for_theme(tauri::Theme::Light))
+            .expect("decode light icon");
+        let dark = tauri::image::Image::from_bytes(app_icon_bytes_for_theme(tauri::Theme::Dark))
+            .expect("decode dark icon");
+        assert_eq!((light.width(), light.height()), (512, 512));
+        assert_eq!((dark.width(), dark.height()), (256, 256));
+        assert_ne!(light.rgba(), dark.rgba());
+    }
 }

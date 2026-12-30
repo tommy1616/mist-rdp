@@ -14,7 +14,7 @@ MistRDP provides a local loopback (`127.0.0.1`) HTTP JSON API and thin CLI (`--c
 
 ## Starting the API
 
-1. **Inside MistRDP GUI**: Settings → General → **Local AI Automation API** (off by default).
+1. **Inside MistRDP GUI**: Settings → Advanced & Updates → **Local AI Automation API** (off by default).
 2. **Headless daemon (no GUI window)**:
    ```powershell
    MistRDP.exe --automation-daemon [--port 0] [--data-dir <dir>]

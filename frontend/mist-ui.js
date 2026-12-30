@@ -983,6 +983,7 @@ function openMistHostSettingsDialog() {
 
 function wireMistUi() {
   wireMistRelays();
+  wireLanDiscoveryUi();
   // Interactive Auth Dialog events
   const authDlg = $('mistAuthDialog');
   if (authDlg) {
@@ -1169,6 +1170,7 @@ function wireMistUi() {
   window.addEventListener('i18n-changed', () => {
     renderMistHostCard();
     renderMistRelayList();
+    renderLanHosts();
     if (mistState.sessions.has(state.activeTabId)) {
       renderActiveMistStage(state.activeTabId);
     }
@@ -1465,4 +1467,150 @@ function handleMistStreamEvent(p) {
         break;
       }
     }
+}
+
+// ── Nearby LAN Discovery (MistStream UDP Broadcast) ─────────────────────────
+
+const mistLanScanner = typeof MistLanDiscovery !== 'undefined'
+  ? MistLanDiscovery.createLanScanner({
+      getInvoke: () => invoke,
+      onStateChange: () => {
+        renderLanBadge();
+        renderLanHosts();
+      },
+    })
+  : null;
+
+function renderLanBadge() {
+  const badge = $('navLanCount');
+  if (!badge || !mistLanScanner) return;
+  const count = mistLanScanner.getState().hosts.length;
+  badge.textContent = String(count);
+  badge.classList.toggle('hidden', count === 0);
+}
+
+function findLanHostForRow(row) {
+  if (!row || !mistLanScanner) return null;
+  const key = row.dataset.lanKey || '';
+  const addr = row.dataset.lanAddr || '';
+  return mistLanScanner.getState().hosts.find(
+    (h) => (key && (h.device_id === key || h.addr === key)) || (addr && h.addr === addr),
+  ) || null;
+}
+
+function connectLanHost(lanHost) {
+  if (!lanHost || typeof MistLanDiscovery === 'undefined') return;
+  const savedMatch = MistLanDiscovery.findSavedVaultHost(lanHost, unlockedVaults());
+  const plan = MistLanDiscovery.buildLanConnectTarget(lanHost, savedMatch);
+  if (plan.mode === 'vault') {
+    initiateHostConnect(plan.host, plan.protocol);
+  } else {
+    launchMistConnect(plan.req);
+  }
+}
+
+function renderLanHosts() {
+  renderLanBadge();
+  if (appGate.locked || state.activeNav !== 'lan' || !mistLanScanner || typeof MistLanDiscovery === 'undefined') return;
+  $('btnNewHost')?.classList.toggle('hidden', unlockedVaults().length === 0);
+  const snap = mistLanScanner.getState();
+  const rescanBtn = $('btnRescanLan');
+  if (rescanBtn) {
+    rescanBtn.disabled = Boolean(snap.scanning);
+    rescanBtn.textContent = tr(snap.scanning ? 'lanScanning' : 'lanRescan');
+  }
+  const query = $('quickAddr')?.value.trim() || '';
+  const filtered = MistLanDiscovery.filterLanHosts(snap.hosts, query);
+  const listEl = $('lanHostList');
+  const emptyEl = $('lanEmpty');
+  if (!listEl || !emptyEl) return;
+
+  if (!filtered.length) {
+    listEl.innerHTML = '';
+    emptyEl.classList.remove('hidden');
+    if (snap.scanning && !snap.hasScanned) {
+      emptyEl.textContent = tr('lanScanningHosts');
+    } else if (query && snap.hosts.length > 0) {
+      emptyEl.textContent = tr('lanEmptyNoMatch');
+    } else {
+      emptyEl.textContent = tr('lanEmptyNoDevices');
+    }
+    return;
+  }
+
+  const vaults = unlockedVaults();
+  const ageText = MistLanDiscovery.formatDiscoveryAge(snap.lastScannedAt, Date.now(), tr);
+  const metaText = escapeHtml(tr('lanDirectMeta', { time: ageText }));
+  const inVaultLabel = escapeHtml(tr('lanInVault'));
+  const saveLabel = escapeHtml(tr('lanSaveToVault'));
+  const connectLabel = escapeHtml(tr('connect'));
+
+  listEl.innerHTML = filtered.map((host) => {
+    const savedMatch = MistLanDiscovery.findSavedVaultHost(host, vaults);
+    const displayName = escapeHtml(host.name || host.formatted_device_id || host.addr);
+    const idChip = host.formatted_device_id
+      ? `<span class="lan-chip lan-chip-id">MS · ${escapeHtml(host.formatted_device_id)}</span>`
+      : '';
+    const addrChip = host.addr
+      ? `<span class="lan-chip">${escapeHtml(host.addr)}</span>`
+      : '';
+    const savedChip = savedMatch
+      ? `<span class="lan-chip lan-chip-saved">${inVaultLabel}</span>`
+      : '';
+    const saveBtn = savedMatch
+      ? ''
+      : `<button type="button" class="lan-op-save" data-lan-action="save">${saveLabel}</button>`;
+    const keyAttr = escapeHtml(host.device_id || host.addr);
+    return `<article class="lan-row" data-lan-key="${keyAttr}" data-lan-addr="${escapeHtml(host.addr)}">
+      <div class="lan-who">
+        <span class="lan-dot" aria-hidden="true"></span>
+        <div class="lan-who-text">
+          <div class="lan-host-name" title="${displayName}">${displayName}</div>
+          <div class="lan-host-meta">${metaText}</div>
+        </div>
+      </div>
+      <div class="lan-chips">${idChip}${addrChip}${savedChip}</div>
+      <div class="lan-ops">${saveBtn}<button type="button" class="lan-op-connect" data-lan-action="connect">${connectLabel}</button></div>
+    </article>`;
+  }).join('');
+  emptyEl.classList.add('hidden');
+}
+
+async function triggerLanScan({ silent = false } = {}) {
+  if (!invoke || appGate.locked || !mistLanScanner) return null;
+  const res = await mistLanScanner.scan({ silent });
+  if (!res.ok && !res.stale && !res.skipped && !res.silent && res.error) {
+    notify(res.error, true);
+  }
+  return res;
+}
+
+function wireLanDiscoveryUi() {
+  $('btnRescanLan')?.addEventListener('click', () => triggerLanScan({ silent: false }));
+  $('lanHostList')?.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-lan-action]');
+    const row = button?.closest('.lan-row');
+    const host = findLanHostForRow(row);
+    if (!button || !host) return;
+    const action = button.dataset.lanAction;
+    if (action === 'connect') {
+      pulseHomeElement(row);
+      connectLanHost(host);
+    } else if (action === 'save') {
+      if (!unlockedVaults().length) {
+        notify(tr('lanUnlockVaultToSave'));
+        openVaultGate();
+        return;
+      }
+      openHostModal(null, MistLanDiscovery.buildHostModalDraft(host));
+    }
+  });
+  $('lanHostList')?.addEventListener('dblclick', (event) => {
+    if (event.target.closest('button')) return;
+    const row = event.target.closest('.lan-row');
+    const host = findLanHostForRow(row);
+    if (!host) return;
+    pulseHomeElement(row);
+    connectLanHost(host);
+  });
 }

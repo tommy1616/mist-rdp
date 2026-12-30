@@ -3393,6 +3393,37 @@ fn start_lan_listener(port: u16) -> Option<quinn::Endpoint> {
     }
 }
 
+fn active_lan_port(endpoint: &Option<quinn::Endpoint>) -> u16 {
+    endpoint
+        .as_ref()
+        .and_then(|ep| ep.local_addr().ok())
+        .map(|addr| addr.port())
+        .unwrap_or(0)
+}
+
+fn start_lan_discovery(
+    device_id: &str,
+    lan_port: u16,
+    enabled: bool,
+) -> Option<crate::lan_discovery::LanDiscoveryHandle> {
+    match crate::lan_discovery::LanDiscoveryHandle::start(device_id, lan_port, enabled) {
+        Ok(handle) => {
+            hlog!(
+                "LAN discovery responder listening on UDP {:?} (enabled={enabled}, lan_port={lan_port})",
+                handle.local_addr()
+            );
+            Some(handle)
+        }
+        Err(error) => {
+            herr!(
+                "LAN discovery responder could not bind UDP {}; host continues normally: {error:#}",
+                crate::lan_discovery::DEFAULT_LAN_DISCOVERY_PORT
+            );
+            None
+        }
+    }
+}
+
 fn lan_addresses(endpoint: &quinn::Endpoint) -> Vec<SocketAddr> {
     use windows::Win32::NetworkManagement::IpHelper::{
         FreeMibTable, GetUnicastIpAddressTable, MIB_UNICASTIPADDRESS_ROW, MIB_UNICASTIPADDRESS_TABLE,
@@ -3521,6 +3552,15 @@ async fn run_v2_host_loop(service_managed: bool) -> Result<()> {
     let qa = ep.local_addr()?;
     let mut lan_port = initial_cfg.lan_enabled.then_some(initial_cfg.lan_port);
     let mut lan_endpoint = lan_port.and_then(start_lan_listener);
+    let mut lan_discovery = if lan_endpoint.is_some() {
+        start_lan_discovery(
+            &initial_cfg.device_id,
+            active_lan_port(&lan_endpoint),
+            true,
+        )
+    } else {
+        None
+    };
 
     use crate::relay_settings::{LEGACY_HOST_SOURCE, RelayChange, RelaySettings};
 
@@ -3624,13 +3664,23 @@ async fn run_v2_host_loop(service_managed: bool) -> Result<()> {
             if let Ok(fresh) = host_config::load_host_config_from(&host_config::host_config_path())
             {
                 let next_lan_port = fresh.lan_enabled.then_some(fresh.lan_port);
-                if next_lan_port != lan_port {
+                let lan_changed = next_lan_port != lan_port;
+                if lan_changed {
                     lan_port = next_lan_port;
                     lan_endpoint = lan_port.and_then(start_lan_listener);
                     last_status_write = Instant::now() - Duration::from_secs(2);
                 }
 
                 let identity_changed = fresh.device_id != cur_id || fresh.host_secret != cur_secret;
+                if lan_changed || identity_changed || (lan_endpoint.is_some() && lan_discovery.is_none()) {
+                    let listening_port = active_lan_port(&lan_endpoint);
+                    let listening = lan_endpoint.is_some() && listening_port > 0;
+                    if let Some(ref discovery) = lan_discovery {
+                        discovery.update(&fresh.device_id, listening_port, listening);
+                    } else if listening {
+                        lan_discovery = start_lan_discovery(&fresh.device_id, listening_port, true);
+                    }
+                }
                 {
                     let mut cfg_w = shared_cfg.write().unwrap();
                     if cfg_w.password_hash != fresh.password_hash
@@ -3940,6 +3990,7 @@ async fn run_v2_host_loop(service_managed: bool) -> Result<()> {
     if let Some(act) = active.take() {
         act.kick_and_wait(DisconnectReason::ServiceStop).await;
     }
+    drop(lan_discovery);
     if let Some(shim) = shim_handle {
         shim.stop();
     }
