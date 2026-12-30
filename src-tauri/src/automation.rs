@@ -1984,6 +1984,8 @@ async fn connect_ms(
         password,
         client_name: None,
         force_sw: false,
+        reconnect_backoff_ms: None,
+        dial_timeout_ms: None,
     };
     let ms = MsHeadlessSession::launch(spec);
     drop(secret);
@@ -2434,6 +2436,7 @@ async fn handle_wait_change(
     }))
 }
 
+#[cfg(windows)]
 fn ms_input_error(e: String) -> ApiError {
     if e == "view_only" {
         ApiError::forbidden("view_only", "對方僅允許觀看此連線，已拒絕輸入操作")
@@ -4263,34 +4266,50 @@ mod tests {
             LogonErrorNotificationData, LogonErrorNotificationDataErrorCode,
             LogonErrorNotificationType as T, LogonErrorsInfo,
         };
-        let n = |ty: T| {
+        let n = |ty: T, data: LogonErrorNotificationData| {
             classify_logon_error(&LogonErrorsInfo {
                 error_type: ty,
-                error_data: LogonErrorNotificationData::SessionId(1),
+                error_data: data,
             })
         };
+        let sid = || LogonErrorNotificationData::SessionId(1);
+        let notice = |s: &str| LogonErrorAction::Notice(s.to_string());
         // Waiting / informational notifications surface through logon_notice.
-        assert_eq!(n(T::SessionContinue), LogonErrorAction::Notice("session_continue"));
-        assert_eq!(n(T::SessionBusyOptions), LogonErrorAction::Notice("session_busy_options"));
-        assert_eq!(n(T::BumpOptions), LogonErrorAction::Notice("bump_options"));
-        assert_eq!(n(T::ReconnectOptions), LogonErrorAction::Notice("reconnect_options"));
-        assert_eq!(n(T::SessionTerminate), LogonErrorAction::Clear);
+        assert_eq!(n(T::SessionContinue, sid()), notice("session_continue"));
+        assert_eq!(n(T::SessionBusyOptions, sid()), notice("session_busy_options"));
+        assert_eq!(n(T::BumpOptions, sid()), notice("bump_options"));
+        assert_eq!(n(T::ReconnectOptions, sid()), notice("reconnect_options"));
+        assert_eq!(n(T::SessionTerminate, sid()), LogonErrorAction::Clear);
         // Remote user answered "No" to the signed-in user's prompt.
-        assert!(matches!(n(T::DisconnectRefused), LogonErrorAction::ConsentDenied(_)));
-        // Rejections reuse existing automation error codes.
-        assert!(matches!(n(T::NoPermission), LogonErrorAction::Failure("no_remote_permission", _)));
-        assert!(matches!(n(T::AccessDenied), LogonErrorAction::Failure("no_remote_permission", _)));
-        assert!(matches!(n(T::NtStatus(0xC000_0234)), LogonErrorAction::Failure("account_locked", _)));
-        assert!(matches!(n(T::NtStatus(0xC000_006D)), LogonErrorAction::Failure("auth_failed", _)));
-        assert!(matches!(n(T::NtStatus(0xC000_015B)), LogonErrorAction::Failure("no_remote_permission", _)));
-        // Non-session-id data variant is parseable too (error codes used with AccessDenied/NtStatus).
-        let info = LogonErrorsInfo {
-            error_type: T::AccessDenied,
-            error_data: LogonErrorNotificationData::ErrorCode(
-                LogonErrorNotificationDataErrorCode::FailedBadPassword,
-            ),
-        };
-        assert!(matches!(classify_logon_error(&info), LogonErrorAction::Failure("no_remote_permission", _)));
+        assert!(matches!(n(T::DisconnectRefused, sid()), LogonErrorAction::ConsentDenied(_)));
+        // Definite rejections reuse existing automation error codes.
+        assert!(matches!(n(T::NoPermission, sid()), LogonErrorAction::Failure("no_remote_permission", _)));
+        assert!(matches!(n(T::AccessDenied, sid()), LogonErrorAction::Failure("no_remote_permission", _)));
+        assert!(matches!(n(T::NtStatus(0xC000_0234), sid()), LogonErrorAction::Failure("account_locked", _)));
+        assert!(matches!(n(T::NtStatus(0xC000_006D), sid()), LogonErrorAction::Failure("auth_failed", _)));
+        assert!(matches!(n(T::NtStatus(0xC000_006A), sid()), LogonErrorAction::Failure("auth_failed", _)));
+        assert!(matches!(n(T::NtStatus(0xC000_0072), sid()), LogonErrorAction::Failure("auth_failed", _)));
+        assert!(matches!(n(T::NtStatus(0xC000_015B), sid()), LogonErrorAction::Failure("no_remote_permission", _)));
+        assert!(matches!(n(T::NtStatus(0xC000_0022), sid()), LogonErrorAction::Failure("no_remote_permission", _)));
+        // Password expired / must change and unknown NTSTATUS keep the connection alive.
+        assert_eq!(n(T::NtStatus(0xC000_0224), sid()), notice("password_change_required"));
+        assert_eq!(n(T::NtStatus(0xC000_0071), sid()), notice("password_expired"));
+        assert_eq!(n(T::NtStatus(0xC000_1234), sid()), notice("ntstatus_0xc0001234"));
+
+        let ec = |c| LogonErrorNotificationData::ErrorCode(c);
+        use LogonErrorNotificationDataErrorCode as C;
+        // error_data is honoured: warning-class data never becomes a failure.
+        assert_eq!(n(T::NtStatus(0xC000_006D), ec(C::Warning)), notice("logon_warning"));
+        assert_eq!(n(T::AccessDenied, ec(C::Warning)), notice("logon_warning"));
+        assert_eq!(n(T::NtStatus(0xC000_006D), ec(C::FailedUpdatePassword)), notice("password_change_required"));
+        assert_eq!(n(T::NtStatus(0xC000_006D), ec(C::FailedOther)), notice("logon_failed_other"));
+        assert_eq!(n(T::DisconnectRefused, ec(C::FailedOther)), notice("logon_failed_other"));
+        // Explicit bad password: AccessDenied/unknown NTSTATUS becomes auth_failed; already
+        // definite failures (locked/disabled/no permission) keep their specific code.
+        assert!(matches!(n(T::AccessDenied, ec(C::FailedBadPassword)), LogonErrorAction::Failure("auth_failed", _)));
+        assert!(matches!(n(T::NtStatus(0xC000_1234), ec(C::FailedBadPassword)), LogonErrorAction::Failure("auth_failed", _)));
+        assert!(matches!(n(T::NtStatus(0xC000_0234), ec(C::FailedBadPassword)), LogonErrorAction::Failure("account_locked", _)));
+        assert!(matches!(n(T::NoPermission, ec(C::FailedBadPassword)), LogonErrorAction::Failure("no_remote_permission", _)));
 
         // Markers produced by the RDP session classifier.
         assert_eq!(classify_automation_error("[LOGON_CONSENT_DENIED] user said no").0, "consent_denied");
@@ -4298,6 +4317,54 @@ mod tests {
         assert_eq!(classify_automation_error("[account_locked] locked").0, "account_locked");
         assert_eq!(classify_automation_error("[auth_failed] bad password").0, "auth_failed");
         assert_eq!(classify_automation_error("[rdp_error] other").0, "rdp_error");
+    }
+
+    #[test]
+    fn gui_rdp_logon_errors_are_always_warn_only_while_automation_maps_them() {
+        use crate::rdp::{logon_error_disposition, LogonErrorDisposition};
+        use ironrdp_pdu::rdp::session_info::{
+            LogonErrorNotificationData as D, LogonErrorNotificationDataErrorCode as C,
+            LogonErrorNotificationType as T, LogonErrorsInfo,
+        };
+        let cases: Vec<LogonErrorsInfo> = vec![
+            LogonErrorsInfo { error_type: T::SessionContinue, error_data: D::SessionId(1) },
+            LogonErrorsInfo { error_type: T::SessionBusyOptions, error_data: D::SessionId(1) },
+            LogonErrorsInfo { error_type: T::BumpOptions, error_data: D::SessionId(1) },
+            LogonErrorsInfo { error_type: T::ReconnectOptions, error_data: D::SessionId(1) },
+            LogonErrorsInfo { error_type: T::SessionTerminate, error_data: D::SessionId(1) },
+            LogonErrorsInfo { error_type: T::DisconnectRefused, error_data: D::SessionId(1) },
+            LogonErrorsInfo { error_type: T::NoPermission, error_data: D::SessionId(1) },
+            LogonErrorsInfo { error_type: T::AccessDenied, error_data: D::ErrorCode(C::FailedBadPassword) },
+            LogonErrorsInfo { error_type: T::NtStatus(0xC000_006D), error_data: D::ErrorCode(C::FailedBadPassword) },
+            LogonErrorsInfo { error_type: T::NtStatus(0xC000_0234), error_data: D::SessionId(0) },
+            LogonErrorsInfo { error_type: T::NtStatus(0xC000_0224), error_data: D::ErrorCode(C::FailedUpdatePassword) },
+            LogonErrorsInfo { error_type: T::NtStatus(0xC000_1234), error_data: D::ErrorCode(C::FailedOther) },
+        ];
+        // Manual GUI sessions never end because of any logon notification; all stay warnings.
+        for info in &cases {
+            assert_eq!(
+                logon_error_disposition(info, false),
+                LogonErrorDisposition::WarnOnly,
+                "GUI must only warn for {info:?}"
+            );
+        }
+        // Automation sessions map them, but warnings/password-change/unknown only set notices.
+        assert_eq!(
+            logon_error_disposition(&cases[9], true),
+            LogonErrorDisposition::Failure("account_locked", "帳號已被鎖定 (0xC0000234)".into())
+        );
+        assert_eq!(
+            logon_error_disposition(&cases[10], true),
+            LogonErrorDisposition::Notice("password_change_required".into())
+        );
+        assert_eq!(
+            logon_error_disposition(&cases[11], true),
+            LogonErrorDisposition::Notice("logon_failed_other".into())
+        );
+        assert!(matches!(
+            logon_error_disposition(&cases[5], true),
+            LogonErrorDisposition::ConsentDenied(_)
+        ));
     }
 
     #[test]

@@ -189,6 +189,17 @@ pub async fn dial_direct_host(
     direct: &str,
     commands: Option<&mut mpsc::UnboundedReceiver<crate::host_config::ViewerStdinCmd>>,
 ) -> Result<(quinn::Connection, quinn::Endpoint), (String, String)> {
+    dial_direct_host_with_timeout(direct, commands, Duration::from_secs(12)).await
+}
+
+/// Same as [`dial_direct_host`] with an explicit connect timeout (the headless automation viewer
+/// uses a tunable timeout so reconnect retries are not blocked for 12 s per attempt).
+#[cfg(any(windows, target_os = "macos", test))]
+pub async fn dial_direct_host_with_timeout(
+    direct: &str,
+    commands: Option<&mut mpsc::UnboundedReceiver<crate::host_config::ViewerStdinCmd>>,
+    connect_timeout: Duration,
+) -> Result<(quinn::Connection, quinn::Endpoint), (String, String)> {
     use crate::host_config::ViewerStdinCmd;
 
     let addr = direct.parse::<std::net::SocketAddr>().map_err(|_| {
@@ -210,7 +221,7 @@ pub async fn dial_direct_host(
         )
     })?;
     let dial_fut = async {
-        match tokio::time::timeout(Duration::from_secs(12), connecting).await {
+        match tokio::time::timeout(connect_timeout, connecting).await {
             Ok(Ok(conn)) => Ok(conn),
             Ok(Err(e)) => Err((
                 "connect_failed".to_string(),

@@ -21,7 +21,7 @@ use crate::viewer_session::{self, Recovery};
 use anyhow::{anyhow, Result};
 use openh264::decoder::Decoder;
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Notify};
@@ -47,6 +47,10 @@ pub struct MsConnectSpec {
     pub password: Option<String>,
     pub client_name: Option<String>,
     pub force_sw: bool,
+    /// Optional override of reconnect backoff delays in milliseconds (default 1/2/4/8/10 s).
+    pub reconnect_backoff_ms: Option<Vec<u64>>,
+    /// Optional override of the direct-dial timeout in milliseconds (default 12 s).
+    pub dial_timeout_ms: Option<u64>,
 }
 
 impl Drop for MsConnectSpec {
@@ -241,11 +245,12 @@ impl MsHeadlessSession {
     pub fn launch(spec: MsConnectSpec) -> Arc<Self> {
         let shared = Arc::new(MsShared::new());
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let cancel_tx = cmd_tx.clone();
         let session = Arc::new(Self {
             shared: shared.clone(),
             cmd_tx,
         });
-        tokio::spawn(run_session(spec, shared, Some(cmd_rx)));
+        tokio::spawn(run_session(spec, shared, Some(cmd_rx), cancel_tx));
         session
     }
 
@@ -485,6 +490,28 @@ fn set_closed(shared: &MsShared) {
     });
 }
 
+/// Reconnect token was no longer accepted by the host. Per protocol the only way forward is a
+/// brand-new connection where the remote user consents again, so stop as `disconnected` with an
+/// explanatory message instead of reopening a consent popup automatically.
+fn set_disconnected_needs_consent(shared: &MsShared) {
+    set_status(shared, |st| {
+        st.phase = MsPhase::Closed;
+        st.error_code = None;
+        st.error_message = Some("重連憑證已失效，需要重新連線並取得對方同意".to_string());
+        st.retry_after_secs = None;
+        st.consent_deadline = None;
+        st.auth_result = Some("reconnect_token_rejected".to_string());
+        st.view_only = false;
+    });
+}
+
+fn reconnect_allowed(spec: &MsConnectSpec, active_token: &Option<String>) -> bool {
+    spec.password
+        .as_deref()
+        .is_some_and(|p| !p.trim().is_empty())
+        || active_token.is_some()
+}
+
 fn parse_seconds_from_message(msg: &str) -> Option<u64> {
     let mut best: Option<u64> = None;
     let mut cur: Option<u64> = None;
@@ -592,8 +619,8 @@ fn saw_stop_or_disconnect(shared: &MsShared, cmd_rx: &mut Option<mpsc::Unbounded
     false
 }
 
-async fn sleep_cancel(secs: u64, shared: &MsShared, cmd_rx: &mut Option<mpsc::UnboundedReceiver<ViewerStdinCmd>>) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(secs);
+async fn sleep_cancel_ms(millis: u64, shared: &MsShared, cmd_rx: &mut Option<mpsc::UnboundedReceiver<ViewerStdinCmd>>) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(millis);
     loop {
         if saw_stop_or_disconnect(shared, cmd_rx) {
             return false;
@@ -621,13 +648,37 @@ async fn sleep_cancel(secs: u64, shared: &MsShared, cmd_rx: &mut Option<mpsc::Un
     }
 }
 
+/// Consume one reconnect attempt: wait the next backoff delay and switch the session to
+/// `reconnecting`. Returns false when no attempts are left or the caller cancelled the wait.
+async fn schedule_reconnect(
+    shared: &Arc<MsShared>,
+    attempt: &Arc<AtomicUsize>,
+    backoff_ms: &[u64],
+    cmd_rx: &mut Option<mpsc::UnboundedReceiver<ViewerStdinCmd>>,
+) -> bool {
+    let idx = attempt.load(Ordering::Acquire);
+    let Some(&delay) = backoff_ms.get(idx) else {
+        return false;
+    };
+    attempt.store(idx + 1, Ordering::Release);
+    set_status(shared, |st| {
+        st.phase = MsPhase::Reconnecting;
+        st.error_code = None;
+        st.error_message = None;
+        st.retry_after_secs = None;
+        st.consent_deadline = None;
+    });
+    sleep_cancel_ms(delay, shared, cmd_rx).await
+}
+
 async fn dial_attempt(
     spec: &MsConnectSpec,
     relays: &[String],
     cmd_rx: &mut Option<mpsc::UnboundedReceiver<ViewerStdinCmd>>,
+    dial_timeout: Duration,
 ) -> std::result::Result<(quinn::Connection, quinn::Endpoint), (String, String)> {
     if let Some(direct) = spec.direct.as_deref() {
-        return viewer_session::dial_direct_host(direct, cmd_rx.as_mut()).await;
+        return viewer_session::dial_direct_host_with_timeout(direct, cmd_rx.as_mut(), dial_timeout).await;
     }
     let mut opts = ViewerLaunchOpts::default();
     opts.device_id = spec.device_id.clone();
@@ -644,7 +695,7 @@ async fn dial_attempt(
                 Duration::from_millis(200)
             };
             if let Some(addr) = crate::lan_discovery::discover_lan_host(&norm, wait).await {
-                return viewer_session::dial_direct_host(&addr.to_string(), cmd_rx.as_mut()).await;
+                return viewer_session::dial_direct_host_with_timeout(&addr.to_string(), cmd_rx.as_mut(), dial_timeout).await;
             }
             if relays.is_empty() {
                 return Err((
@@ -667,6 +718,7 @@ async fn run_session(
     spec: MsConnectSpec,
     shared: Arc<MsShared>,
     mut cmd_rx: Option<mpsc::UnboundedReceiver<ViewerStdinCmd>>,
+    cancel_tx: mpsc::UnboundedSender<ViewerStdinCmd>,
 ) {
     let client_name = spec
         .client_name
@@ -691,8 +743,15 @@ async fn run_session(
         spec.relays.clone()
     };
 
+    let backoff_ms: Vec<u64> = spec.reconnect_backoff_ms.clone().unwrap_or_else(|| {
+        RECONNECT_BACKOFF_SECS
+            .iter()
+            .map(|s| s.saturating_mul(1_000))
+            .collect()
+    });
+    let dial_timeout = Duration::from_millis(spec.dial_timeout_ms.unwrap_or(12_000).max(50));
     let mut active_reconnect_token: Option<String> = None;
-    let mut reconnect_attempt: usize = 0;
+    let reconnect_attempt = Arc::new(AtomicUsize::new(0));
     let mut ever_connected: bool = false;
 
     'session: loop {
@@ -702,7 +761,7 @@ async fn run_session(
         }
 
         // ---- Dial ----
-        let (conn, endpoint) = match dial_attempt(&spec, &relays, &mut cmd_rx).await {
+        let (conn, endpoint) = match dial_attempt(&spec, &relays, &mut cmd_rx, dial_timeout).await {
             Ok((conn, ep)) => (conn, ep),
             Err((code, message)) => {
                 if code == "cancelled" || shared.stop.load(Ordering::Acquire) {
@@ -710,6 +769,15 @@ async fn run_session(
                     return;
                 }
                 let (api_code, msg, result) = map_dial_failure(&code, message);
+                if ever_connected && reconnect_allowed(&spec, &active_reconnect_token) {
+                    // A reconnect attempt failed at the dial stage: keep the same backoff
+                    // schedule until attempts are exhausted.
+                    if schedule_reconnect(&shared, &reconnect_attempt, &backoff_ms, &mut cmd_rx).await {
+                        continue 'session;
+                    }
+                    set_failed(&shared, api_code, format!("MistStream 重連失敗：{msg}"), None, result);
+                    return;
+                }
                 set_failed(&shared, api_code, msg, None, result);
                 return;
             }
@@ -718,7 +786,13 @@ async fn run_session(
 
         // ---- Auth ----
         let interactive = spec.password.as_deref().is_none_or(|p| p.trim().is_empty());
-        let used_reconnect = reconnect_attempt > 0 && active_reconnect_token.is_some();
+        let used_reconnect = reconnect_attempt.load(Ordering::Acquire) > 0
+            && active_reconnect_token.is_some();
+        // A password-less reconnect relies solely on the reconnect token. Any Challenge or
+        // PendingConsent during that handshake means the host did not accept the token; cancel
+        // immediately instead of letting the host fall through to a fresh consent popup.
+        let watch_token_rejection = interactive && used_reconnect;
+        let token_rejected = Arc::new(AtomicBool::new(false));
         let auth_req = AuthRequest {
             client_name: client_name.clone(),
             password: spec.password.clone().filter(|p| !p.trim().is_empty()),
@@ -729,12 +803,20 @@ async fn run_session(
         let saw_consent = Arc::new(AtomicBool::new(false));
         let saw_consent_cb = saw_consent.clone();
         let sh_cb = shared.clone();
+        let token_rejected_cb = token_rejected.clone();
+        let cancel_tx_cb = cancel_tx.clone();
         let auth_res = host_config::perform_client_auth_interactive(
             &conn,
             &auth_req,
             cmd_rx.as_mut(),
             move |ev| match ev {
                 AuthEvent::Challenge { host_name, .. } => {
+                    if watch_token_rejection {
+                        if !token_rejected_cb.swap(true, Ordering::AcqRel) {
+                            let _ = cancel_tx_cb.send(ViewerStdinCmd::CancelAuth);
+                        }
+                        return;
+                    }
                     let name = host_name.clone();
                     set_status(&sh_cb, |st| {
                         if st.host_name.is_empty() {
@@ -743,6 +825,12 @@ async fn run_session(
                     });
                 }
                 AuthEvent::PendingConsent { timeout_secs } => {
+                    if watch_token_rejection {
+                        if !token_rejected_cb.swap(true, Ordering::AcqRel) {
+                            let _ = cancel_tx_cb.send(ViewerStdinCmd::CancelAuth);
+                        }
+                        return;
+                    }
                     let secs = u64::from((*timeout_secs).max(1));
                     saw_consent_cb.store(true, Ordering::Release);
                     set_status(&sh_cb, |st| {
@@ -801,7 +889,20 @@ async fn run_session(
                 conn.close(ERR_AUTH_FAILED.into(), b"auth_denied");
                 drain_endpoint_on_close(Some(endpoint)).await;
                 *shared.current_conn.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                if code == "cancelled" || shared.stop.load(Ordering::Acquire) {
+                if shared.stop.load(Ordering::Acquire) {
+                    set_closed(&shared);
+                    return;
+                }
+                if token_rejected.load(Ordering::Acquire)
+                    || (watch_token_rejection && code != "cancelled")
+                {
+                    // The host started a new challenge/consent flow (or refused outright):
+                    // the reconnect token is no longer valid. Stay disconnected and require a
+                    // fresh user-initiated connection.
+                    set_disconnected_needs_consent(&shared);
+                    return;
+                }
+                if code == "cancelled" {
                     set_closed(&shared);
                     return;
                 }
@@ -813,7 +914,7 @@ async fn run_session(
         }
 
         // ---- Stream ----
-        let end = run_stream(&conn, &shared, &mut cmd_rx, spec.force_sw).await;
+        let end = run_stream(&conn, &shared, &mut cmd_rx, spec.force_sw, &reconnect_attempt).await;
 
         // Cleanup for this connection.
         shared.release_all_now();
@@ -850,22 +951,22 @@ async fn run_session(
             set_closed(&shared);
             return;
         }
-        if !fatal_close && ever_connected && reconnect_attempt < RECONNECT_BACKOFF_SECS.len() {
-            let delay_secs = RECONNECT_BACKOFF_SECS[reconnect_attempt];
-            reconnect_attempt += 1;
-            set_status(&shared, |st| {
-                st.phase = MsPhase::Reconnecting;
-                st.error_code = None;
-                st.error_message = None;
-            });
-            if sleep_cancel(delay_secs, &shared, &mut cmd_rx).await {
+        if !fatal_close && ever_connected && reconnect_allowed(&spec, &active_reconnect_token) {
+            if schedule_reconnect(&shared, &reconnect_attempt, &backoff_ms, &mut cmd_rx).await {
                 continue 'session;
             }
-            set_closed(&shared);
+            set_failed(
+                &shared,
+                "host_unreachable",
+                "MistStream 重連失敗次數已達上限".to_string(),
+                None,
+                "host_unreachable",
+            );
             return;
         }
         if ever_connected && shared.status.lock().unwrap_or_else(|e| e.into_inner()).error_code.is_none() {
-            // Normal remote-side close after a successful session → "disconnected".
+            // Normal remote-side close after a successful session (or a password-less session
+            // without a reconnect token, which must not reopen a consent prompt automatically).
             set_closed(&shared);
         } else if shared.status.lock().unwrap_or_else(|e| e.into_inner()).phase != MsPhase::Failed {
             set_failed(&shared, "host_unreachable", "MistStream 連線已中斷".into(), None, "disconnected");
@@ -1049,6 +1150,7 @@ fn decode_and_store(
     frames_total: &mut u64,
     ctrl_tx: &mpsc::Sender<[u8; EV]>,
     shared: &Arc<MsShared>,
+    reconnect_attempt: &AtomicUsize,
 ) {
     if buf.len() < HDR {
         return;
@@ -1086,6 +1188,9 @@ fn decode_and_store(
                 }
             }
             shared.frame_notify.notify_waiters();
+            // Same as the windowed viewer: only a decoded picture proves the reconnect
+            // recovered, so the consecutive-attempt counter resets here (not on auth success).
+            reconnect_attempt.store(0, Ordering::Release);
             true
         }
         DecodedPacket::Pending => false,
@@ -1179,6 +1284,7 @@ async fn run_stream(
     shared: &Arc<MsShared>,
     cmd_rx: &mut Option<mpsc::UnboundedReceiver<ViewerStdinCmd>>,
     force_sw: bool,
+    reconnect_attempt: &Arc<AtomicUsize>,
 ) -> StreamEnd {
     let clock_task = viewer_session::spawn_clock_sync(conn.clone(), shared.host_offset_us.clone());
 
@@ -1331,6 +1437,7 @@ async fn run_stream(
                         &mut frames_total,
                         &ctrl_tx,
                         shared,
+                        reconnect_attempt,
                     );
                 }
             }
@@ -1344,6 +1451,7 @@ async fn run_stream(
                         &mut frames_total,
                         &ctrl_tx,
                         shared,
+                        reconnect_attempt,
                     ),
                     _ => continue,
                 }

@@ -19,12 +19,22 @@ enum HostEvent {
         interactive: bool,
         has_password: bool,
     },
+    /// Reconnect-host only: records whether the request carried a reconnect token.
+    TokenAuth {
+        interactive: bool,
+        has_token: bool,
+        has_password: bool,
+    },
     ConsentPending,
     Approved {
         view_only: bool,
     },
     Denied(&'static str),
     ConsentCancelled,
+    /// Reconnect-host only: an invalid reconnect token was answered with a Challenge first.
+    TokenChallenge,
+    /// Reconnect-host only: the client cancelled right after the token-rejected Challenge.
+    ChallengeCancelled,
     Input {
         kind: u8,
         a: i32,
@@ -40,6 +50,8 @@ enum HostCtl {
     Deny,
     SendFrame(u8, u8, u8),
     Close,
+    /// Close the connection with a non-fatal application code (simulates an unexpected drop).
+    AbruptClose(u32),
 }
 
 struct FakeHost {
@@ -379,6 +391,11 @@ async fn serve_session(
                     }
                     Some(HostCtl::Close) | None => {
                         let _ = conn.close(ERR_NORMAL_CLOSE.into(), b"host_close");
+                        let _ = ev_tx.send(HostEvent::ConnectionClosed);
+                        break;
+                    }
+                    Some(HostCtl::AbruptClose(code)) => {
+                        conn.close(quinn::VarInt::from_u32(code), b"simulated_drop");
                         let _ = ev_tx.send(HostEvent::ConnectionClosed);
                         break;
                     }
@@ -1145,5 +1162,631 @@ fn ms_unreachable_direct_host_maps_to_host_unreachable() {
         assert_eq!(status, 502, "body={body}");
         assert_eq!(body["error_code"], "host_unreachable");
     });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ============================================================================
+// Reconnect fake host (multi-connection, token rotation, offline blackhole)
+// ============================================================================
+
+use mist_stream::headless_viewer::{MsConnectSpec, MsHeadlessSession, MsPhase};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::sync::oneshot;
+
+struct ReconnectShared {
+    expected_password: &'static str,
+    consent_timeout_secs: u32,
+    tokens: Mutex<HashMap<String, bool>>,
+    next_token: AtomicUsize,
+    consent_requests: Arc<AtomicUsize>,
+    connections: Arc<AtomicUsize>,
+    events: mpsc::UnboundedSender<HostEvent>,
+    current_ctl: Mutex<Option<mpsc::UnboundedSender<HostCtl>>>,
+    current_conn: Mutex<Option<quinn::Connection>>,
+}
+
+impl ReconnectShared {
+    fn issue_token(&self, view_only: bool) -> String {
+        let n = self.next_token.fetch_add(1, Ordering::SeqCst) + 1;
+        let tok = format!("tok-{n}");
+        self.tokens.lock().unwrap().insert(tok.clone(), view_only);
+        tok
+    }
+
+    fn ctl_send(&self, ctl: HostCtl) -> bool {
+        self.current_ctl
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|tx| tx.send(ctl).is_ok())
+    }
+}
+
+enum FakeDecision {
+    Approve(bool),
+    Deny,
+    Timeout,
+    Cancelled,
+}
+
+async fn wait_consent_decision(
+    conn: &quinn::Connection,
+    ctl_rx: &mut mpsc::UnboundedReceiver<HostCtl>,
+    msg_rx: &mut mpsc::Receiver<Result<AuthClientMsg>>,
+    timeout_secs: u32,
+) -> FakeDecision {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(u64::from(timeout_secs));
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => return FakeDecision::Timeout,
+            ctl = ctl_rx.recv() => match ctl {
+                Some(HostCtl::Approve { view_only }) => return FakeDecision::Approve(view_only),
+                Some(HostCtl::Deny) => return FakeDecision::Deny,
+                Some(_) => continue,
+                None => return FakeDecision::Cancelled,
+            },
+            msg = msg_rx.recv() => match msg {
+                Some(Ok(AuthClientMsg::SubmitPassword { .. })) => continue,
+                _ => return FakeDecision::Cancelled,
+            },
+            _ = conn.closed() => return FakeDecision::Cancelled,
+        }
+    }
+}
+
+async fn handle_reconnect_incoming(incoming: quinn::Incoming, st: Arc<ReconnectShared>) {
+    let Ok(conn) = incoming.await else { return };
+    st.connections.fetch_add(1, Ordering::SeqCst);
+    *st.current_conn.lock().unwrap() = Some(conn.clone());
+    let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+    *st.current_ctl.lock().unwrap() = Some(ctl_tx);
+    let Ok(Ok((mut send, mut recv))) =
+        tokio::time::timeout(Duration::from_secs(5), conn.accept_bi()).await
+    else {
+        return;
+    };
+    let mut tag = [0u8; 1];
+    if recv.read_exact(&mut tag).await.is_err() || tag[0] != BI_AUTH {
+        return;
+    }
+    let req: AuthRequest = match read_auth_msg(&mut recv).await {
+        Ok(r) => r,
+        Err(_) => return,
+    };
+    let has_password = req
+        .password
+        .as_deref()
+        .is_some_and(|p| !p.trim().is_empty());
+    let has_token = req
+        .reconnect_token
+        .as_deref()
+        .is_some_and(|t| !t.trim().is_empty());
+    let _ = st.events.send(HostEvent::AuthRequest {
+        interactive: req.interactive,
+        has_password,
+    });
+    let _ = st.events.send(HostEvent::TokenAuth {
+        interactive: req.interactive,
+        has_token,
+        has_password,
+    });
+
+    // 1. Valid reconnect token: seamless approval without any challenge/consent step.
+    if let Some(grant) = req
+        .reconnect_token
+        .as_deref()
+        .and_then(|t| st.tokens.lock().unwrap().remove(t))
+    {
+        let new_tok = st.issue_token(grant);
+        let _ = write_auth_msg(
+            &mut send,
+            &AuthEvent::Approved {
+                view_only: grant,
+                host_name: "FakeHost".into(),
+                reconnect_token: Some(new_tok),
+            },
+        )
+        .await;
+        let _ = send.finish();
+        let _ = st.events.send(HostEvent::Approved { view_only: grant });
+        serve_session(conn, grant, ctl_rx, st.events.clone()).await;
+        return;
+    }
+
+    // 2. Password path.
+    if let Some(pw) = req.password.as_deref().filter(|p| !p.trim().is_empty()) {
+        if pw == st.expected_password {
+            let tok = st.issue_token(false);
+            let _ = write_auth_msg(
+                &mut send,
+                &AuthEvent::Approved {
+                    view_only: false,
+                    host_name: "FakeHost".into(),
+                    reconnect_token: Some(tok),
+                },
+            )
+            .await;
+            let _ = send.finish();
+            let _ = st.events.send(HostEvent::Approved { view_only: false });
+            serve_session(conn, false, ctl_rx, st.events.clone()).await;
+        } else {
+            let _ = write_auth_msg(
+                &mut send,
+                &AuthEvent::Denied {
+                    code: "wrong_password".into(),
+                    message: "家門密碼錯誤".into(),
+                },
+            )
+            .await;
+            let _ = send.finish();
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            conn.close(ERR_AUTH_FAILED.into(), b"denied");
+            let _ = st.events.send(HostEvent::Denied("wrong_password"));
+        }
+        return;
+    }
+
+    // 3. No usable token/password: the host starts its interactive auth flow with Challenge.
+    let _ = write_auth_msg(
+        &mut send,
+        &AuthEvent::Challenge {
+            can_password: true,
+            can_consent: true,
+            host_locked: false,
+            timeout_secs: st.consent_timeout_secs,
+            host_name: "FakeHost".into(),
+        },
+    )
+    .await;
+    if has_token {
+        let _ = st.events.send(HostEvent::TokenChallenge);
+    }
+    let (mut msg_rx, _guard) = spawn_auth_msg_reader::<AuthClientMsg>(recv);
+    if has_token {
+        // A rejected-token reconnect must cancel as soon as the Challenge arrives. Give the
+        // Cancel a short window to arrive before counting this as a consent popup request.
+        let cancelled = tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(150)) => false,
+            msg = msg_rx.recv() => matches!(msg, Some(Ok(AuthClientMsg::Cancel)) | Some(Err(_)) | None),
+            _ = conn.closed() => true,
+        };
+        if cancelled {
+            let _ = st.events.send(HostEvent::ChallengeCancelled);
+            conn.close(ERR_NORMAL_CLOSE.into(), b"challenge_cancelled");
+            return;
+        }
+    }
+
+    // Consent popup flow.
+    st.consent_requests.fetch_add(1, Ordering::SeqCst);
+    let _ = write_auth_msg(
+        &mut send,
+        &AuthEvent::PendingConsent {
+            timeout_secs: st.consent_timeout_secs,
+        },
+    )
+    .await;
+    let _ = st.events.send(HostEvent::ConsentPending);
+    let decision = wait_consent_decision(
+        &conn,
+        &mut ctl_rx,
+        &mut msg_rx,
+        st.consent_timeout_secs,
+    )
+    .await;
+    match decision {
+        FakeDecision::Approve(view_only) => {
+            let tok = st.issue_token(view_only);
+            let _ = write_auth_msg(
+                &mut send,
+                &AuthEvent::Approved {
+                    view_only,
+                    host_name: "FakeHost".into(),
+                    reconnect_token: Some(tok),
+                },
+            )
+            .await;
+            let _ = send.finish();
+            let _ = st.events.send(HostEvent::Approved { view_only });
+            serve_session(conn, view_only, ctl_rx, st.events.clone()).await;
+        }
+        FakeDecision::Deny => {
+            let _ = write_auth_msg(
+                &mut send,
+                &AuthEvent::Denied {
+                    code: "user_denied".into(),
+                    message: "對方已拒絕您的連線請求".into(),
+                },
+            )
+            .await;
+            let _ = send.finish();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            conn.close(ERR_AUTH_FAILED.into(), b"denied");
+            let _ = st.events.send(HostEvent::Denied("user_denied"));
+        }
+        FakeDecision::Timeout => {
+            let _ = write_auth_msg(
+                &mut send,
+                &AuthEvent::Denied {
+                    code: "consent_timeout".into(),
+                    message: "等待對方同意逾時".into(),
+                },
+            )
+            .await;
+            let _ = send.finish();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            conn.close(ERR_AUTH_TIMEOUT.into(), b"timeout");
+            let _ = st.events.send(HostEvent::Denied("consent_timeout"));
+        }
+        FakeDecision::Cancelled => {
+            let _ = st.events.send(HostEvent::ConsentCancelled);
+            conn.close(ERR_NORMAL_CLOSE.into(), b"auth_cancelled");
+        }
+    }
+}
+
+fn spawn_reconnect_accept(
+    ep: quinn::Endpoint,
+    shared: Arc<ReconnectShared>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Some(incoming) = ep.accept().await {
+            let st = shared.clone();
+            tokio::spawn(async move {
+                handle_reconnect_incoming(incoming, st).await;
+            });
+        }
+    })
+}
+
+enum ReconnectCmd {
+    Offline(oneshot::Sender<()>),
+    Online(oneshot::Sender<bool>),
+}
+
+struct ReconnectHost {
+    addr: std::net::SocketAddr,
+    shared: Arc<ReconnectShared>,
+    cmd_tx: mpsc::UnboundedSender<ReconnectCmd>,
+    events: mpsc::UnboundedReceiver<HostEvent>,
+    _task: tokio::task::JoinHandle<()>,
+}
+
+impl ReconnectHost {
+    async fn start(expected_password: &'static str, consent_timeout_secs: u32) -> Self {
+        let ep = mist_stream::net::server_endpoint("127.0.0.1:0".parse().unwrap())
+            .expect("bind fake reconnect host");
+        let addr = ep.local_addr().unwrap();
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+        let shared = Arc::new(ReconnectShared {
+            expected_password,
+            consent_timeout_secs,
+            tokens: Mutex::new(HashMap::new()),
+            next_token: AtomicUsize::new(0),
+            consent_requests: Arc::new(AtomicUsize::new(0)),
+            connections: Arc::new(AtomicUsize::new(0)),
+            events: ev_tx,
+            current_ctl: Mutex::new(None),
+            current_conn: Mutex::new(None),
+        });
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<ReconnectCmd>();
+        let st_task = shared.clone();
+        let task = tokio::spawn(async move {
+            let mut ep_opt = Some(ep.clone());
+            let mut accept_task = Some(spawn_reconnect_accept(ep, st_task.clone()));
+            let mut blackhole: Option<std::net::UdpSocket> = None;
+            while let Some(cmd) = cmd_rx.recv().await {
+                match cmd {
+                    ReconnectCmd::Offline(ack) => {
+                        if let Some(t) = accept_task.take() {
+                            t.abort();
+                        }
+                        if let Some(conn) = st_task.current_conn.lock().unwrap().take() {
+                            conn.close(quinn::VarInt::from_u32(77), b"offline");
+                        }
+                        drop(ep_opt.take());
+                        // Let the aborted accept task drop its endpoint clone so the UDP port frees.
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        let mut bound = None;
+                        for _ in 0..120 {
+                            if let Ok(sock) = std::net::UdpSocket::bind(addr) {
+                                bound = Some(sock);
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        blackhole = bound;
+                        let _ = ack.send(());
+                    }
+                    ReconnectCmd::Online(ack) => {
+                        blackhole.take();
+                        let mut ok = false;
+                        for _ in 0..120 {
+                            match mist_stream::net::server_endpoint(addr) {
+                                Ok(new_ep) => {
+                                    let accept =
+                                        spawn_reconnect_accept(new_ep.clone(), st_task.clone());
+                                    ep_opt = Some(new_ep);
+                                    accept_task = Some(accept);
+                                    ok = true;
+                                    break;
+                                }
+                                Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                            }
+                        }
+                        let _ = ack.send(ok);
+                    }
+                }
+            }
+        });
+        Self {
+            addr,
+            shared,
+            cmd_tx,
+            events: ev_rx,
+            _task: task,
+        }
+    }
+
+    fn addr(&self) -> std::net::SocketAddr {
+        self.addr
+    }
+
+    fn ctl(&self, ctl: HostCtl) -> bool {
+        self.shared.ctl_send(ctl)
+    }
+
+    fn clear_tokens(&self) {
+        self.shared.tokens.lock().unwrap().clear();
+    }
+
+    fn consent_requests(&self) -> usize {
+        self.shared.consent_requests.load(Ordering::SeqCst)
+    }
+
+    fn connections(&self) -> usize {
+        self.shared.connections.load(Ordering::SeqCst)
+    }
+
+    async fn offline(&self) {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.cmd_tx.send(ReconnectCmd::Offline(tx));
+        let _ = rx.await;
+    }
+
+    async fn online(&self) -> bool {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.cmd_tx.send(ReconnectCmd::Online(tx));
+        rx.await.unwrap_or(false)
+    }
+
+    async fn next_event(&mut self, timeout_ms: u64) -> Option<HostEvent> {
+        tokio::time::timeout(Duration::from_millis(timeout_ms), self.events.recv())
+            .await
+            .ok()
+            .flatten()
+    }
+
+    async fn wait_for<F: Fn(&HostEvent) -> bool>(
+        &mut self,
+        pred: F,
+        timeout_ms: u64,
+    ) -> Option<HostEvent> {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return None;
+            }
+            match self.next_event(rem.as_millis() as u64).await {
+                Some(ev) if pred(&ev) => return Some(ev),
+                Some(_) => continue,
+                None => return None,
+            }
+        }
+    }
+}
+
+fn test_ms_spec(addr: std::net::SocketAddr, password: Option<&str>, backoff_ms: Vec<u64>, dial_timeout_ms: u64) -> MsConnectSpec {
+    MsConnectSpec {
+        device_id: None,
+        direct: Some(addr.to_string()),
+        relays: Vec::new(),
+        password: password.map(str::to_string),
+        client_name: Some("tester".into()),
+        force_sw: false,
+        reconnect_backoff_ms: Some(backoff_ms),
+        dial_timeout_ms: Some(dial_timeout_ms),
+    }
+}
+
+async fn wait_status<F: Fn(&mist_stream::headless_viewer::MsStatusSnapshot) -> bool>(
+    session: &Arc<MsHeadlessSession>,
+    pred: F,
+    timeout_ms: u64,
+) -> mist_stream::headless_viewer::MsStatusSnapshot {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        let st = session.status();
+        if pred(&st) {
+            return st;
+        }
+        if Instant::now() >= deadline {
+            panic!("status condition not reached; last={st:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[test]
+fn ms_no_password_reconnect_with_rejected_token_ends_disconnected_without_second_consent() {
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let mut host = ReconnectHost::start("secret123", 10).await;
+        let session = MsHeadlessSession::launch(test_ms_spec(host.addr(), None, vec![30; 5], 120));
+        assert!(host.wait_for(|e| matches!(e, HostEvent::ConsentPending), 3000).await.is_some());
+        assert!(host.ctl(HostCtl::Approve { view_only: false }));
+        let st = wait_status(&session, |s| s.phase == MsPhase::Connected && s.frame_seq > 0, 4000).await;
+        assert_eq!(st.auth_result.as_deref(), Some("consent_approved_full"));
+        assert_eq!(host.consent_requests(), 1);
+        assert_eq!(host.connections(), 1);
+
+        // Simulate token expiry / host restart: the host no longer accepts the token, then the
+        // connection drops unexpectedly (application close code 77 is non-fatal for reconnect).
+        host.clear_tokens();
+        assert!(host.ctl(HostCtl::AbruptClose(77)));
+
+        let st = wait_status(&session, |s| s.phase == MsPhase::Closed, 4000).await;
+        assert_eq!(st.state_str(), "disconnected");
+        assert!(
+            st.error_message.as_deref().unwrap_or("").contains("同意"),
+            "disconnect must explain that consent is required again: {:?}",
+            st.error_message
+        );
+        assert_eq!(st.auth_result.as_deref(), Some("reconnect_token_rejected"));
+        assert_eq!(st.error_code, None);
+
+        // Host-side history: the reconnect request used interactive=true + token only, got a
+        // Challenge (token rejected), and the client cancelled right there.
+        let mut saw_token_auth = false;
+        let mut saw_challenge = false;
+        let mut saw_cancelled = false;
+        while let Some(ev) = host.next_event(400).await {
+            match ev {
+                HostEvent::TokenAuth { interactive, has_token, has_password } if has_token => {
+                    assert!(interactive, "password-less token reconnect must be interactive (Challenge first)");
+                    assert!(!has_password);
+                    saw_token_auth = true;
+                }
+                HostEvent::TokenChallenge => saw_challenge = true,
+                HostEvent::ChallengeCancelled => saw_cancelled = true,
+                _ => {}
+            }
+        }
+        assert!(saw_token_auth && saw_challenge && saw_cancelled, "token_auth={saw_token_auth} challenge={saw_challenge} cancelled={saw_cancelled}");
+        assert_eq!(host.consent_requests(), 1, "rejected-token reconnect must not start a second consent request");
+        assert_eq!(host.connections(), 2, "exactly one reconnect attempt was made");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(host.connections(), 2, "no further reconnect attempts after token rejection");
+        assert_eq!(session.status().phase, MsPhase::Closed);
+    });
+}
+
+#[test]
+fn ms_reconnect_keeps_retrying_dial_failures_with_backoff_until_host_returns() {
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let mut host = ReconnectHost::start("secret123", 10).await;
+        let session = MsHeadlessSession::launch(test_ms_spec(host.addr(), None, vec![120, 70, 70, 70, 70], 100));
+        assert!(host.wait_for(|e| matches!(e, HostEvent::ConsentPending), 3000).await.is_some());
+        assert!(host.ctl(HostCtl::Approve { view_only: false }));
+        let _ = wait_status(&session, |s| s.phase == MsPhase::Connected && s.frame_seq > 0, 4000).await;
+
+        // Unexpected drop, then the host disappears (closed port answered by a black-hole socket),
+        // so the first reconnect dial attempts time out.
+        assert!(host.ctl(HostCtl::AbruptClose(77)));
+        host.offline().await;
+        // First retry: backoff 120 ms + dial timeout 100 ms; second retry: backoff 70 ms + dial.
+        // By ~340 ms at least the first dial attempt failed and another is pending/in flight.
+        tokio::time::sleep(Duration::from_millis(340)).await;
+        let mid = session.status();
+        assert_eq!(
+            mid.phase,
+            MsPhase::Reconnecting,
+            "session must keep backing off/retrying after a failed reconnect dial: {mid:?}"
+        );
+
+        assert!(host.online().await, "fake host must be able to listen again");
+        let st = wait_status(
+            &session,
+            |s| s.phase == MsPhase::Connected && s.frame_seq > 0,
+            5000,
+        )
+        .await;
+        assert_eq!(st.state_str(), "connected");
+        assert_eq!(st.auth_result.as_deref(), Some("reconnect_token"));
+        assert_eq!(st.error_code, None);
+        assert_eq!(host.consent_requests(), 1, "token reconnect must not ask for consent again");
+    });
+}
+
+#[test]
+fn ms_reconnect_attempt_counter_resets_only_after_a_decoded_frame() {
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let mut host = ReconnectHost::start("secret123", 10).await;
+        // Only two backoff slots: without resetting after a decoded frame, the third
+        // unexpected disconnect could not reconnect at all.
+        let session = MsHeadlessSession::launch(test_ms_spec(host.addr(), None, vec![15, 15], 300));
+        assert!(host.wait_for(|e| matches!(e, HostEvent::ConsentPending), 3000).await.is_some());
+        assert!(host.ctl(HostCtl::Approve { view_only: false }));
+        let st = wait_status(&session, |s| s.phase == MsPhase::Connected && s.frame_seq > 0, 4000).await;
+        let mut last_seq = st.frame_seq;
+
+        for cycle in 1..=4 {
+            assert!(host.ctl(HostCtl::AbruptClose(77)), "cycle {cycle}: host connection missing");
+            let deadline = Instant::now() + Duration::from_millis(5000);
+            let st = loop {
+                let cur = session.status();
+                if cur.phase == MsPhase::Connected && cur.frame_seq > last_seq {
+                    break cur;
+                }
+                if Instant::now() >= deadline {
+                    panic!("cycle {cycle}: no new decoded frame after reconnect; last={cur:?}");
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            assert!(st.frame_seq > last_seq);
+            assert_eq!(st.auth_result.as_deref(), Some("reconnect_token"), "cycle {cycle}");
+            assert_eq!(st.error_code, None, "cycle {cycle}");
+            last_seq = st.frame_seq;
+        }
+        assert_eq!(host.consent_requests(), 1, "reconnects must use the rotated token, never new consent");
+        assert!(host.connections() >= 5, "initial + 4 reconnect connections, got {}", host.connections());
+    });
+}
+
+#[test]
+fn ms_no_password_without_token_does_not_reconnect() {
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let (mut mgr, info, dir) = new_api(&rt);
+    let port = info.port;
+    let token = info.token.clone();
+    rt.block_on(async move {
+        let mut host = FakeHost::start("secret123", 10).await;
+        let (status, body) = api_call(
+            port,
+            token.clone(),
+            "POST",
+            "/v1/sessions",
+            Some(serde_json::json!({
+                "protocol": "ms",
+                "direct": host.addr.to_string(),
+                "wait": false
+            })),
+        )
+        .await;
+        assert_eq!(status, 200, "body={body}");
+        let sid = body["session_id"].as_str().unwrap().to_string();
+        assert_eq!(
+            host.next_event(2000).await,
+            Some(HostEvent::AuthRequest { interactive: true, has_password: false })
+        );
+        assert_eq!(host.next_event(2000).await, Some(HostEvent::ConsentPending));
+        host.ctl.send(HostCtl::Approve { view_only: false }).unwrap();
+        let _ = wait_state(port, token.clone(), &sid, "connected", 3000).await;
+
+        // This fake host issued no reconnect token; with no password there is nothing to
+        // reconnect with, so an unexpected drop must end as disconnected without retrying.
+        host.ctl.send(HostCtl::AbruptClose(77)).unwrap();
+        let st = wait_state(port, token.clone(), &sid, "disconnected", 3000).await;
+        assert_eq!(st["state"], "disconnected");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let (status, st) = api_call(port, token.clone(), "GET", &format!("/v1/sessions/{sid}"), None).await;
+        assert_eq!(status, 200);
+        assert_eq!(st["state"], "disconnected");
+    });
+    mgr.stop_server();
     let _ = std::fs::remove_dir_all(&dir);
 }

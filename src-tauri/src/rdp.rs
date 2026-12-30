@@ -1166,60 +1166,141 @@ pub enum SessionLifecycleEvent {
     },
 }
 
-/// Outcome of an RDP `TS_LOGON_ERRORS_INFO` (`ActiveStageOutput::LogonErrors`) notification.
+/// Outcome of an RDP `TS_LOGON_ERRORS_INFO` (`ActiveStageOutput::LogonErrors`) notification
+/// for an automation session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LogonErrorAction {
-    /// Waiting / informational notice, exposed through the session's `logon_notice` field.
-    Notice(&'static str),
+    /// Informational / waiting notice (or a warning that must not end the connection),
+    /// exposed through the session's `logon_notice` field while the session stays usable.
+    Notice(String),
     /// Clear any previously reported logon notice.
     Clear,
     /// The user signed in on the remote computer refused this logon.
     ConsentDenied(String),
-    /// Rejection that maps onto an existing automation error code.
+    /// Definite rejection (bad credentials, locked, disabled, no permission) that ends the
+    /// automation session with an existing automation error code.
     Failure(&'static str, String),
 }
 
+/// What the session loop should do with a logon notification. GUI connections always get
+/// `WarnOnly` so a manual RDP tab keeps the original behaviour (server-side prompts such as
+/// "change your expired password" or "another user is signed in" remain on screen).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LogonErrorDisposition {
+    WarnOnly,
+    Notice(String),
+    Clear,
+    ConsentDenied(String),
+    Failure(&'static str, String),
+}
+
+fn ntstatus_logon_action(status: u32) -> LogonErrorAction {
+    match status {
+        0xC000_0234 => LogonErrorAction::Failure(
+            "account_locked",
+            format!("帳號已被鎖定 (0x{status:08X})"),
+        ),
+        0xC000_006D | 0xC000_006A => LogonErrorAction::Failure(
+            "auth_failed",
+            format!("帳號或密碼錯誤 (0x{status:08X})"),
+        ),
+        0xC000_0072 => LogonErrorAction::Failure(
+            "auth_failed",
+            format!("帳號已被停用 (0x{status:08X})"),
+        ),
+        0xC000_015B | 0xC000_0022 => LogonErrorAction::Failure(
+            "no_remote_permission",
+            format!("帳號沒有遠端登入權限 (0x{status:08X})"),
+        ),
+        // Password expired / must be changed: the remote logon screen can still let the user
+        // change it, so keep the connection and only surface the notice.
+        0xC000_0224 => LogonErrorAction::Notice("password_change_required".to_string()),
+        0xC000_0071 => LogonErrorAction::Notice("password_expired".to_string()),
+        // Unknown NTSTATUS: keep the connection so the caller can look at the remote screen.
+        other => LogonErrorAction::Notice(format!("ntstatus_0x{other:08x}")),
+    }
+}
+
 /// Pure mapping from ironrdp-pdu logon error notifications onto automation session semantics.
-/// `DisconnectRefused` means the remote user answered "No" to the "another user is signed in"
-/// prompt; `SessionContinue`/options notifications mean the server is still waiting on a
-/// remote-side notice before the logon proceeds.
+/// `error_data` is taken into account: `LOGON_WARNING`, `LOGON_FAILED_UPDATE_PASSWORD` and
+/// `LOGON_FAILED_OTHER` are never treated as a fatal rejection.
 pub fn classify_logon_error(
     err: &ironrdp_pdu::rdp::session_info::LogonErrorsInfo,
 ) -> LogonErrorAction {
-    use ironrdp_pdu::rdp::session_info::LogonErrorNotificationType as T;
-    match err.error_type {
-        T::SessionContinue => LogonErrorAction::Notice("session_continue"),
-        T::SessionBusyOptions => LogonErrorAction::Notice("session_busy_options"),
-        T::BumpOptions => LogonErrorAction::Notice("bump_options"),
-        T::ReconnectOptions => LogonErrorAction::Notice("reconnect_options"),
+    use ironrdp_pdu::rdp::session_info::{
+        LogonErrorNotificationData as D, LogonErrorNotificationDataErrorCode as C,
+        LogonErrorNotificationType as T,
+    };
+
+    let by_type = match err.error_type {
+        T::SessionContinue => LogonErrorAction::Notice("session_continue".to_string()),
+        T::SessionBusyOptions => LogonErrorAction::Notice("session_busy_options".to_string()),
+        T::BumpOptions => LogonErrorAction::Notice("bump_options".to_string()),
+        T::ReconnectOptions => LogonErrorAction::Notice("reconnect_options".to_string()),
         T::SessionTerminate => LogonErrorAction::Clear,
         T::DisconnectRefused => LogonErrorAction::ConsentDenied(
             "遠端使用者拒絕了這次登入請求".to_string(),
         ),
-        T::NoPermission | T::AccessDenied => LogonErrorAction::Failure(
+        T::NoPermission => LogonErrorAction::Failure(
             "no_remote_permission",
             "遠端主機拒絕此帳號登入".to_string(),
         ),
-        T::NtStatus(status) => match status {
-            0xC000_0234 => LogonErrorAction::Failure(
-                "account_locked",
-                format!("帳號已被鎖定 (0x{status:08X})"),
-            ),
-            0xC000_015B => LogonErrorAction::Failure(
-                "no_remote_permission",
-                format!("帳號沒有遠端登入權限 (0x{status:08X})"),
-            ),
-            0xC000_006D | 0xC000_006A | 0xC000_0072 | 0xC000_0071 | 0xC000_0224 => {
-                LogonErrorAction::Failure(
-                    "auth_failed",
-                    format!("帳號或密碼錯誤 (0x{status:08X})"),
-                )
+        T::AccessDenied => LogonErrorAction::Failure(
+            "no_remote_permission",
+            "遠端主機拒絕此帳號登入".to_string(),
+        ),
+        T::NtStatus(status) => ntstatus_logon_action(status),
+    };
+
+    if let D::ErrorCode(code) = &err.error_data {
+        match *code {
+            // Warning-class data never ends the transfer, whatever the type says.
+            C::Warning => return LogonErrorAction::Notice("logon_warning".to_string()),
+            C::FailedUpdatePassword => {
+                return LogonErrorAction::Notice("password_change_required".to_string());
             }
-            _ => LogonErrorAction::Failure(
-                "rdp_error",
-                format!("遠端登入失敗 (0x{status:08X})"),
-            ),
-        },
+            C::FailedOther => return LogonErrorAction::Notice("logon_failed_other".to_string()),
+            C::FailedBadPassword => {
+                // An explicit bad-password category: only an otherwise-unknown NTSTATUS or
+                // AccessDenied becomes auth_failed; definite failures and waiting notices stay.
+                match (&err.error_type, &by_type) {
+                    (T::AccessDenied, _) => {
+                        return LogonErrorAction::Failure(
+                            "auth_failed",
+                            "帳號或密碼錯誤 (LOGON_FAILED_BAD_PASSWORD)".to_string(),
+                        );
+                    }
+                    (T::NtStatus(_), LogonErrorAction::Notice(t))
+                        if t.starts_with("ntstatus_") =>
+                    {
+                        return LogonErrorAction::Failure(
+                            "auth_failed",
+                            format!("帳號或密碼錯誤 ({t})"),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    by_type
+}
+
+/// Apply the connection-mode policy: manual GUI RDP connections keep the historical
+/// warn-and-stay-connected behaviour; only automation sessions turn notifications into
+/// notices/errors.
+pub fn logon_error_disposition(
+    err: &ironrdp_pdu::rdp::session_info::LogonErrorsInfo,
+    automation: bool,
+) -> LogonErrorDisposition {
+    if !automation {
+        return LogonErrorDisposition::WarnOnly;
+    }
+    match classify_logon_error(err) {
+        LogonErrorAction::Notice(t) => LogonErrorDisposition::Notice(t),
+        LogonErrorAction::Clear => LogonErrorDisposition::Clear,
+        LogonErrorAction::ConsentDenied(m) => LogonErrorDisposition::ConsentDenied(m),
+        LogonErrorAction::Failure(c, m) => LogonErrorDisposition::Failure(c, m),
     }
 }
 
@@ -3416,26 +3497,32 @@ async fn run_session(
                             }
                         }
                         ActiveStageOutput::LogonErrors(err_info) => {
-                            match classify_logon_error(&err_info) {
-                                LogonErrorAction::Notice(token) => {
-                                    info!(session_id = %sid, notice = token, ?err_info, "Server logon notice");
+                            match logon_error_disposition(&err_info, params.automation) {
+                                LogonErrorDisposition::WarnOnly => {
+                                    // Manual GUI RDP sessions keep the original behaviour: just
+                                    // log the PDU and keep the connection so the server-driven
+                                    // logon UI (retry password, change password, prompts) stays.
+                                    warn!(session_id = %sid, ?err_info, "Server sent LogonErrors notification");
+                                }
+                                LogonErrorDisposition::Notice(notice) => {
+                                    info!(session_id = %sid, notice = %notice, ?err_info, "Server logon notice");
                                     if let Some(ref obs) = params.observer {
                                         obs(SessionLifecycleEvent::LogonNotice {
-                                            notice: Some(token.to_string()),
+                                            notice: Some(notice),
                                         });
                                     }
                                 }
-                                LogonErrorAction::Clear => {
+                                LogonErrorDisposition::Clear => {
                                     info!(session_id = %sid, ?err_info, "Server logon notice cleared");
                                     if let Some(ref obs) = params.observer {
                                         obs(SessionLifecycleEvent::LogonNotice { notice: None });
                                     }
                                 }
-                                LogonErrorAction::ConsentDenied(msg) => {
+                                LogonErrorDisposition::ConsentDenied(msg) => {
                                     warn!(session_id = %sid, ?err_info, "Remote user refused logon (DisconnectRefused)");
                                     return Err(anyhow!("[LOGON_CONSENT_DENIED] {msg}"));
                                 }
-                                LogonErrorAction::Failure(code, msg) => {
+                                LogonErrorDisposition::Failure(code, msg) => {
                                     warn!(session_id = %sid, code, ?err_info, "Server logon error notification");
                                     return Err(anyhow!("[{code}] {msg}"));
                                 }
