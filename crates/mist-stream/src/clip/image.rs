@@ -166,6 +166,12 @@ pub fn dib_to_png(dib: &[u8]) -> Result<Vec<u8>> {
     encode_rgba_png(w as u32, h as u32, &rgba)
 }
 
+/// Decode the first usable DIB from a fallback-ordered candidate list.
+/// A present-but-unsupported CF_DIBV5 must not prevent trying a valid CF_DIB fallback.
+pub fn dib_candidates_to_png(candidates: &[Vec<u8>]) -> Option<Vec<u8>> {
+    candidates.iter().find_map(|dib| dib_to_png(dib).ok())
+}
+
 /// Encode raw RGBA8 pixels into PNG bytes.
 pub fn encode_rgba_png(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
@@ -331,5 +337,34 @@ mod tests {
         let mut bad = vec![0u8; 40];
         bad[0..4].copy_from_slice(&40u32.to_le_bytes());
         assert!(dib_to_png(&bad).is_err());
+    }
+
+    #[test]
+    fn unsupported_dibv5_falls_back_to_valid_cf_dib() {
+        // Mimic a CF_DIBV5 whose compression (BI_JPEG=4) we cannot decode.
+        let mut unsupported_v5 = vec![0u8; 124];
+        unsupported_v5[0..4].copy_from_slice(&124u32.to_le_bytes());
+        unsupported_v5[4..8].copy_from_slice(&1i32.to_le_bytes());
+        unsupported_v5[8..12].copy_from_slice(&1i32.to_le_bytes());
+        unsupported_v5[12..14].copy_from_slice(&1u16.to_le_bytes());
+        unsupported_v5[14..16].copy_from_slice(&32u16.to_le_bytes());
+        unsupported_v5[16..20].copy_from_slice(&4u32.to_le_bytes());
+        assert!(dib_to_png(&unsupported_v5).is_err());
+
+        // Valid 1x1 32-bit BI_RGB CF_DIB: bottom-up BGRA pink #FF66CC.
+        let mut valid_dib = vec![0u8; 44];
+        valid_dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+        valid_dib[4..8].copy_from_slice(&1i32.to_le_bytes());
+        valid_dib[8..12].copy_from_slice(&1i32.to_le_bytes());
+        valid_dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        valid_dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+        valid_dib[40..44].copy_from_slice(&[0xCC, 0x66, 0xFF, 0xFF]);
+
+        let png = dib_candidates_to_png(&[unsupported_v5.clone(), valid_dib])
+            .expect("valid CF_DIB fallback must be used");
+        let (w, h, rgba) = decode_png_rgba(&png).unwrap();
+        assert_eq!((w, h), (1, 1));
+        assert_eq!(rgba, vec![0xFF, 0x66, 0xCC, 0xFF]);
+        assert!(dib_candidates_to_png(&[unsupported_v5]).is_none());
     }
 }

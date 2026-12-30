@@ -48,11 +48,22 @@ fn active_viewers() -> &'static Mutex<HashMap<String, Arc<ActiveViewerProc>>> {
     ACTIVE_VIEWERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Whether `pid` is one of the embedded MistStream viewer children launched by this GUI.
+/// Its clipboard writes are remote-origin data and must not be re-sent through an RDP tab.
+pub(crate) fn is_active_viewer_pid(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let g = active_viewers().lock().unwrap_or_else(|e| e.into_inner());
+    g.values().any(|p| p.pid == pid)
+}
+
 struct EmbedLayoutState {
     active_session_id: Option<String>,
     top_inset_css: f64,
     suppressed: bool,
     last_sent: HashMap<String, EmbedBounds>,
+    last_focused: Option<bool>,
 }
 
 impl Default for EmbedLayoutState {
@@ -62,6 +73,7 @@ impl Default for EmbedLayoutState {
             top_inset_css: 40.0,
             suppressed: false,
             last_sent: HashMap::new(),
+            last_focused: None,
         }
     }
 }
@@ -123,7 +135,7 @@ pub(crate) fn compute_embed_bounds(
 }
 
 #[cfg(windows)]
-fn read_window_geometry(window: &tauri::Window) -> Option<(i32, i32, u32, u32, f64, bool, bool, bool, bool)> {
+fn read_window_geometry(window: &tauri::Window) -> Option<(i32, i32, u32, u32, f64, bool, bool, bool, bool, bool)> {
     let pos = window.inner_position().ok()?;
     let size = window.inner_size().ok()?;
     let scale = window.scale_factor().unwrap_or(1.0);
@@ -131,13 +143,14 @@ fn read_window_geometry(window: &tauri::Window) -> Option<(i32, i32, u32, u32, f
     let minimized = window.is_minimized().unwrap_or(false);
     let maximized = window.is_maximized().unwrap_or(false);
     let fullscreen = window.is_fullscreen().unwrap_or(false);
-    Some((pos.x, pos.y, size.width, size.height, scale, visible, minimized, maximized, fullscreen))
+    let focused = window.is_focused().unwrap_or(false);
+    Some((pos.x, pos.y, size.width, size.height, scale, visible, minimized, maximized, fullscreen, focused))
 }
 
 #[cfg(windows)]
 fn read_webview_window_geometry(
     window: &tauri::WebviewWindow,
-) -> Option<(isize, i32, i32, u32, u32, f64, bool, bool, bool, bool)> {
+) -> Option<(isize, i32, i32, u32, u32, f64, bool, bool, bool, bool, bool)> {
     let hwnd = window.hwnd().ok()?.0 as isize;
     let pos = window.inner_position().ok()?;
     let size = window.inner_size().ok()?;
@@ -146,12 +159,13 @@ fn read_webview_window_geometry(
     let minimized = window.is_minimized().unwrap_or(false);
     let maximized = window.is_maximized().unwrap_or(false);
     let fullscreen = window.is_fullscreen().unwrap_or(false);
-    Some((hwnd, pos.x, pos.y, size.width, size.height, scale, visible, minimized, maximized, fullscreen))
+    let focused = window.is_focused().unwrap_or(false);
+    Some((hwnd, pos.x, pos.y, size.width, size.height, scale, visible, minimized, maximized, fullscreen, focused))
 }
 
 #[cfg(windows)]
 fn sync_embedded_viewers_with_geometry(
-    geom: (i32, i32, u32, u32, f64, bool, bool, bool, bool),
+    geom: (i32, i32, u32, u32, f64, bool, bool, bool, bool, bool),
 ) {
     let embedded_ids: Vec<String> = {
         let g = active_viewers().lock().unwrap_or_else(|e| e.into_inner());
@@ -164,10 +178,11 @@ fn sync_embedded_viewers_with_geometry(
         return;
     }
 
-    let (win_x, win_y, win_w, win_h, scale, is_vis, is_min, is_max, is_fs) = geom;
+    let (win_x, win_y, win_w, win_h, scale, is_vis, is_min, is_max, is_fs, focused) = geom;
     let updates: Vec<(String, EmbedBounds)> = {
         let mut lay = embed_layout().lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
+        let focus_changed = lay.last_focused != Some(focused);
         for sid in embedded_ids {
             let active_ok = !lay.suppressed && lay.active_session_id.as_deref() == Some(sid.as_str());
             let bounds = compute_embed_bounds(
@@ -183,11 +198,14 @@ fn sync_embedded_viewers_with_geometry(
                 is_fs,
                 active_ok,
             );
-            if lay.last_sent.get(&sid) != Some(&bounds) {
+            // Focus changes do not alter bounds, but the native viewer must re-evaluate its
+            // clipboard gate. Re-sending identical bounds forces that WM_APP_EMBED_SYNC pass.
+            if focus_changed || lay.last_sent.get(&sid) != Some(&bounds) {
                 lay.last_sent.insert(sid.clone(), bounds);
                 out.push((sid, bounds));
             }
         }
+        lay.last_focused = Some(focused);
         out
     };
 
@@ -208,8 +226,8 @@ pub fn sync_embedded_viewers_for_window(window: &tauri::Window) {
 pub fn sync_embedded_viewers_for_app(app: &AppHandle) {
     #[cfg(windows)]
     if let Some(win) = app.get_webview_window("main") {
-        if let Some((_, x, y, w, h, s, vis, min, max, fs)) = read_webview_window_geometry(&win) {
-            sync_embedded_viewers_with_geometry((x, y, w, h, s, vis, min, max, fs));
+        if let Some((_, x, y, w, h, s, vis, min, max, fs, focused)) = read_webview_window_geometry(&win) {
+            sync_embedded_viewers_with_geometry((x, y, w, h, s, vis, min, max, fs, focused));
         }
     }
     #[cfg(not(windows))]
@@ -1114,7 +1132,7 @@ pub async fn mist_connect(
     #[cfg(windows)]
     let (embed_owner_hwnd, embed_bounds, is_embedded) = {
         if let Some(win) = app.get_webview_window("main") {
-            if let Some((hwnd, x, y, w, h, scale, vis, min, max, fs)) =
+            if let Some((hwnd, x, y, w, h, scale, vis, min, max, fs, _focused)) =
                 read_webview_window_geometry(&win)
             {
                 let mut lay = embed_layout().lock().unwrap_or_else(|e| e.into_inner());

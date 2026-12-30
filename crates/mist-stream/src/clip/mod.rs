@@ -56,6 +56,11 @@ mod sys {
     }
 
     pub fn read_local() -> Option<LocalSnap> {
+        // Remote-origin clipboard writes from the other MistRDP protocol (or another
+        // MistStream peer) must never be echoed back out as if the user copied them.
+        if win_ole::clipboard_owned_by_rdp_client() || win_ole::has_remote_origin_marker() {
+            return None;
+        }
         if let Some(paths) = win_ole::get_hdrop_paths() {
             return Some(LocalSnap::Files(paths));
         }
@@ -219,6 +224,44 @@ fn gate_sender_tick(
     }
 }
 
+/// Returns the sequence that a completed read may commit. A clipboard snapshot may only advance
+/// `last_seq` when the read succeeded and the sequence stayed the same for the entire blocking
+/// read. Advancing it after a failed read or a mid-read copy permanently hides that update from
+/// the sender (the next tick sees the same sequence and skips it).
+fn sender_commit_seq(
+    observed_seq: Option<u32>,
+    after_seq: Option<u32>,
+    snapshot_available: bool,
+) -> Option<Option<u32>> {
+    (snapshot_available && observed_seq == after_seq).then_some(after_seq)
+}
+
+/// Retry a remote clipboard write a few times: `OpenClipboard` is a machine-wide lock and a
+/// short contention window must not silently drop an image/text update.
+///
+/// `allowed` is re-evaluated immediately before every actual write attempt, including after a
+/// backoff or a wait for a blocking worker. Once focus/tab/View-Only/disconnect invalidates the
+/// receiver, no further attempt may overwrite the local clipboard.
+fn apply_with_retry<T>(
+    value: &T,
+    mut allowed: impl FnMut() -> bool,
+    mut apply: impl FnMut(&T) -> bool,
+) -> bool {
+    const ATTEMPTS: usize = 4;
+    for attempt in 0..ATTEMPTS {
+        if !allowed() {
+            return false;
+        }
+        if apply(value) {
+            return true;
+        }
+        if attempt + 1 < ATTEMPTS {
+            std::thread::sleep(Duration::from_millis(40 * (attempt as u64 + 1)));
+        }
+    }
+    false
+}
+
 impl Clip {
     pub fn new() -> Self {
         Self::with_paused_flag(Arc::new(AtomicBool::new(false)))
@@ -372,7 +415,8 @@ impl Clip {
                     }
                     SenderGate::Poll => {}
                 }
-                if let Some(cur_seq) = sys::seq() {
+                let observed_seq = sys::seq();
+                if let Some(cur_seq) = observed_seq {
                     let unchanged = {
                         let st = clip.state.lock().unwrap();
                         st.last_seq == Some(cur_seq)
@@ -385,11 +429,16 @@ impl Clip {
                 if clip.is_paused() {
                     continue;
                 }
-                let new_seq = sys::seq();
+                let after_seq = sys::seq();
+                // A failed/refused read (including a remote-origin marker) is not a completed
+                // update, and a sequence that changed during the read may describe different
+                // bytes. In both cases keep last_seq pending so a later tick retries it.
+                let Some(new_seq) =
+                    sender_commit_seq(observed_seq, after_seq, snap.is_some())
+                else {
+                    continue;
+                };
                 let Some(snap) = snap else {
-                    if new_seq.is_some() {
-                        clip.state.lock().unwrap().last_seq = new_seq;
-                    }
                     continue;
                 };
 
@@ -483,12 +532,24 @@ impl Clip {
                     KIND_TEXT => {
                         if let Ok(t) = String::from_utf8(p) {
                             let d = digest(KIND_TEXT, t.as_bytes());
-                            clip.state.lock().unwrap().last_digest = d;
-                            let ok = tokio::task::spawn_blocking(move || sys::set_text(&t))
-                                .await
-                                .unwrap_or(false);
+                            let clip_for_write = clip.clone();
+                            let conn_for_write = conn.clone();
+                            let ok = tokio::task::spawn_blocking(move || {
+                                apply_with_retry(
+                                    &t,
+                                    || {
+                                        !clip_for_write.is_paused()
+                                            && conn_for_write.close_reason().is_none()
+                                    },
+                                    |t| sys::set_text(t),
+                                )
+                            })
+                            .await
+                            .unwrap_or(false);
                             if ok {
-                                clip.state.lock().unwrap().last_seq = sys::seq();
+                                let mut st = clip.state.lock().unwrap();
+                                st.last_digest = d;
+                                st.last_seq = sys::seq();
                             }
                             eprintln!("[clip] received text {len} bytes, applied={ok}");
                         }
@@ -496,24 +557,48 @@ impl Clip {
                     KIND_RICH_TEXT => {
                         if let Ok(bundle) = decode_rich_text(&p) {
                             let d = digest(KIND_RICH_TEXT, &p);
-                            clip.state.lock().unwrap().last_digest = d;
-                            let ok = tokio::task::spawn_blocking(move || sys::set_rich_text(&bundle))
-                                .await
-                                .unwrap_or(false);
+                            let clip_for_write = clip.clone();
+                            let conn_for_write = conn.clone();
+                            let ok = tokio::task::spawn_blocking(move || {
+                                apply_with_retry(
+                                    &bundle,
+                                    || {
+                                        !clip_for_write.is_paused()
+                                            && conn_for_write.close_reason().is_none()
+                                    },
+                                    |b| sys::set_rich_text(b),
+                                )
+                            })
+                            .await
+                            .unwrap_or(false);
                             if ok {
-                                clip.state.lock().unwrap().last_seq = sys::seq();
+                                let mut st = clip.state.lock().unwrap();
+                                st.last_digest = d;
+                                st.last_seq = sys::seq();
                             }
                             eprintln!("[clip] received rich text {len} bytes, applied={ok}");
                         }
                     }
                     KIND_IMAGE_PNG => {
                         let d = digest(KIND_IMAGE_PNG, &p);
-                        clip.state.lock().unwrap().last_digest = d;
-                        let ok = tokio::task::spawn_blocking(move || sys::set_image_png(&p))
-                            .await
-                            .unwrap_or(false);
+                        let clip_for_write = clip.clone();
+                        let conn_for_write = conn.clone();
+                        let ok = tokio::task::spawn_blocking(move || {
+                            apply_with_retry(
+                                &p,
+                                || {
+                                    !clip_for_write.is_paused()
+                                        && conn_for_write.close_reason().is_none()
+                                },
+                                |p| sys::set_image_png(p),
+                            )
+                        })
+                        .await
+                        .unwrap_or(false);
                         if ok {
-                            clip.state.lock().unwrap().last_seq = sys::seq();
+                            let mut st = clip.state.lock().unwrap();
+                            st.last_digest = d;
+                            st.last_seq = sys::seq();
                         }
                         eprintln!("[clip] received image PNG {len} bytes, applied={ok}");
                     }
@@ -532,7 +617,8 @@ impl Clip {
                                 let conn = conn.clone();
                                 let rt = rt.clone();
                                 let applied = tokio::task::spawn_blocking(move || {
-                                    !receiver.is_paused()
+                                    conn.close_reason().is_none()
+                                        && !receiver.is_paused()
                                         && receiver.apply_remote_file_offer(offer, conn, rt)
                                 })
                                 .await
@@ -665,6 +751,87 @@ mod clip_pause_tests {
         );
         assert_eq!(gate, SenderGate::Poll);
         assert_eq!(last_seq, Some(20), "copies after leaving View-Only are delivered");
+    }
+
+    #[test]
+    fn failed_or_racing_clipboard_read_never_swallows_the_pending_sequence() {
+        // OpenClipboard temporarily failed while sequence 11 was current: snapshot is None.
+        // No sequence is returned, so last_seq stays at 10 and 11 is retried once the lock frees.
+        assert_eq!(sender_commit_seq(Some(11), Some(11), false), None);
+
+        // Clipboard changed from 11 to 12 during the blocking read: the bytes read may be the
+        // old contents, so this attempt must not commit either sequence.
+        assert_eq!(sender_commit_seq(Some(11), Some(12), true), None);
+
+        // Next tick reads a stable snapshot for sequence 12 and only then advances last_seq.
+        assert_eq!(sender_commit_seq(Some(12), Some(12), true), Some(Some(12)));
+
+        // Platforms without a sequence number (macOS) keep digest-based deduplication.
+        assert_eq!(sender_commit_seq(None, None, true), Some(None));
+    }
+
+    #[test]
+    fn transient_remote_write_failure_is_retried_before_giving_up() {
+        let mut attempts = 0;
+        let ok = apply_with_retry(
+            &[1u8, 2, 3],
+            || true,
+            |payload| {
+                attempts += 1;
+                payload == &[1, 2, 3] && attempts >= 3
+            },
+        );
+        assert!(ok);
+        assert_eq!(attempts, 3);
+
+        let mut failed_attempts = 0;
+        let failed = apply_with_retry(
+            &7u32,
+            || true,
+            |_| {
+                failed_attempts += 1;
+                false
+            },
+        );
+        assert!(!failed);
+        assert_eq!(failed_attempts, 4);
+    }
+
+    #[test]
+    fn tab_switch_during_retry_stops_further_clipboard_writes() {
+        use std::cell::Cell;
+
+        // First write fails temporarily (clipboard busy). While backing off, the viewer loses
+        // focus / switches to another tab, so every later attempt must stop before writing.
+        let allowed = Cell::new(true);
+        let mut actual_writes = 0;
+        let ok = apply_with_retry(
+            b"remote image",
+            || allowed.get(),
+            |payload| {
+                actual_writes += 1;
+                assert_eq!(payload, b"remote image");
+                // The write failed and the receiver became inactive before the next retry.
+                allowed.set(false);
+                false
+            },
+        );
+        assert!(!ok);
+        assert_eq!(actual_writes, 1, "no retry may touch the clipboard after the tab switch");
+
+        // Already unfocused/View-Only/disconnected before the worker starts: zero writes.
+        let blocked = Cell::new(false);
+        let mut blocked_writes = 0;
+        let ok = apply_with_retry(
+            &7u32,
+            || blocked.get(),
+            |_| {
+                blocked_writes += 1;
+                true
+            },
+        );
+        assert!(!ok);
+        assert_eq!(blocked_writes, 0);
     }
 
     #[tokio::test]

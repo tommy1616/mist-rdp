@@ -528,6 +528,53 @@ fn position_local_ime_near_click(hwnd: HWND) {
     }
 }
 
+/// Clipboard is allowed only for a connected viewer that is both active/visible and owns
+/// (or is owned by) the current foreground window group. Keeping this as a pure gate makes
+/// background/unfocused isolation testable without touching a real clipboard.
+fn viewer_clipboard_allowed(connected: bool, visible: bool, foreground_ok: bool) -> bool {
+    connected && visible && foreground_ok
+}
+
+/// True when the foreground window is the viewer itself, its embed owner, or another
+/// window of this viewer process (for example its floating HUD).
+fn foreground_allows_viewer_clipboard(hwnd: HWND, embed_owner: Option<HWND>) -> bool {
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.0.is_null() {
+        return false;
+    }
+    if fg == hwnd || embed_owner == Some(fg) {
+        return true;
+    }
+    let mut fg_pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+    }
+    fg_pid != 0 && fg_pid == unsafe { windows::Win32::System::Threading::GetCurrentProcessId() }
+}
+
+/// Re-evaluate the live focus/visibility gate without borrowing UI state across Win32 calls.
+fn refresh_viewer_clip_gate() {
+    let Some((connected, hwnd, embed_owner, embed_visible, clip_active)) =
+        with_ui_ctx(|ctx| {
+            (
+                ctx.connected,
+                ctx.hwnd,
+                ctx.embed_owner,
+                ctx.embed_visible_applied,
+                ctx.shared.clip_active.clone(),
+            )
+        })
+    else {
+        return;
+    };
+    let visible = embed_owner.is_none() || embed_visible;
+    let foreground_ok = foreground_allows_viewer_clipboard(hwnd, embed_owner);
+    clip_active.store(
+        viewer_clipboard_allowed(connected, visible, foreground_ok),
+        Ordering::Release,
+    );
+}
+
 /// Applies the latest embedded tab viewport bounds/visibility to `hwnd`.
 /// Strictly drops `UI_CTX` borrow BEFORE invoking Win32 window-positioning APIs.
 /// Returns `true` when the embedded window is currently visible after applying.
@@ -551,14 +598,17 @@ fn apply_embed_window_state(force_activate: bool) -> bool {
             EmbedWinAction::ShowAt { .. } => ctx.embed_visible_applied = true,
             EmbedWinAction::Noop => {}
         }
-        ctx.shared.clip_active.store(ctx.connected && ctx.embed_visible_applied, Ordering::Release);
         Some((ctx.hwnd, owner, action, was_visible, ctx.embed_visible_applied))
     })
     .flatten();
 
     let Some((hwnd, owner, action, was_visible, now_visible)) = plan else {
+        refresh_viewer_clip_gate();
         return false;
     };
+    // Focus and visibility both matter: embedded viewers used to stay clip-active while the
+    // main MistRDP window was in the background.
+    refresh_viewer_clip_gate();
 
     match action {
         EmbedWinAction::Noop => {}
@@ -1266,9 +1316,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_APP_CONNECTED => {
             let (is_embedded, reveal) = with_ui_ctx_mut(|ctx| {
                 ctx.connected = true;
-                if ctx.embed_owner.is_none() {
-                    ctx.shared.clip_active.store(true, Ordering::Release);
-                }
                 let should_reveal = ctx.reveal_on_connect;
                 ctx.reveal_on_connect = false;
                 (ctx.embed_owner.is_some(), should_reveal)
@@ -1283,6 +1330,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         let _ = SetForegroundWindow(hwnd);
                     }
                 }
+                // A standalone/background viewer is clip-active only while it is actually
+                // foreground. Connecting used to force this true for every non-embedded viewer.
+                refresh_viewer_clip_gate();
                 true
             };
             refresh_window_title_and_hud();
@@ -1585,12 +1635,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
         }
+        WM_ACTIVATE | WM_ACTIVATEAPP => {
+            // Focus changes within the viewer process (HUD clicks) keep the foreground PID;
+            // switching to another app deactivates the clipboard gate immediately.
+            refresh_viewer_clip_gate();
+            LRESULT(0)
+        }
         WM_SETFOCUS => {
-            with_ui_ctx_mut(|ctx| {
-                if ctx.embed_owner.is_none() {
-                    ctx.shared.clip_active.store(ctx.connected, Ordering::Release);
-                }
-            });
+            refresh_viewer_clip_gate();
             LRESULT(0)
         }
         WM_CAPTURECHANGED | WM_CANCELMODE => {
@@ -1605,6 +1657,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     let _ = ctx.shared.out_tx.send(OutEvent::ReliableBatch(pkts));
                 }
             });
+            refresh_viewer_clip_gate();
             unsafe { let _ = ReleaseCapture(); }
             LRESULT(0)
         }
@@ -3045,5 +3098,21 @@ mod tests {
         // Fullscreen stays fullscreen while tab stays visible, exits fullscreen & hides when suppressed
         assert_eq!(decide_embed_action(true, true, true, vis, false), (EmbedWinAction::Noop, true));
         assert_eq!(decide_embed_action(true, true, true, hid, false), (EmbedWinAction::Hide, false));
+    }
+
+    #[test]
+    fn viewer_clipboard_requires_connection_visibility_and_foreground() {
+        // Connected + active tab + foreground is the only forwarding state.
+        assert!(viewer_clipboard_allowed(true, true, true));
+
+        // Standalone viewer loses foreground: no clipboard reads/writes while in background.
+        assert!(!viewer_clipboard_allowed(true, true, false));
+
+        // Embedded viewer stays connected but its tab was hidden, or the parent app lost focus.
+        assert!(!viewer_clipboard_allowed(true, false, true));
+        assert!(!viewer_clipboard_allowed(true, false, false));
+
+        // Offline viewer is never clipboard-active even if focus events race in.
+        assert!(!viewer_clipboard_allowed(false, true, true));
     }
 }
