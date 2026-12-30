@@ -1583,6 +1583,9 @@ fn main() {
             }
             WindowEvent::Focused(focused) => {
                 kb_hook_for_events.set_focused(*focused);
+                // RDP clipboard forwarding is foreground-only; focus return sends one resync
+                // below. Embedded MistStream viewers are re-synced immediately afterwards.
+                rdp_for_events.set_clipboard_foreground(*focused);
                 if !*focused {
                     if let Some(sid) = kb_hook_for_events.get_active_session() {
                         rdp_for_events.release_all_modifiers(&sid);

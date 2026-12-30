@@ -32,7 +32,7 @@ use windows::Win32::Security::{
     TOKEN_USER, TokenUser,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardOwner, GetClipboardSequenceNumber,
     IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
@@ -45,13 +45,13 @@ use windows::Win32::UI::Shell::{
     FILEGROUPDESCRIPTORW, HDROP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
-    TranslateMessage, WM_APP, WM_QUIT,
+    DispatchMessageW, GetClassNameW, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW,
+    PostThreadMessageW, TranslateMessage, WM_APP, WM_QUIT,
 };
 use windows::core::{PCWSTR, PWSTR, Ref, implement, w};
 
 use super::files::{FileFetcher, FileOffer, FileStreamReader, safe_join};
-use super::image::{dib_to_png, png_to_dib};
+use super::image::{dib_candidates_to_png, dib_to_png, png_to_dib};
 use super::rich::{RichTextBundle, unwrap_cf_html, wrap_cf_html};
 
 const CF_DIB: u32 = 8;
@@ -73,6 +73,46 @@ fn cf_rtf() -> u32 {
 
 fn cf_png() -> u32 {
     unsafe { RegisterClipboardFormatW(w!("PNG")) }
+}
+
+/// Private clipboard format stamped on clipboard data written from a remote peer.
+/// It lets the RDP side of MistRDP recognize a write from an embedded MistStream viewer
+/// (which is a separate child process) and avoid echoing it back to the RDP host.
+fn cf_remote_origin() -> u32 {
+    unsafe { RegisterClipboardFormatW(w!("MistRDP.RemoteClipboard")) }
+}
+
+fn mark_remote_origin() {
+    let fmt = cf_remote_origin();
+    if fmt != 0 {
+        if let Ok(g) = alloc_hglobal(&[1u8]) {
+            let _ = unsafe { SetClipboardData(fmt, Some(HANDLE(g.0))) };
+        }
+    }
+}
+
+pub fn has_remote_origin_marker() -> bool {
+    let fmt = cf_remote_origin();
+    fmt != 0 && unsafe { IsClipboardFormatAvailable(fmt).is_ok() }
+}
+
+/// True when the Windows clipboard is owned by MistRDP's Windows RDP CLIPRDR window.
+/// The RDP client writes remote data through that hidden window, so a MistStream viewer
+/// must treat the clipboard as remote-origin and not bounce it back to its own host.
+pub fn clipboard_owned_by_rdp_client() -> bool {
+    unsafe {
+        let Ok(owner) = GetClipboardOwner() else {
+            return false;
+        };
+        if owner.0.is_null() {
+            return false;
+        }
+        let mut class_name = [0u16; 64];
+        let len = GetClassNameW(owner, &mut class_name);
+        len > 0
+            && String::from_utf16_lossy(&class_name[..len as usize])
+                == "IronRDPClipboardMonitor"
+    }
 }
 
 fn cf_file_descriptor_w() -> u16 {
@@ -173,6 +213,7 @@ pub fn set_text(t: &str) -> bool {
             let _ = GlobalUnlock(g);
             let _ = EmptyClipboard();
             SetClipboardData(CF_UNICODETEXT, Some(HANDLE(g.0))).ok()?;
+            mark_remote_origin();
             Some(())
         })()
         .is_some()
@@ -208,11 +249,20 @@ pub fn get_image_png() -> Option<Vec<u8>> {
                 }
             }
         }
-        let dib = GetClipboardData(CF_DIBV5)
-            .ok()
-            .and_then(copy_hglobal_bytes)
-            .or_else(|| GetClipboardData(CF_DIB).ok().and_then(copy_hglobal_bytes));
-        dib.and_then(|d| dib_to_png(&d).ok())
+        // Keep both DIB fallbacks even when CF_DIBV5 exists: a present-but-unsupported V5
+        // payload (e.g. BI_JPEG/BI_ALPHABITFIELDS) must not mask a valid CF_DIB copy.
+        let mut candidates = Vec::new();
+        if let Ok(h) = GetClipboardData(CF_DIBV5) {
+            if let Some(bytes) = copy_hglobal_bytes(h) {
+                candidates.push(bytes);
+            }
+        }
+        if let Ok(h) = GetClipboardData(CF_DIB) {
+            if let Some(bytes) = copy_hglobal_bytes(h) {
+                candidates.push(bytes);
+            }
+        }
+        dib_candidates_to_png(&candidates)
     };
     unsafe {
         let _ = CloseClipboard();
@@ -251,6 +301,7 @@ pub fn set_image_png(png_bytes: &[u8]) -> bool {
             let g_dib = alloc_hglobal(&dib)?;
             let _ = EmptyClipboard();
             SetClipboardData(CF_DIB, Some(HANDLE(g_dib.0)))?;
+            mark_remote_origin();
             if png_fmt != 0 {
                 if let Ok(g_png) = alloc_hglobal(png_bytes) {
                     let _ = SetClipboardData(png_fmt, Some(HANDLE(g_png.0)));
@@ -396,6 +447,7 @@ pub fn set_rich_text(b: &RichTextBundle) -> bool {
             std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
             let _ = GlobalUnlock(g_txt);
             SetClipboardData(CF_UNICODETEXT, Some(HANDLE(g_txt.0)))?;
+            mark_remote_origin();
 
             if let Some(html) = b.html.as_deref() {
                 if html_fmt != 0 {

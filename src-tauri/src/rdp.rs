@@ -262,19 +262,23 @@ struct WinClipGate {
     /// Last Windows `GetClipboardSequenceNumber()` forwarded to this session so switching back
     /// from another tab or unfocused state can detect missed local updates (e.g. screenshots).
     last_forwarded_seq: AtomicU32,
+    /// Whether the main MistRDP window is currently in the foreground. Clipboard forwarding is
+    /// foreground-only; updates made while unfocused are picked up by SyncClipboard on return.
+    foreground: Arc<AtomicBool>,
     session_gen: u64,
     active_gen: Arc<AtomicU64>,
 }
 
 #[cfg(windows)]
 impl WinClipGate {
-    fn new(session_gen: u64, active_gen: Arc<AtomicU64>) -> Self {
+    fn new(session_gen: u64, active_gen: Arc<AtomicU64>, foreground: Arc<AtomicBool>) -> Self {
         Self {
             ready: AtomicBool::new(false),
             monitor_ready: AtomicBool::new(false),
             sent_since_monitor_ready: AtomicBool::new(false),
             monitor_ready_seq: AtomicU64::new(0),
             last_forwarded_seq: AtomicU32::new(0),
+            foreground,
             session_gen,
             active_gen,
         }
@@ -295,20 +299,20 @@ impl WinClipGate {
         }
     }
 
-    fn should_forward_clipboard_update(&self, owner_is_self_process: bool) -> bool {
+    fn should_forward_clipboard_update(&self, owner_is_mist_origin: bool) -> bool {
         if !(self.ready.load(Ordering::Acquire) || self.monitor_ready.load(Ordering::Acquire)) {
             return false;
         }
-        if owner_is_self_process {
+        if owner_is_mist_origin || !self.foreground.load(Ordering::Acquire) {
             return false;
         }
         self.is_active()
     }
 
-    fn should_resync_clipboard(&self, cur_seq: u32, owner_is_self_process: bool) -> bool {
+    fn should_resync_clipboard(&self, cur_seq: u32, owner_is_mist_origin: bool) -> bool {
         cur_seq != 0
             && cur_seq != self.last_forwarded_seq.load(Ordering::Acquire)
-            && self.should_forward_clipboard_update(owner_is_self_process)
+            && self.should_forward_clipboard_update(owner_is_mist_origin)
     }
 
     fn is_active(&self) -> bool {
@@ -322,19 +326,93 @@ fn current_clipboard_seq() -> u32 {
 }
 
 #[cfg(windows)]
+fn clipboard_origin_is_mist(
+    owner_pid: u32,
+    current_pid: u32,
+    known_viewer_pid: bool,
+    same_exe_name: bool,
+    has_remote_marker: bool,
+) -> bool {
+    has_remote_marker
+        || (owner_pid != 0
+            && (owner_pid == current_pid || known_viewer_pid || same_exe_name))
+}
+
+#[cfg(windows)]
+fn clipboard_has_remote_origin_marker() -> bool {
+    use windows_sys::Win32::System::DataExchange::{
+        IsClipboardFormatAvailable, RegisterClipboardFormatW,
+    };
+    let mut name: Vec<u16> = "MistRDP.RemoteClipboard".encode_utf16().collect();
+    name.push(0);
+    unsafe {
+        let fmt = RegisterClipboardFormatW(name.as_ptr());
+        fmt != 0 && IsClipboardFormatAvailable(fmt) != 0
+    }
+}
+
+#[cfg(windows)]
+fn process_exe_file_name(pid: u32) -> Option<String> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return None;
+        }
+        let mut buf = vec![0u16; 32_768];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(process, 0, buf.as_mut_ptr(), &mut len);
+        CloseHandle(process);
+        if ok == 0 || len == 0 {
+            return None;
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        Path::new(&path)
+            .file_name()
+            .map(|name| name.to_string_lossy().to_ascii_lowercase())
+    }
+}
+
+/// True when the clipboard was written by this MistRDP protocol family: the RDP process
+/// itself, an embedded MistStream viewer child, another instance of the same executable,
+/// or a MistStream remote write carrying the private origin marker. Those writes must not
+/// be bounced into another RDP session as if the user copied locally.
+#[cfg(windows)]
 fn is_clipboard_owned_by_current_process() -> bool {
     use windows_sys::Win32::System::DataExchange::GetClipboardOwner;
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 
+    let has_remote_marker = clipboard_has_remote_origin_marker();
     unsafe {
         let owner = GetClipboardOwner();
-        if owner.is_null() {
-            return false;
-        }
         let mut owner_pid: u32 = 0;
-        GetWindowThreadProcessId(owner, &mut owner_pid);
-        owner_pid != 0 && owner_pid == GetCurrentProcessId()
+        if !owner.is_null() {
+            GetWindowThreadProcessId(owner, &mut owner_pid);
+        }
+        let current_pid = GetCurrentProcessId();
+        let known_viewer_pid = crate::mist_bridge::is_active_viewer_pid(owner_pid);
+        let same_exe_name = owner_pid != 0
+            && owner_pid != current_pid
+            && process_exe_file_name(owner_pid).is_some_and(|owner_name| {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()))
+                    .is_some_and(|current_name| owner_name == current_name)
+            });
+        clipboard_origin_is_mist(
+            owner_pid,
+            current_pid,
+            known_viewer_pid,
+            same_exe_name,
+            has_remote_marker,
+        )
     }
 }
 
@@ -1421,6 +1499,7 @@ pub struct RdpManager {
     sessions: Arc<Mutex<HashMap<String, SessionHandle>>>,
     selected_tab: Arc<Mutex<Option<String>>>,
     active_clip_gen: Arc<AtomicU64>,
+    clipboard_foreground: Arc<AtomicBool>,
     hub: StreamHub,
     rt: TokioHandle,
 }
@@ -1769,6 +1848,7 @@ impl RdpManager {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             selected_tab: Arc::new(Mutex::new(None)),
             active_clip_gen: Arc::new(AtomicU64::new(0)),
+            clipboard_foreground: Arc::new(AtomicBool::new(true)),
             hub,
             rt,
         };
@@ -1836,6 +1916,12 @@ impl RdpManager {
         *selected = session_id.map(str::to_owned);
     }
 
+    /// Main window focus gate for RDP clipboard forwarding/resync. Losing focus must stop
+    /// background host->remote transfers; regaining it triggers `sync_clipboard` from main.rs.
+    pub fn set_clipboard_foreground(&self, focused: bool) {
+        self.clipboard_foreground.store(focused, Ordering::Release);
+    }
+
     /// Re-sync local clipboard to the active session if OS clipboard changed while unfocused/inactive.
     #[cfg(windows)]
     pub fn sync_clipboard(&self, session_id: &str) {
@@ -1884,6 +1970,7 @@ impl RdpManager {
         let hub = self.hub.clone();
         let sessions = self.sessions.clone();
         let active_clip_gen = self.active_clip_gen.clone();
+        let clipboard_foreground = self.clipboard_foreground.clone();
 
         self.rt.spawn(async move {
             let mut rx = rx;
@@ -1895,6 +1982,7 @@ impl RdpManager {
                 first_params,
                 generation,
                 active_clip_gen.clone(),
+                clipboard_foreground.clone(),
                 tx.clone(),
                 &mut rx,
                 hub.clone(),
@@ -1918,6 +2006,7 @@ impl RdpManager {
                     retry_params,
                     generation,
                     active_clip_gen.clone(),
+                    clipboard_foreground.clone(),
                     tx.clone(),
                     &mut rx,
                     hub.clone(),
@@ -2534,6 +2623,7 @@ async fn run_session(
     mut params: ConnectParams,
     session_gen: u64,
     active_clip_gen: Arc<AtomicU64>,
+    clipboard_foreground: Arc<AtomicBool>,
     input_tx: mpsc::UnboundedSender<SessionInput>,
     input_rx: &mut mpsc::UnboundedReceiver<SessionInput>,
     hub: StreamHub,
@@ -2543,7 +2633,7 @@ async fn run_session(
     enable_egfx: bool,
 ) -> Result<()> {
     #[cfg(not(windows))]
-    let _ = (session_gen, &active_clip_gen);
+    let _ = (session_gen, &active_clip_gen, &clipboard_foreground);
     let sid = params.session_id.clone();
     let host_raw = params.host.trim();
     let host = host_raw
@@ -2710,7 +2800,11 @@ async fn run_session(
         };
         #[cfg(windows)]
         {
-            let gate = Arc::new(WinClipGate::new(session_gen, active_clip_gen.clone()));
+            let gate = Arc::new(WinClipGate::new(
+                session_gen,
+                active_clip_gen.clone(),
+                clipboard_foreground.clone(),
+            ));
             match spawn_win_clipboard(proxy, gate.clone()) {
                 Ok((backend, guard, hwnd_raw)) => {
                     connector.attach_static_channel(ironrdp_cliprdr::Cliprdr::new(backend));
@@ -4263,8 +4357,9 @@ mod tests {
     #[test]
     fn win_clip_gate_blocks_until_ready_and_blocks_self_and_inactive_tabs() {
         let active = Arc::new(AtomicU64::new(1));
-        let tab1 = WinClipGate::new(1, active.clone());
-        let tab2 = WinClipGate::new(2, active.clone());
+        let foreground = Arc::new(AtomicBool::new(true));
+        let tab1 = WinClipGate::new(1, active.clone(), foreground.clone());
+        let tab2 = WinClipGate::new(2, active.clone(), foreground.clone());
 
         // 1) Before CLIPRDR MonitorReady + FormatListResponse::Ok, NEVER forward WM_CLIPBOARDUPDATE
         assert!(!tab1.should_forward_clipboard_update(false));
@@ -4309,14 +4404,28 @@ mod tests {
         let seq2 = tab2.note_monitor_ready();
         assert_eq!(seq2, 2);
 
-        // 7) Resync detects clipboard updates that happened while inactive/unfocused
+        // 7) Focus loss blocks all forwarding; updates while unfocused are detected by resync
+        //    only after focus returns.
         tab2.record_forwarded_seq(10);
+        foreground.store(false, Ordering::Release);
+        assert!(!tab2.should_forward_clipboard_update(false));
+        assert!(!tab2.should_resync_clipboard(11, false));
+        foreground.store(true, Ordering::Release);
         assert!(!tab2.should_resync_clipboard(10, false));
         assert!(tab2.should_resync_clipboard(11, false));
         assert!(!tab2.should_resync_clipboard(11, true));
         assert!(!tab1.should_resync_clipboard(11, false));
 
-        // 8) CLIPRDR temporary directory must be an absolute path <= 259 UTF-16 code units
+        // 8) A remote-origin write from another MistRDP process (child viewer / marker) is
+        //    suppressed even when the owner PID differs from the RDP GUI process.
+        assert!(clipboard_origin_is_mist(100, 200, true, false, false));
+        assert!(clipboard_origin_is_mist(100, 200, false, true, false));
+        assert!(clipboard_origin_is_mist(0, 200, false, false, true));
+        assert!(clipboard_origin_is_mist(200, 200, false, false, false));
+        assert!(!clipboard_origin_is_mist(300, 200, false, false, false));
+        assert!(!clipboard_origin_is_mist(0, 200, false, false, false));
+
+        // 9) CLIPRDR temporary directory must be an absolute path <= 259 UTF-16 code units
         let tmp = default_cliprdr_temp_dir();
         assert!(std::path::Path::new(&tmp).is_absolute(), "temp dir must be absolute: {tmp}");
         assert!(tmp.encode_utf16().count() <= 259);
@@ -4470,7 +4579,8 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let proxy = SessionClipboardProxy { tx };
         let active = Arc::new(AtomicU64::new(42));
-        let gate = Arc::new(WinClipGate::new(42, active));
+        let foreground = Arc::new(AtomicBool::new(true));
+        let gate = Arc::new(WinClipGate::new(42, active, foreground));
         let gate_for_thread = gate.clone();
 
         let join = std::thread::spawn(move || {
