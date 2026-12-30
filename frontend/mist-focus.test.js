@@ -63,7 +63,8 @@ test('focus hand-back runs only after geometry is quiet and calls the active MS 
   assert.equal(pending(), 1);
   advance(200);
   runTimer();
-  assert.deepEqual(calls, [{ name: 'mist_focus_active_viewer', args: { sessionId: 'ms' } }]);
+  // Args are created inside the vm realm, so compare by value rather than by prototype.
+  assert.equal(JSON.stringify(calls), JSON.stringify([{ name: 'mist_focus_active_viewer', args: { sessionId: 'ms' } }]));
 });
 
 test('a titlebar/tab/HUD click around the focus event suppresses MS focus hand-back', () => {
