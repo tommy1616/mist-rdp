@@ -48,7 +48,7 @@ Please share your Windows build, GPU and driver version, and whether MistVDD and
 | Home (dual-pane & dual-protocol list) | Shared relay list & latency |
 |---|---|
 | <img src="docs/screenshots/hosts-en.png" alt="Home"> | <img src="docs/screenshots/mist-relay-en.png" alt="Shared relay list"> |
-| **Settings (General / Network / Device lists)** | **App lock** |
+| **Settings (5-category sidebar & themes)** | **App lock** |
 | <img src="docs/screenshots/settings-en.png" alt="Settings"> | <img src="docs/screenshots/lock-zh-TW.png" alt="App lock"> |
 | **Traditional Chinese UI (Home)** | **Traditional Chinese UI (Settings)** |
 | <img src="docs/screenshots/hosts-zh-TW.png" alt="Traditional Chinese home"> | <img src="docs/screenshots/settings-zh-TW.png" alt="Traditional Chinese settings"> |
@@ -142,10 +142,12 @@ When you switch tabs or the window loses focus, MistRDP releases `Ctrl / Alt / S
 - **Clipboard with foreground & tab isolation**: native OLE and MistStream transfer text, images, and files on Windows; macOS syncs text, PNG ↔ `CF_DIB` images, and files. Sync is restricted to the active tab while the window is in the foreground to prevent unintended background transfers.
 - **Remote audio**: pure Rust `RDPSND` and `AUDIO_PLAYBACK_DVC` (PCM / ADPCM / G.711 via `cpal`), configurable per host.
 - **Local folder sharing (RDPDR)**: Desktop, Downloads and Documents presets or a custom path, mounted as a remote drive.
-- **Streamlined 3-tab Settings**:
-  - **General**: interface language (Traditional Chinese / English), in-app GitHub Releases updater with SHA-256 verification, and App master password / idle auto-lock.
-  - **Network**: default RDP quick-connect port and resolution, plus shared relay list management.
-  - **Device lists**: per-vault OS keychain toggle, vault master password change (local and WebDAV), macOS Command-to-Ctrl mapping, self-signed TLS toggle, vault export/import, and WebDAV vault management & connection testing.
+- **5-category Settings sidebar**:
+  - **General & Startup**: interface language (Traditional Chinese / English), appearance theme (System / Light / Dark), launch at login, and system tray behavior.
+  - **Connection & Relays**: default RDP quick-connect port and resolution, self-signed TLS toggle, macOS Command-to-Ctrl mapping, and shared relay list management.
+  - **Vaults & Sync**: per-vault OS keychain toggle, vault master password change (local and WebDAV), vault export/import, and WebDAV vault management & connection testing.
+  - **Security & Lock**: App master password, idle auto-lock, Touch ID unlock (macOS), and Lock now.
+  - **Advanced & Updates**: in-app GitHub Releases updater with SHA-256 verification, startup update check toggle, and local automation API settings.
 - **Multiple vaults & master password changes**:
   - Client-side Argon2id + AES-256-GCM encryption, atomic writes, and up to 5 rolling local backups; optional OS keychain storage (Windows Credential Manager / macOS Keychain); per-host choice to remember password or ask on connect.
   - Change the master password of local or WebDAV vaults in place; when a remote vault's password changes, other devices prompt for the new password on sync and merge any pending local edits.

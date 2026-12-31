@@ -48,7 +48,7 @@
 | 首頁（雙欄與雙協定清單） | 共用中繼清單與延遲測速 |
 |---|---|
 | <img src="docs/screenshots/hosts-zh-TW.png" alt="首頁"> | <img src="docs/screenshots/mist-relay-zh-TW.png" alt="共用中繼清單"> |
-| **設定（一般／網路／主機清單）** | **App 鎖定** |
+| **設定（五分類側欄與外觀主題）** | **App 鎖定** |
 | <img src="docs/screenshots/settings-zh-TW.png" alt="設定"> | <img src="docs/screenshots/lock-zh-TW.png" alt="App 鎖定"> |
 | **English UI（主頁）** | **English UI（設定）** |
 | <img src="docs/screenshots/hosts-en.png" alt="English home"> | <img src="docs/screenshots/settings-en.png" alt="English settings"> |
@@ -142,10 +142,12 @@ MistRDP 有兩種快捷鍵模式，可在遠端連線中按標題列右側的按
 - **剪貼簿與隔離保護**：Windows 原生 OLE 與 MistStream 支援文字、圖片與檔案雙向傳輸；macOS 支援文字、PNG ↔ `CF_DIB` 圖片與檔案雙向同步。僅在選中分頁且視窗位於前景時同步，避免背景分頁或切換到其他程式時誤傳剪貼簿內容。
 - **遠端聲音**：純 Rust 實作 `RDPSND` 與 `AUDIO_PLAYBACK_DVC`（PCM／ADPCM／G.711，使用 `cpal`），可依主機個別開關。
 - **本機資料夾共享（RDPDR）**：桌面、下載、文件快速選項，或自訂本機路徑，掛成遠端磁碟機。
-- **三頁籤設定介面**：
-  - **一般**：介面語言（繁體中文／English）、GitHub Releases 應用內檢查與 SHA-256 驗證自動更新、App 主密碼與閒置鎖定。
-  - **網路**：RDP 快速連線預設連接埠與解析度、共用中繼清單管理。
-  - **主機清單**：本機與各 WebDAV 保管庫設定、系統鑰匙圈記憶密碼、修改保管庫主密碼、macOS Command 對應 Ctrl、自簽 TLS 開關、保管庫匯出／匯入與 WebDAV 連線測試。
+- **五分類側欄設定介面**：
+  - **一般與啟動**：介面語言（繁體中文／English）、外觀主題（跟隨系統／淺色／暗黑）、開機自動啟動與系統匣常駐。
+  - **連線與中繼**：RDP 快速連線預設連接埠與解析度、自簽 TLS 開關、macOS Command 對應 Ctrl、共用中繼清單管理。
+  - **保管庫與同步**：本機與各 WebDAV 保管庫設定、系統鑰匙圈記憶密碼、修改保管庫主密碼、保管庫匯出／匯入與 WebDAV 連線測試。
+  - **安全與鎖定**：App 主密碼、閒置自動鎖定、Touch ID 指紋解鎖（macOS）與立即鎖定。
+  - **進階與更新**：GitHub Releases 應用內檢查與 SHA-256 驗證自動更新、啟動自動檢查開關與本機自動化介面設定。
 - **多保管庫與主密碼變更**：
   - Argon2id + AES-256-GCM 用戶端加密、原子寫入、最多 5 份本機滾動備份；可選存系統鑰匙圈（Windows 認證管理員／macOS 鑰匙圈）；每台主機可選擇儲存密碼或連線時詢問。
   - 支援直接修改本機或 WebDAV 保管庫主密碼；遠端保管庫改密碼後，其他裝置同步時會提示輸入新密碼並自動合併未同步的本機變更。
