@@ -9,11 +9,12 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::io::AsyncReadExt;
 
 use crate::net::BI_FILE_FETCH;
 
@@ -24,6 +25,84 @@ pub const FETCH_STATUS_ERR: u8 = 2;
 const MAX_OFFERS_KEPT: usize = 4;
 const MAX_OFFER_ENTRIES: usize = 65_536;
 const CHUNK_SIZE: usize = 64 * 1024;
+
+/// File paths read from the local clipboard, bound to the identity allowed to touch them.
+///
+/// An ordinary interactive process owns its clipboard files through its own token. The Windows
+/// SYSTEM service only receives files from the interactive user's session, so every directory
+/// listing and file open for that offer must run as that captured user, never as SYSTEM.
+#[derive(Clone)]
+pub struct ClipboardFiles {
+    pub paths: Vec<PathBuf>,
+    pub(crate) origin: FileOrigin,
+}
+
+impl std::fmt::Debug for ClipboardFiles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClipboardFiles").field("paths", &self.paths).finish_non_exhaustive()
+    }
+}
+
+#[cfg(windows)]
+#[derive(Clone)]
+pub enum FileOrigin {
+    /// Clipboard of the ordinary (non-SYSTEM) process itself.
+    CurrentUser,
+    /// SYSTEM service: files were read by the active interactive user this token belongs to.
+    InteractiveUser(Arc<super::win_ole::ClipboardUser>),
+}
+
+#[cfg(not(windows))]
+#[derive(Clone, Copy)]
+pub enum FileOrigin {
+    CurrentUser,
+}
+
+impl ClipboardFiles {
+    /// Files read from the clipboard by the current ordinary user process.
+    pub fn current_user(paths: Vec<PathBuf>) -> Self {
+        Self { paths, origin: FileOrigin::CurrentUser }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn interactive_user(paths: Vec<PathBuf>, user: Arc<super::win_ole::ClipboardUser>) -> Self {
+        Self { paths, origin: FileOrigin::InteractiveUser(user) }
+    }
+}
+
+/// SYSTEM must never enumerate or open clipboard files with its own token, and an interactive
+/// user token is only meaningful inside the SYSTEM service that captured it.
+#[cfg(windows)]
+fn ensure_file_origin_matches_process(origin: &FileOrigin, running_as_system: bool) -> Result<()> {
+    match origin {
+        FileOrigin::CurrentUser if running_as_system => {
+            bail!("refusing clipboard file access with the SYSTEM token");
+        }
+        FileOrigin::InteractiveUser(_) if !running_as_system => {
+            bail!("interactive-user clipboard files are only valid in the SYSTEM service");
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Runs `f` synchronously with the clipboard owner's file access. On Windows SYSTEM this installs
+/// the captured interactive user's token for the duration of `f` only and reverts on return.
+fn with_file_origin<T>(origin: &FileOrigin, f: impl FnOnce() -> T) -> Result<T> {
+    #[cfg(windows)]
+    {
+        let running_as_system = super::win_ole::process_is_system().context("cannot confirm the file access identity")?;
+        ensure_file_origin_matches_process(origin, running_as_system)?;
+        match origin {
+            FileOrigin::CurrentUser => Ok(f()),
+            FileOrigin::InteractiveUser(user) => user.run(f),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = origin;
+        Ok(f())
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileEntry {
@@ -290,9 +369,32 @@ pub fn scan_paths(paths: &[PathBuf], offer_id: u64) -> Result<(FileOffer, Vec<Pa
     Ok((FileOffer { offer_id, entries }, local_paths))
 }
 
+struct OpenedLocalFile {
+    file: std::fs::File,
+    size: u64,
+}
+
+/// Opens an offered file synchronously with exactly the clipboard owner's file access. The
+/// returned handle carries only the access granted to that identity; reads never reopen the path.
+fn open_offered_file(origin: &FileOrigin, path: &Path, offset: u64) -> Result<OpenedLocalFile> {
+    with_file_origin(origin, || -> Result<OpenedLocalFile> {
+        let mut file = std::fs::File::open(path).with_context(|| format!("open offered file {}", path.display()))?;
+        let meta = file.metadata().with_context(|| format!("read metadata of {}", path.display()))?;
+        if !meta.is_file() {
+            bail!("offered path is not a regular file: {}", path.display());
+        }
+        let size = meta.len();
+        if offset > 0 {
+            file.seek(SeekFrom::Start(offset.min(size))).context("seek offered file")?;
+        }
+        Ok(OpenedLocalFile { file, size })
+    })?
+}
+
 struct StoredOffer {
     offer_id: u64,
     local_paths: Vec<PathBuf>,
+    origin: FileOrigin,
 }
 
 /// Host-side store of recently offered file lists, serving only explicitly copied paths on demand.
@@ -316,23 +418,26 @@ impl OfferStore {
         }
     }
 
-    pub fn register_paths(&self, paths: &[PathBuf]) -> Result<FileOffer> {
+    /// Enumerates the copied paths under the clipboard owner's own file access. If that access
+    /// cannot be established (SYSTEM without a current interactive user, locked, switched user),
+    /// no offer is stored and nothing is listed.
+    pub fn register_files(&self, files: ClipboardFiles) -> Result<FileOffer> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (offer, local_paths) = scan_paths(paths, id)?;
+        let ClipboardFiles { paths, origin } = files;
+        let (offer, local_paths) = with_file_origin(&origin, || scan_paths(&paths, id))??;
         let mut q = self.inner.lock().unwrap();
-        q.push_back(StoredOffer { offer_id: id, local_paths });
+        q.push_back(StoredOffer { offer_id: id, local_paths, origin });
         while q.len() > MAX_OFFERS_KEPT {
             q.pop_front();
         }
         Ok(offer)
     }
 
-    pub fn lookup(&self, offer_id: u64, file_index: u32) -> Option<PathBuf> {
+    pub fn lookup(&self, offer_id: u64, file_index: u32) -> Option<(PathBuf, FileOrigin)> {
         let q = self.inner.lock().unwrap();
         q.iter()
             .find(|o| o.offer_id == offer_id)
-            .and_then(|o| o.local_paths.get(file_index as usize))
-            .cloned()
+            .and_then(|o| o.local_paths.get(file_index as usize).map(|path| (path.clone(), o.origin.clone())))
     }
 
     pub fn fetch_count(&self) -> u64 {
@@ -357,7 +462,7 @@ impl OfferStore {
         let file_index = u32::from_le_bytes(req[8..12].try_into().unwrap());
         let offset = u64::from_le_bytes(req[12..20].try_into().unwrap());
 
-        let Some(path) = self.lookup(offer_id, file_index) else {
+        let Some((path, origin)) = self.lookup(offer_id, file_index) else {
             let mut hdr = [0u8; 9];
             hdr[0] = FETCH_STATUS_NOT_FOUND;
             let _ = send.write_all(&hdr).await;
@@ -365,35 +470,19 @@ impl OfferStore {
             return;
         };
 
-        let Ok(mut f) = tokio::fs::File::open(&path).await else {
+        // Open on a blocking worker: the SYSTEM service impersonates the interactive user for
+        // this whole synchronous open, and the guard reverts before the future is polled again.
+        // There is no fallback to opening the path with the service's own SYSTEM token.
+        let opened = tokio::task::spawn_blocking(move || open_offered_file(&origin, &path, offset)).await;
+        let Ok(Ok(opened)) = opened else {
             let mut hdr = [0u8; 9];
             hdr[0] = FETCH_STATUS_ERR;
             let _ = send.write_all(&hdr).await;
             let _ = send.finish();
             return;
         };
-        let Ok(meta) = f.metadata().await else {
-            let mut hdr = [0u8; 9];
-            hdr[0] = FETCH_STATUS_ERR;
-            let _ = send.write_all(&hdr).await;
-            let _ = send.finish();
-            return;
-        };
-        if !meta.is_file() {
-            let mut hdr = [0u8; 9];
-            hdr[0] = FETCH_STATUS_ERR;
-            let _ = send.write_all(&hdr).await;
-            let _ = send.finish();
-            return;
-        }
-        let size = meta.len();
-        if offset > 0 && f.seek(std::io::SeekFrom::Start(offset.min(size))).await.is_err() {
-            let mut hdr = [0u8; 9];
-            hdr[0] = FETCH_STATUS_ERR;
-            let _ = send.write_all(&hdr).await;
-            let _ = send.finish();
-            return;
-        }
+        let size = opened.size;
+        let mut f = tokio::fs::File::from_std(opened.file);
 
         self.fetch_count.fetch_add(1, Ordering::Relaxed);
         let mut hdr = [0u8; 9];
@@ -455,7 +544,12 @@ impl QuicFileFetcher {
 }
 
 fn check_access(access: &Option<super::ClipAccess>) -> Result<()> {
-    if access.as_ref().is_some_and(|policy| policy.is_paused()) {
+    // Deferred fetch of an already-copied remote file is allowed while the viewer is still
+    // connected and its tab selected, even if foreground moved to Explorer/Notepad.
+    if access
+        .as_ref()
+        .is_some_and(|policy| !policy.allows_deferred_file_fetch())
+    {
         anyhow::bail!("clipboard is no longer active");
     }
     Ok(())
@@ -628,6 +722,7 @@ fn delayed_fetch_observes_focus_loss_even_with_buffered_data() {
     let access = super::ClipAccess {
         paused: std::sync::Arc::new(AtomicBool::new(false)),
         viewer_active: Some(active.clone()),
+        viewer_selected: None,
     };
     let mut stream = QuicStreamReader {
         access: Some(access), total_size: 2, rx: std::sync::mpsc::channel().1,
@@ -635,6 +730,44 @@ fn delayed_fetch_observes_focus_loss_even_with_buffered_data() {
     };
     assert_eq!(stream.read_some(&mut [0]).unwrap(), 1);
     active.store(false, Ordering::Release);
+    assert!(stream.read_some(&mut [0]).is_err());
+}
+
+#[test]
+fn deferred_fetch_survives_focus_loss_on_selected_tab_but_stops_on_tab_close_or_view_only() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    let focused = Arc::new(AtomicBool::new(false)); // another local app owns foreground
+    let selected = Arc::new(AtomicBool::new(true)); // still the current visible viewer tab
+    let paused = Arc::new(AtomicBool::new(false));
+    let access = super::ClipAccess {
+        paused: paused.clone(),
+        viewer_active: Some(focused.clone()),
+        viewer_selected: Some(selected.clone()),
+    };
+    let mut stream = QuicStreamReader {
+        access: Some(access.clone()), total_size: 2, rx: std::sync::mpsc::channel().1,
+        cur: vec![1, 2], cur_pos: 0, cancel_tx: None,
+    };
+    // Focus moved to Explorer: new sync is paused, but already-copied remote file bytes still flow.
+    assert!(access.is_paused());
+    assert_eq!(stream.read_some(&mut [0]).unwrap(), 1);
+    assert!(check_access(&Some(access.clone())).is_ok());
+
+    // Switched to another tab (visible=false): fetch is cut off.
+    selected.store(false, Ordering::Release);
+    assert!(check_access(&Some(access.clone())).is_err());
+    // Even if the tab becomes visible again, View-Only must refuse deferred fetch.
+    selected.store(true, Ordering::Release);
+    paused.store(true, Ordering::Release);
+    assert!(check_access(&Some(access.clone())).is_err());
+    paused.store(false, Ordering::Release);
+    assert!(check_access(&Some(access.clone())).is_ok());
+
+    // Disconnected: selected cleared -> refused even while the focus flag is still true.
+    focused.store(true, Ordering::Release);
+    selected.store(false, Ordering::Release);
+    assert!(check_access(&Some(access.clone())).is_err());
     assert!(stream.read_some(&mut [0]).is_err());
 }
 
@@ -679,5 +812,41 @@ mod tests {
         let root = PathBuf::from("C:\\temp\\paste");
         assert!(safe_join(&root, "a/b.txt").unwrap().starts_with(&root));
         assert!(safe_join(&root, "../escape.txt").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn system_process_refuses_current_user_clipboard_file_origin() {
+        // A SYSTEM service must never enumerate or open files with its own token.
+        assert!(ensure_file_origin_matches_process(&FileOrigin::CurrentUser, true).is_err());
+        assert!(ensure_file_origin_matches_process(&FileOrigin::CurrentUser, false).is_ok());
+    }
+
+    #[test]
+    fn ordinary_user_offers_and_opens_files_from_the_requested_offset() {
+        use std::io::Read;
+        let path = std::env::temp_dir().join(format!("mist-clip-origin-test-{}.txt", std::process::id()));
+        std::fs::write(&path, b"abcdef").unwrap();
+
+        let store = OfferStore::new();
+        let offer = store.register_files(ClipboardFiles::current_user(vec![path.clone()])).unwrap();
+        assert_eq!(offer.entries.len(), 1);
+        let (found_path, origin) = store.lookup(offer.offer_id, 0).unwrap();
+        assert_eq!(found_path, path);
+        #[cfg(windows)]
+        assert!(matches!(origin, FileOrigin::CurrentUser));
+        assert!(store.lookup(offer.offer_id, 1).is_none());
+
+        // Ordinary user behavior is unchanged: open the offered file and honor a byte offset.
+        let mut opened = open_offered_file(&origin, &found_path, 3).unwrap();
+        assert_eq!(opened.size, 6);
+        let mut bytes = Vec::new();
+        opened.file.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"def");
+        // A directory is never served as a file.
+        let parent = path.parent().unwrap().to_path_buf();
+        assert!(open_offered_file(&origin, &parent, 0).is_err());
+
+        let _ = std::fs::remove_file(&path);
     }
 }

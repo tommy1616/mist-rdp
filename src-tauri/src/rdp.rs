@@ -133,14 +133,23 @@ fn cliprdr_callback_policy(
 ) -> CliprdrCallbackPolicy {
     let clipboard_io_allowed = active_tab && foreground;
     match callback {
-        CliprdrCallback::RemoteFormatList | CliprdrCallback::FormatDataResponse
-            if !clipboard_io_allowed =>
-        {
+        // Remote FormatList and local->remote FormatDataRequest still require the active tab
+        // AND foreground: background tabs never write new remote content and never read the
+        // local clipboard.
+        CliprdrCallback::RemoteFormatList if !clipboard_io_allowed => {
             CliprdrCallbackPolicy::Ignore
         }
         CliprdrCallback::FormatDataRequest if !clipboard_io_allowed => {
             CliprdrCallbackPolicy::ReplyError
         }
+        // FormatDataResponse is deliberately NOT gated on `active_tab && foreground`.
+        // It is the reply to the local clipboard's own WM_RENDERFORMAT request (deferred
+        // rendering of remote text/image that was already copied while foreground). When the
+        // user then switches to a local app (Notepad/Chrome/Paint) or another tab and pastes,
+        // dropping this reply makes the local paste hang or come back empty.
+        // ironrdp-cliprdr already validates every response against `pending_format_data_requests`,
+        // so only responses to requests the local clipboard actually made are forwarded; an
+        // unsolicited remote push can never be accepted through this path.
         CliprdrCallback::MonitorReady if !clipboard_io_allowed => {
             CliprdrCallbackPolicy::SendEmptyFormatList
         }
@@ -3324,7 +3333,9 @@ async fn run_session(
                                                     SendInitiateCopy(Vec::new()),
                                                 SendFormatData(_) =>
                                                     SendFormatData(OwnedFormatDataResponse::new_error()),
-                                                SendInitiatePaste(_) => continue,
+                                                // Local paste (WM_RENDERFORMAT) fetches already-advertised remote
+                                                // data when the user pastes into a local app; never drop it on focus loss.
+                                                SendInitiatePaste(fmt) => SendInitiatePaste(fmt),
                                                 // File-stream and error replies do not carry local
                                                 // clipboard snapshots; keep them on the active tab.
                                                 other => other,
@@ -3339,6 +3350,10 @@ async fn run_session(
                                                 ClipboardMessage::SendInitiateCopy(Vec::new()),
                                             ClipboardMessage::SendFormatData(_) =>
                                                 ClipboardMessage::SendFormatData(OwnedFormatDataResponse::new_error()),
+                                            // Keep WM_RENDERFORMAT text/image paste working after tab switch
+                                            // while still rejecting inactive-tab file-content streams below.
+                                            ClipboardMessage::SendInitiatePaste(fmt) =>
+                                                ClipboardMessage::SendInitiatePaste(fmt),
                                             ClipboardMessage::SendFileContentsRequest(req) => {
                                                 if let Some(clip) = active_stage.get_svc_processor_mut::<ironrdp_cliprdr::CliprdrClient>() {
                                                     clip.reject_file_request(req.stream_id);
@@ -4637,8 +4652,9 @@ mod tests {
         use CliprdrCallback::*;
         use CliprdrCallbackPolicy::*;
 
-        // Local clipboard reads/writes require active tab AND foreground.
-        for cb in [RemoteFormatList, FormatDataRequest, FormatDataResponse] {
+        // Local clipboard reads/writes require active tab AND foreground for new remote content
+        // and for local->remote reads.
+        for cb in [RemoteFormatList, FormatDataRequest] {
             assert_eq!(cliprdr_callback_policy(cb, true, true), Run);
             assert_eq!(cliprdr_callback_policy(cb, false, true), expected_when_blocked(cb));
             assert_eq!(cliprdr_callback_policy(cb, true, false), expected_when_blocked(cb));
@@ -4649,8 +4665,21 @@ mod tests {
         assert_eq!(cliprdr_callback_policy(RemoteFormatList, true, false), Ignore);
         // Remote FormatDataRequest still receives an error PDU instead of a hang or clipboard read.
         assert_eq!(cliprdr_callback_policy(FormatDataRequest, true, false), ReplyError);
-        // A late local paste response must not write rendered remote data after focus loss.
-        assert_eq!(cliprdr_callback_policy(FormatDataResponse, true, false), Ignore);
+
+        // FormatDataResponse is the answer to a local WM_RENDERFORMAT (deferred rendering) that
+        // the local clipboard itself requested for content already copied while foreground.
+        // Pasting into Notepad/Chrome/Paint (foreground=false) or after switching tabs must still
+        // receive it, otherwise the local paste hangs or yields an empty string. ironrdp-cliprdr
+        // only forwards responses that match `pending_format_data_requests`, so this never lets
+        // an unsolicited remote push overwrite the clipboard while unfocused or on another tab.
+        for (active_tab, foreground) in [(true, true), (true, false), (false, true), (false, false)] {
+            assert_eq!(
+                cliprdr_callback_policy(FormatDataResponse, active_tab, foreground),
+                Run,
+                "FormatDataResponse must always reach the protocol reply matcher \
+                 (active_tab={active_tab}, foreground={foreground})"
+            );
+        }
 
         // MonitorReady must still complete: answer with an empty list when local clipboard IO is blocked.
         assert_eq!(cliprdr_callback_policy(MonitorReady, true, true), Run);

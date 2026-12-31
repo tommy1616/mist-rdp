@@ -255,6 +255,9 @@ struct SharedState {
     using_dxva: AtomicBool,
     using_444: AtomicBool,
     clip_active: Arc<AtomicBool>,
+    /// `connected && visible`（目前選中的分頁已連線且可見），不要求前景焦點。
+    /// 只用於允許延遲檔案取回（例如切到本機檔案總管貼上遠端複製的檔案）。
+    clip_tab_active: Arc<AtomicBool>,
     view_only: AtomicBool,
     stop: AtomicBool,
 }
@@ -585,6 +588,12 @@ fn viewer_clipboard_allowed(connected: bool, visible: bool, foreground_ok: bool)
     connected && visible && foreground_ok
 }
 
+/// 延遲取回已在剪貼簿上的遠端檔案只要求目前分頁仍被選中且可見（`connected && visible`），
+/// 不要求前景：切到本機檔案總管（或複製進度視窗搶走焦點）時仍要能完成取檔。
+fn viewer_deferred_file_fetch_allowed(connected: bool, visible: bool) -> bool {
+    connected && visible
+}
+
 /// True when the foreground window is the viewer itself, its embed owner, or another
 /// window of this viewer process (for example its floating HUD).
 fn foreground_allows_viewer_clipboard(hwnd: HWND, embed_owner: Option<HWND>) -> bool {
@@ -604,7 +613,7 @@ fn foreground_allows_viewer_clipboard(hwnd: HWND, embed_owner: Option<HWND>) -> 
 
 /// Re-evaluate the live focus/visibility gate without borrowing UI state across Win32 calls.
 fn refresh_viewer_clip_gate() {
-    let Some((connected, hwnd, embed_owner, embed_visible, clip_active)) =
+    let Some((connected, hwnd, embed_owner, embed_visible, clip_active, clip_tab_active)) =
         with_ui_ctx(|ctx| {
             (
                 ctx.connected,
@@ -612,6 +621,7 @@ fn refresh_viewer_clip_gate() {
                 ctx.embed_owner,
                 ctx.embed_visible_applied,
                 ctx.shared.clip_active.clone(),
+                ctx.shared.clip_tab_active.clone(),
             )
         })
     else {
@@ -621,6 +631,10 @@ fn refresh_viewer_clip_gate() {
     let foreground_ok = foreground_allows_viewer_clipboard(hwnd, embed_owner);
     clip_active.store(
         viewer_clipboard_allowed(connected, visible, foreground_ok),
+        Ordering::Release,
+    );
+    clip_tab_active.store(
+        viewer_deferred_file_fetch_allowed(connected, visible),
         Ordering::Release,
     );
 }
@@ -1402,6 +1416,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             with_ui_ctx_mut(|ctx| {
                 ctx.connected = false;
                 ctx.shared.clip_active.store(false, Ordering::Release);
+                ctx.shared.clip_tab_active.store(false, Ordering::Release);
                 ctx.held_buttons.fill(false);
                 ctx.mapper.on_blur(ctx.shared.host_now_us());
                 ctx.last_sent_resize = None;
@@ -2449,6 +2464,7 @@ async fn run_network(
 
         let allow_clip = opts.enable_clip;
         let clip = crate::clip::Clip::new().with_viewer_active(shared.clip_active.clone())
+            .with_viewer_selected(shared.clip_tab_active.clone())
             .with_file_status(move |ready| unsafe {
             let _ = PostMessageW(
                 Some(HWND(hwnd_raw as *mut _)),
@@ -2709,6 +2725,7 @@ async fn run_network(
         crate::viewer_session::supervise(input_task, receive, &shared.frames_decoded).await;
         clock_task.abort();
         shared.clip_active.store(false, Ordering::Release);
+        shared.clip_tab_active.store(false, Ordering::Release);
         // Only a decoded frame proves the connection recovered.
         if stats.connected.is_none() {
             reconnect_attempt = 0;
@@ -2818,6 +2835,7 @@ fn run_viewer_with_cmds(
         using_dxva: AtomicBool::new(false),
         using_444: AtomicBool::new(false),
         clip_active: Arc::new(AtomicBool::new(false)),
+        clip_tab_active: Arc::new(AtomicBool::new(false)),
         view_only: AtomicBool::new(false),
         stop: AtomicBool::new(false),
     });
@@ -3318,5 +3336,40 @@ mod tests {
 
         // Offline viewer is never clipboard-active even if focus events race in.
         assert!(!viewer_clipboard_allowed(false, true, true));
+    }
+
+    #[test]
+    fn deferred_file_fetch_follows_connection_and_tab_visibility_not_foreground() {
+        // Connected and the current tab is visible: deferred remote-file fetch may continue
+        // even after foreground moves to Explorer/Notepad (or a copy-progress dialog).
+        assert!(viewer_deferred_file_fetch_allowed(true, true));
+
+        // Switched to another tab (embed hidden): deferred fetch must stop.
+        assert!(!viewer_deferred_file_fetch_allowed(true, false));
+
+        // Disconnected/offline: never allowed, even if visibility was stale true.
+        assert!(!viewer_deferred_file_fetch_allowed(false, true));
+        assert!(!viewer_deferred_file_fetch_allowed(false, false));
+    }
+
+    #[test]
+    fn clip_gate_flags_split_foreground_sync_from_deferred_file_fetch() {
+        // Same truth table as refresh_viewer_clip_gate: foreground_ok only affects clip_active;
+        // clip_tab_active tracks connected && visible so deferred file fetch survives focus loss.
+        for connected in [false, true] {
+            for visible in [false, true] {
+                for foreground_ok in [false, true] {
+                    let clip_active = viewer_clipboard_allowed(connected, visible, foreground_ok);
+                    let clip_tab_active = viewer_deferred_file_fetch_allowed(connected, visible);
+                    assert_eq!(clip_tab_active, connected && visible);
+                    if clip_tab_active && !foreground_ok {
+                        assert!(!clip_active, "focus loss must still pause new clipboard sync");
+                    }
+                    if !clip_tab_active {
+                        assert!(!clip_active, "disconnected or hidden tab must pause everything");
+                    }
+                }
+            }
+        }
     }
 }

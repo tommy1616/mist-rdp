@@ -74,7 +74,7 @@ fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
 }
 
-fn to_wide(s: &str) -> Vec<u16> {
+pub(crate) fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
@@ -92,7 +92,7 @@ pub fn sanitize_bar_label(raw: &str, max_chars: usize, fallback: &str) -> String
     }
 }
 
-fn quote_arg(a: &str) -> String {
+pub(crate) fn quote_arg(a: &str) -> String {
     if a.is_empty() || a.contains(|c: char| c.is_whitespace() || c == '"') {
         let mut out = String::from("\"");
         let mut bs = 0usize;

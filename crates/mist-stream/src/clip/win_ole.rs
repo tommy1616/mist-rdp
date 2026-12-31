@@ -7,39 +7,54 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use std::ffi::c_void;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::mem::{ManuallyDrop, size_of};
+use std::os::windows::io::{FromRawHandle, RawHandle};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
 use windows::Win32::Foundation::{
     CLIPBRD_E_CANT_OPEN, CloseHandle, DATA_S_SAMEFORMATETC, DV_E_FORMATETC, DV_E_LINDEX, DV_E_TYMED, E_INVALIDARG,
-    E_NOTIMPL, E_POINTER, FILETIME, HANDLE, HGLOBAL, HLOCAL, HWND, LocalFree, RPC_E_TOO_LATE, S_FALSE, S_OK,
+    E_NOTIMPL, E_POINTER, ERROR_NO_TOKEN, FILETIME, HANDLE, HANDLE_FLAG_INHERIT, HGLOBAL, HLOCAL, HWND, LocalFree,
+    LUID, RPC_E_CHANGED_MODE, RPC_E_TOO_LATE, S_FALSE, S_OK, WAIT_OBJECT_0, SetHandleInformation,
 };
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 use windows::Win32::System::Com::{
-    CoInitializeSecurity, DVASPECT_CONTENT, EOAC_NONE, FORMATETC, IAdviseSink, IDataObject, IDataObject_Impl,
-    IEnumFORMATETC, IEnumFORMATETC_Impl, IEnumSTATDATA, ISequentialStream_Impl, IStream, IStream_Impl, LOCKTYPE,
-    RPC_C_AUTHN_LEVEL_CONNECT, RPC_C_IMP_LEVEL_IDENTIFY, STATFLAG, STATSTG, STGC, STGM_READ, STGMEDIUM, STGMEDIUM_0,
-    STGTY_STREAM, STREAM_SEEK, STREAM_SEEK_CUR, STREAM_SEEK_END, STREAM_SEEK_SET, TYMED_HGLOBAL, TYMED_ISTREAM,
+    COINIT_MULTITHREADED, CoInitializeEx, CoInitializeSecurity, DVASPECT_CONTENT, EOAC_NONE, FORMATETC, IAdviseSink,
+    IDataObject, IDataObject_Impl, IEnumFORMATETC, IEnumFORMATETC_Impl, IEnumSTATDATA, ISequentialStream_Impl, IStream,
+    IStream_Impl, LOCKTYPE, RPC_C_AUTHN_LEVEL_CONNECT, RPC_C_IMP_LEVEL_IDENTIFY, STATFLAG, STATSTG, STGC, STGM_READ,
+    STGMEDIUM, STGMEDIUM_0, STGTY_STREAM, STREAM_SEEK, STREAM_SEEK_CUR, STREAM_SEEK_END, STREAM_SEEK_SET, TYMED_HGLOBAL,
+    TYMED_ISTREAM,
 };
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows::Win32::Security::{
-    ACL, GetTokenInformation, IsValidSecurityDescriptor, MakeAbsoluteSD, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY,
-    TOKEN_USER, TokenUser,
+    ACL, DuplicateTokenEx, GetTokenInformation, IsValidSecurityDescriptor, MakeAbsoluteSD, PSECURITY_DESCRIPTOR, PSID,
+    RevertToSelf, SECURITY_ATTRIBUTES, SecurityIdentification, SecurityImpersonation, TOKEN_ALL_ACCESS, TOKEN_DUPLICATE,
+    TOKEN_IMPERSONATE, TOKEN_QUERY, TOKEN_STATISTICS, TOKEN_USER, TokenImpersonation, TokenPrimary, TokenStatistics,
+    TokenUser,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardOwner, GetClipboardSequenceNumber,
-    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardOwner,
+    GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{
     DROPEFFECT_COPY, OleGetClipboard, OleInitialize, OleSetClipboard, OleUninitialize, ReleaseStgMedium,
 };
-use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId, OpenProcessToken};
+use windows::Win32::System::Pipes::CreatePipe;
+use windows::Win32::System::RemoteDesktop::{
+    WTS_CONNECTSTATE_CLASS, WTS_CURRENT_SERVER_HANDLE, WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK, WTSActive,
+    WTSConnectState, WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSQuerySessionInformationW, WTSQueryUserToken,
+    WTSSessionInfoEx, WTSINFOEXW,
+};
+use windows::Win32::System::Threading::{
+    CREATE_NO_WINDOW, CreateProcessAsUserW, GetCurrentProcess, GetCurrentThread, GetCurrentThreadId, OpenProcessToken,
+    OpenThreadToken, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW, SetThreadToken, TerminateProcess,
+    WaitForSingleObject,
+};
 use windows::Win32::UI::Shell::{
     CFSTR_PREFERREDDROPEFFECT, DragQueryFileW, FD_ATTRIBUTES, FD_FILESIZE, FD_PROGRESSUI, FD_UNICODE, FD_WRITESTIME, FILEDESCRIPTORW,
     FILEGROUPDESCRIPTORW, HDROP,
@@ -48,11 +63,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetClassNameW, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW,
     PostThreadMessageW, TranslateMessage, WM_APP, WM_QUIT,
 };
-use windows::core::{PCWSTR, PWSTR, Ref, implement, w};
+use windows::core::{HRESULT, PCWSTR, PWSTR, Ref, implement, w};
 
-use super::files::{FileFetcher, FileOffer, FileStreamReader, safe_join};
+use super::files::{ClipboardFiles, FileFetcher, FileOffer, FileStreamReader, safe_join};
 use super::image::{dib_candidates_to_png, dib_to_png, png_to_dib};
 use super::rich::{RichTextBundle, unwrap_cf_html, wrap_cf_html};
+use crate::win_desktop;
+use crate::win_session_bar::{quote_arg, to_wide};
 
 const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
@@ -73,6 +90,10 @@ fn cf_rtf() -> u32 {
 
 fn cf_png() -> u32 {
     unsafe { RegisterClipboardFormatW(w!("PNG")) }
+}
+
+fn cf_data_object() -> u32 {
+    unsafe { RegisterClipboardFormatW(w!("DataObject")) }
 }
 
 /// Private clipboard format stamped on clipboard data written from a remote peer.
@@ -317,8 +338,7 @@ pub fn set_image_png(png_bytes: &[u8]) -> bool {
     ok
 }
 
-/// Read local file paths from `CF_HDROP` if the clipboard currently holds copied files.
-pub fn get_hdrop_paths() -> Option<Vec<PathBuf>> {
+fn get_hdrop_paths_direct() -> Option<Vec<PathBuf>> {
     unsafe {
         if IsClipboardFormatAvailable(CF_HDROP).is_err() {
             return None;
@@ -354,6 +374,424 @@ pub fn get_hdrop_paths() -> Option<Vec<PathBuf>> {
         let _ = CloseClipboard();
     }
     r
+}
+
+/// Whether this process runs under the LocalSystem account. Errors are returned so callers fail
+/// closed instead of mistaking an unverifiable process identity for an ordinary interactive user.
+pub(crate) fn process_is_system() -> Result<bool> {
+    Ok(current_process_user_sid()? == "S-1-5-18")
+}
+
+/// Owns a Win32 handle and closes it on drop, so error paths in the helper launcher cannot leak it.
+struct OwnedHandle(HANDLE);
+
+impl OwnedHandle {
+    fn new() -> Self {
+        Self(HANDLE::default())
+    }
+
+    fn raw(&self) -> HANDLE {
+        self.0
+    }
+
+    fn is_valid(&self) -> bool {
+        !self.0.is_invalid()
+    }
+
+    fn take(&mut self) -> HANDLE {
+        std::mem::replace(&mut self.0, HANDLE::default())
+    }
+}
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Set when Windows refused to revert a thread's impersonation token. Every later clipboard file
+/// operation is then refused instead of ever running under a token that was left behind.
+static IMPERSONATION_POISONED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Installs `token` as this thread's impersonation token for the guard's lexical scope only.
+/// Never held across an await: callers only run synchronous file-system work under it.
+struct ThreadImpersonation;
+
+impl ThreadImpersonation {
+    fn enter(token: HANDLE) -> Result<Self> {
+        if IMPERSONATION_POISONED.load(std::sync::atomic::Ordering::Acquire) {
+            bail!("thread impersonation previously failed to revert");
+        }
+        unsafe {
+            // Do not stack impersonation on a thread whose existing token we cannot restore.
+            let mut existing = HANDLE::default();
+            match OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut existing) {
+                Ok(()) => {
+                    let _ = CloseHandle(existing);
+                    bail!("thread already has an impersonation token");
+                }
+                Err(e) if e.code() == HRESULT::from_win32(ERROR_NO_TOKEN.0) => {}
+                Err(e) => return Err(e).context("OpenThreadToken failed"),
+            }
+            SetThreadToken(None, Some(token)).context("SetThreadToken failed")?;
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for ThreadImpersonation {
+    fn drop(&mut self) {
+        if unsafe { RevertToSelf() }.is_err() {
+            IMPERSONATION_POISONED.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+/// Identity of the interactive user whose Explorer clipboard supplied an HDROP file list.
+/// The SYSTEM service only enumerates and opens those files while impersonating this token,
+/// after confirming the same user and logon session are still active and unlocked.
+pub struct ClipboardUser {
+    token: OwnedHandle,
+    session_id: u32,
+    sid: String,
+    authentication_id: LUID,
+}
+
+// HANDLE values are kernel object references that may be used from any thread.
+unsafe impl Send for ClipboardUser {}
+unsafe impl Sync for ClipboardUser {}
+
+impl ClipboardUser {
+    fn from_token(token: OwnedHandle, session_id: u32) -> Result<Self> {
+        if !token.is_valid() {
+            bail!("invalid impersonation token");
+        }
+        let sid = token_user_sid(token.raw())?;
+        let stats = token_statistics(token.raw())?;
+        Ok(Self { token, session_id, sid, authentication_id: stats.AuthenticationId })
+    }
+
+    /// Refuses when the active session switched, locked/disconnected, or now belongs to another logon.
+    fn ensure_still_current(&self) -> Result<()> {
+        let active = unsafe { WTSGetActiveConsoleSessionId() };
+        if active == u32::MAX || active != self.session_id {
+            bail!("interactive session changed");
+        }
+        ensure_session_active_and_unlocked(self.session_id)?;
+        unsafe {
+            let mut current = OwnedHandle::new();
+            WTSQueryUserToken(self.session_id, &mut current.0).context("WTSQueryUserToken failed")?;
+            if !current.is_valid() {
+                bail!("WTSQueryUserToken returned no token");
+            }
+            let sid = token_user_sid(current.raw())?;
+            let stats = token_statistics(current.raw())?;
+            if !same_logon(&self.sid, self.authentication_id, &sid, stats.AuthenticationId) {
+                bail!("interactive user or logon session changed");
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs a synchronous closure as the captured interactive user and reverts before returning.
+    pub(crate) fn run<T>(&self, f: impl FnOnce() -> T) -> Result<T> {
+        self.ensure_still_current()?;
+        let _guard = ThreadImpersonation::enter(self.token.raw())?;
+        Ok(f())
+    }
+}
+
+fn same_logon(expected_sid: &str, expected_auth: LUID, observed_sid: &str, observed_auth: LUID) -> bool {
+    !expected_sid.is_empty() && expected_sid == observed_sid && expected_auth == observed_auth
+}
+
+/// Fail-closed check of the interactive user's session: the query must succeed, the session must
+/// be active (not disconnected), and Windows must report it as unlocked.
+fn ensure_session_active_and_unlocked(session_id: u32) -> Result<()> {
+    if session_id == u32::MAX {
+        bail!("no active interactive session");
+    }
+    unsafe {
+        let mut buf = PWSTR::null();
+        let mut bytes = 0u32;
+        WTSQuerySessionInformationW(Some(WTS_CURRENT_SERVER_HANDLE), session_id, WTSConnectState, &mut buf, &mut bytes)
+            .context("querying session state failed")?;
+        if buf.is_null() || (bytes as usize) < size_of::<WTS_CONNECTSTATE_CLASS>() {
+            if !buf.is_null() {
+                WTSFreeMemory(buf.0 as *mut c_void);
+            }
+            bail!("session state unavailable");
+        }
+        let state = *(buf.0 as *const WTS_CONNECTSTATE_CLASS);
+        WTSFreeMemory(buf.0 as *mut c_void);
+        if state != WTSActive {
+            bail!("interactive session is not active");
+        }
+
+        let mut buf = PWSTR::null();
+        let mut bytes = 0u32;
+        WTSQuerySessionInformationW(Some(WTS_CURRENT_SERVER_HANDLE), session_id, WTSSessionInfoEx, &mut buf, &mut bytes)
+            .context("querying session lock state failed")?;
+        if buf.is_null() || (bytes as usize) < size_of::<WTSINFOEXW>() {
+            if !buf.is_null() {
+                WTSFreeMemory(buf.0 as *mut c_void);
+            }
+            bail!("session lock state unavailable");
+        }
+        let info = &*(buf.0 as *const WTSINFOEXW);
+        // Only level 1 reports the per-session lock flag; any other value cannot confirm it.
+        let flags = (info.Level == 1).then(|| info.Data.WTSInfoExLevel1.SessionFlags);
+        WTSFreeMemory(buf.0 as *mut c_void);
+        let Some(flags) = flags else {
+            bail!("unexpected session info level");
+        };
+        if flags == WTS_SESSIONSTATE_LOCK as i32 {
+            bail!("interactive session is locked");
+        }
+        if flags != WTS_SESSIONSTATE_UNLOCK as i32 {
+            bail!("unrecognized session lock state: {flags}");
+        }
+    }
+    Ok(())
+}
+
+/// A SYSTEM worker in Session 0 cannot read Explorer's CF_HDROP, but it can still see the
+/// clipboard format list (CF_HDROP or an OLE DataObject). Only then is spawning a helper in
+/// the active user session worthwhile; ordinary text/image copies must stay cheap.
+fn clipboard_may_contain_hidden_hdrop() -> bool {
+    if !open_clip_retry() {
+        return false;
+    }
+    let data_object = cf_data_object();
+    let mut has_hdrop = false;
+    let mut has_data_object = false;
+    unsafe {
+        let mut fmt = 0u32;
+        loop {
+            fmt = EnumClipboardFormats(fmt);
+            if fmt == 0 {
+                break;
+            }
+            if fmt == CF_HDROP {
+                has_hdrop = true;
+            }
+            if data_object != 0 && fmt == data_object {
+                has_data_object = true;
+            }
+        }
+        let _ = CloseClipboard();
+    }
+    if has_hdrop {
+        return true;
+    }
+    if !has_data_object {
+        return false;
+    }
+    let png = cf_png();
+    let text_or_image_available = unsafe {
+        IsClipboardFormatAvailable(CF_UNICODETEXT).is_ok()
+            || IsClipboardFormatAvailable(CF_DIB).is_ok()
+            || IsClipboardFormatAvailable(CF_DIBV5).is_ok()
+            || (png != 0 && IsClipboardFormatAvailable(png).is_ok())
+    };
+    !text_or_image_available
+}
+
+const MAX_HDROP_HELPER_OUTPUT_BYTES: usize = 1024 * 1024;
+
+fn encode_hdrop_helper_output(paths: &[PathBuf]) -> String {
+    let items: Vec<String> = paths
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    serde_json::to_string(&items).unwrap_or_else(|_| "[]".to_string())
+}
+
+fn parse_hdrop_helper_output(bytes: &[u8]) -> Option<Vec<PathBuf>> {
+    let items: Vec<String> = serde_json::from_slice(bytes).ok()?;
+    if items.is_empty() {
+        return None;
+    }
+    Some(items.into_iter().map(PathBuf::from).collect())
+}
+
+/// Entry point for the short-lived `--mist-clip-read-files` child running in the interactive
+/// user's session. It reads only CF_HDROP directly and never spawns another helper.
+pub fn run_clip_read_files_helper() -> i32 {
+    if clipboard_owned_by_rdp_client() || has_remote_origin_marker() {
+        return 0;
+    }
+    let Some(paths) = get_hdrop_paths_direct() else {
+        return 0;
+    };
+    let payload = encode_hdrop_helper_output(&paths);
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(payload.as_bytes());
+    let _ = out.flush();
+    0
+}
+
+fn read_hdrop_paths_via_user_session() -> Option<ClipboardFiles> {
+    let exe = std::env::current_exe().ok()?;
+    unsafe {
+        let sid = WTSGetActiveConsoleSessionId();
+        if sid == u32::MAX {
+            return None;
+        }
+        // Validate the interactive user's session itself, not the service's session 0.
+        ensure_session_active_and_unlocked(sid).ok()?;
+        // Only when this worker shares that session can its input desktop be inspected; a
+        // session-0 service has no view of the user's desktop and relies on the WTS lock state.
+        if win_desktop::current_session_state().is_some_and(|s| s.my_sid == sid) {
+            if let Some(desk) = win_desktop::query_input_desktop_name() {
+                if win_desktop::is_secure_desktop_name(&desk) {
+                    return None;
+                }
+            }
+        }
+        let mut user_tok = OwnedHandle::new();
+        if WTSQueryUserToken(sid, &mut user_tok.0).is_err() || !user_tok.is_valid() {
+            return None;
+        }
+        // Primary token: launches the short-lived helper that reads Explorer's CF_HDROP.
+        let mut prim_tok = OwnedHandle::new();
+        DuplicateTokenEx(
+            user_tok.raw(),
+            TOKEN_ALL_ACCESS,
+            None,
+            SecurityIdentification,
+            TokenPrimary,
+            &mut prim_tok.0,
+        )
+        .ok()?;
+        // Impersonation token: retained so enumeration and later fetches only ever run with
+        // this interactive user's own file access, never with the SYSTEM service token.
+        let mut imp_tok = OwnedHandle::new();
+        DuplicateTokenEx(
+            user_tok.raw(),
+            TOKEN_QUERY | TOKEN_IMPERSONATE | TOKEN_DUPLICATE,
+            None,
+            SecurityImpersonation,
+            TokenImpersonation,
+            &mut imp_tok.0,
+        )
+        .ok()?;
+        drop(user_tok);
+        let clip_user = ClipboardUser::from_token(imp_tok, sid).ok()?;
+        // Refuse to launch if the active session changed or locked while the token was duplicated.
+        clip_user.ensure_still_current().ok()?;
+
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: std::ptr::null_mut(),
+            bInheritHandle: true.into(),
+        };
+        let mut out_read = OwnedHandle::new();
+        let mut out_write = OwnedHandle::new();
+        if CreatePipe(&mut out_read.0, &mut out_write.0, Some(&sa), 0).is_err() {
+            return None;
+        }
+        if SetHandleInformation(out_read.raw(), HANDLE_FLAG_INHERIT.0, Default::default()).is_err() {
+            return None;
+        }
+
+        let cmdline = format!("{} --mist-clip-read-files", quote_arg(&exe.to_string_lossy()));
+        let mut cmd_w = to_wide(&cmdline);
+        let mut desk_w = to_wide("winsta0\\default");
+        let si = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
+            lpDesktop: PWSTR(desk_w.as_mut_ptr()),
+            dwFlags: STARTF_USESTDHANDLES,
+            hStdOutput: out_write.raw(),
+            hStdError: out_write.raw(),
+            ..Default::default()
+        };
+        let mut pi = PROCESS_INFORMATION::default();
+        let created = CreateProcessAsUserW(
+            Some(prim_tok.raw()),
+            PCWSTR::null(),
+            Some(PWSTR(cmd_w.as_mut_ptr())),
+            None,
+            None,
+            true,
+            CREATE_NO_WINDOW,
+            None,
+            PCWSTR::null(),
+            &si,
+            &mut pi,
+        );
+        // Close the write end in the parent so the pipe reaches EOF when the helper exits.
+        drop(out_write);
+        drop(prim_tok);
+        if created.is_err() {
+            return None;
+        }
+        let _ = CloseHandle(pi.hThread);
+        let process = OwnedHandle(pi.hProcess);
+
+        let mut out_reader = std::fs::File::from_raw_handle(out_read.take().0 as RawHandle);
+        let reader = std::thread::Builder::new()
+            .name("mist-clip-read-files".into())
+            .spawn(move || -> Vec<u8> {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match out_reader.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let remaining = MAX_HDROP_HELPER_OUTPUT_BYTES.saturating_sub(buf.len());
+                            if remaining > 0 {
+                                buf.extend_from_slice(&chunk[..n.min(remaining)]);
+                            }
+                        }
+                    }
+                }
+                buf
+            });
+        let Ok(reader) = reader else {
+            let _ = TerminateProcess(process.raw(), 1);
+            return None;
+        };
+        let wait = WaitForSingleObject(process.raw(), 3000);
+        let completed = wait == WAIT_OBJECT_0;
+        if !completed {
+            let _ = TerminateProcess(process.raw(), 1);
+        }
+        let bytes = reader.join().unwrap_or_default();
+        if !completed {
+            return None;
+        }
+        let paths = parse_hdrop_helper_output(&bytes)?;
+        // The user may have switched or locked the workstation while the helper was running.
+        clip_user.ensure_still_current().ok()?;
+        Some(ClipboardFiles::interactive_user(paths, Arc::new(clip_user)))
+    }
+}
+
+/// Read local file paths from `CF_HDROP` if the clipboard currently holds copied files.
+/// When running as SYSTEM in Session 0, has Explorer's data object rendered in the active
+/// interactive user session instead, because Win32 hides CF_HDROP from a SYSTEM worker.
+/// The returned paths stay bound to the identity that is allowed to enumerate/read them.
+pub fn get_hdrop_paths() -> Option<ClipboardFiles> {
+    let running_as_system = process_is_system().ok()?;
+    if !running_as_system {
+        // Ordinary interactive process: its own token is the clipboard owner.
+        return get_hdrop_paths_direct().map(ClipboardFiles::current_user);
+    }
+    // SYSTEM never uses paths read under its own token, even if a direct read happens to work.
+    // The sender retries a failed read every tick; ask the helper at most once per sequence.
+    static HELPER_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let seq = get_clipboard_seq();
+    if HELPER_SEQ.swap(seq, std::sync::atomic::Ordering::Relaxed) != seq
+        && clipboard_may_contain_hidden_hdrop()
+    {
+        return read_hdrop_paths_via_user_session();
+    }
+    None
 }
 
 /// Read rich text (HTML and/or RTF) alongside plain-text fallback when HTML or RTF is on the clipboard.
@@ -817,6 +1255,7 @@ struct RemoteFilesDataObject {
     cf_fgd: u16,
     cf_contents: u16,
     cf_drop_effect: u16,
+    cf_remote_origin: u16,
 }
 
 impl RemoteFilesDataObject {
@@ -827,11 +1266,16 @@ impl RemoteFilesDataObject {
             cf_fgd: cf_file_descriptor_w(),
             cf_contents: cf_file_contents(),
             cf_drop_effect: unsafe { RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT) as u16 },
+            cf_remote_origin: cf_remote_origin() as u16,
         }
     }
 
+    fn is_remote_origin(&self, cf_format: u16) -> bool {
+        self.cf_remote_origin != 0 && cf_format == self.cf_remote_origin
+    }
+
     fn supported_formats(&self) -> Vec<FORMATETC> {
-        vec![
+        let mut formats = vec![
             FORMATETC {
                 cfFormat: self.cf_fgd,
                 ptd: std::ptr::null_mut(),
@@ -853,7 +1297,17 @@ impl RemoteFilesDataObject {
                 lindex: -1,
                 tymed: TYMED_HGLOBAL.0 as u32,
             },
-        ]
+        ];
+        if self.cf_remote_origin != 0 {
+            formats.push(FORMATETC {
+                cfFormat: self.cf_remote_origin,
+                ptd: std::ptr::null_mut(),
+                dwAspect: DVASPECT_CONTENT.0,
+                lindex: -1,
+                tymed: TYMED_HGLOBAL.0 as u32,
+            });
+        }
+        formats
     }
 }
 
@@ -866,11 +1320,13 @@ impl IDataObject_Impl for RemoteFilesDataObject_Impl {
         if fe.dwAspect != DVASPECT_CONTENT.0 {
             return Err(DV_E_FORMATETC.into());
         }
-        if fe.cfFormat == self.cf_fgd || fe.cfFormat == self.cf_drop_effect {
+        if fe.cfFormat == self.cf_fgd || fe.cfFormat == self.cf_drop_effect || self.is_remote_origin(fe.cfFormat) {
             if (fe.tymed & (TYMED_HGLOBAL.0 as u32)) == 0 {
                 return Err(DV_E_TYMED.into());
             }
-            let data = if fe.cfFormat == self.cf_drop_effect {
+            let data = if self.is_remote_origin(fe.cfFormat) {
+                alloc_hglobal(&[1u8])
+            } else if fe.cfFormat == self.cf_drop_effect {
                 alloc_hglobal(&DROPEFFECT_COPY.0.to_le_bytes())
             } else {
                 build_file_group_descriptor_hglobal(&self.offer)
@@ -918,7 +1374,7 @@ impl IDataObject_Impl for RemoteFilesDataObject_Impl {
         if fe.dwAspect != DVASPECT_CONTENT.0 {
             return DV_E_FORMATETC;
         }
-        if fe.cfFormat == self.cf_fgd || fe.cfFormat == self.cf_drop_effect {
+        if fe.cfFormat == self.cf_fgd || fe.cfFormat == self.cf_drop_effect || self.is_remote_origin(fe.cfFormat) {
             return if (fe.tymed & (TYMED_HGLOBAL.0 as u32)) != 0 { S_OK } else { DV_E_TYMED };
         }
         if fe.cfFormat == self.cf_contents {
@@ -1069,6 +1525,73 @@ mod tests {
             ReleaseStgMedium(&mut medium);
         }
     }
+
+    #[test]
+    fn remote_files_offer_advertises_remote_origin_marker() {
+        let offer = FileOffer {
+            offer_id: 2,
+            entries: vec![FileEntry {
+                rel_path: "檔案.txt".into(),
+                size: 5,
+                is_dir: false,
+                mtime_sec: 0,
+            }],
+        };
+        let object = RemoteFilesDataObject::new(offer, Arc::new(UnusedFetcher));
+        let cf_origin = object.cf_remote_origin;
+        assert_ne!(cf_origin, 0);
+        assert_eq!(cf_origin, cf_remote_origin() as u16);
+        let origin = *object
+            .supported_formats()
+            .iter()
+            .find(|spec| spec.cfFormat == cf_origin)
+            .expect("remote origin format must be advertised");
+        assert_eq!(origin.tymed, TYMED_HGLOBAL.0 as u32);
+        assert_eq!(origin.lindex, -1);
+        let data: IDataObject = object.into();
+
+        unsafe {
+            assert_eq!(data.QueryGetData(&origin), S_OK);
+            let mut medium = data.GetData(&origin).unwrap();
+            assert_eq!(medium.tymed, TYMED_HGLOBAL.0 as u32);
+            let bytes = copy_hglobal_bytes(HANDLE(medium.u.hGlobal.0)).unwrap();
+            ReleaseStgMedium(&mut medium);
+            assert_eq!(bytes.first(), Some(&1u8));
+        }
+    }
+
+    #[test]
+    fn hdrop_helper_output_roundtrips_unicode_paths_and_rejects_empty_or_bad_json() {
+        let paths = vec![
+            PathBuf::from(r"C:\使用者\小雪\報告 2026.txt"),
+            PathBuf::from(r"D:\資料\測試檔.bin"),
+        ];
+        let encoded = encode_hdrop_helper_output(&paths);
+        assert!(encoded.contains("報告"));
+        assert_eq!(parse_hdrop_helper_output(encoded.as_bytes()), Some(paths));
+
+        assert_eq!(encode_hdrop_helper_output(&[]), "[]");
+        assert_eq!(parse_hdrop_helper_output(b"[]"), None);
+        assert_eq!(parse_hdrop_helper_output(b""), None);
+        assert_eq!(parse_hdrop_helper_output(b"not json"), None);
+        assert_eq!(parse_hdrop_helper_output(br#"["C:\\a""#), None);
+        assert_eq!(parse_hdrop_helper_output(b"[1,2]"), None);
+        assert_eq!(parse_hdrop_helper_output(b"[\"\xff\"]"), None);
+    }
+
+    #[test]
+    fn captured_interactive_logon_only_matches_same_user_and_logon_session() {
+        let auth = LUID { LowPart: 0x1234, HighPart: 0x5678 };
+        let sid = "S-1-5-21-1-1001";
+        // Same user, same logon: allowed.
+        assert!(same_logon(sid, auth, sid, auth));
+        // Same session but a different user switched in: refused.
+        assert!(!same_logon(sid, auth, "S-1-5-21-1-1002", auth));
+        // Same user logging on again (new logon LUID): the old captured logon is stale, refused.
+        assert!(!same_logon(sid, auth, sid, LUID { LowPart: 0x1234, HighPart: 0x5679 }));
+        // Missing identity is never accepted.
+        assert!(!same_logon("", auth, "", auth));
+    }
 }
 
 // ---------------- Host COM security (service LocalSystem -> interactive Explorer) ----------------
@@ -1186,36 +1709,54 @@ fn build_absolute_sd_from_sddl(sddl: &str) -> Result<AbsoluteSd> {
     result
 }
 
+fn token_user_sid(token: HANDLE) -> Result<String> {
+    unsafe {
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+        if needed == 0 {
+            bail!("GetTokenInformation(TokenUser) returned an empty size");
+        }
+        let mut buf = vec![0u64; aligned_words(needed)];
+        GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr().cast()),
+            needed,
+            &mut needed,
+        )
+        .context("GetTokenInformation(TokenUser) failed")?;
+        let token_user = std::ptr::read_unaligned(buf.as_ptr() as *const TOKEN_USER);
+        let mut raw = PWSTR::null();
+        ConvertSidToStringSidW(token_user.User.Sid, &mut raw).context("ConvertSidToStringSidW failed")?;
+        let text = raw
+            .to_string()
+            .map_err(|_| anyhow!("ConvertSidToStringSidW returned invalid UTF-16"));
+        LocalFree(Some(HLOCAL(raw.0.cast())));
+        text
+    }
+}
+
+fn token_statistics(token: HANDLE) -> Result<TOKEN_STATISTICS> {
+    unsafe {
+        let mut stats: TOKEN_STATISTICS = std::mem::zeroed();
+        let mut needed = 0u32;
+        GetTokenInformation(
+            token,
+            TokenStatistics,
+            Some(&mut stats as *mut TOKEN_STATISTICS as *mut c_void),
+            size_of::<TOKEN_STATISTICS>() as u32,
+            &mut needed,
+        )
+        .context("GetTokenInformation(TokenStatistics) failed")?;
+        Ok(stats)
+    }
+}
+
 fn current_process_user_sid() -> Result<String> {
     unsafe {
-        let mut token = HANDLE::default();
-        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).context("OpenProcessToken failed")?;
-        let sid = (|| -> Result<String> {
-            let mut needed = 0u32;
-            let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
-            if needed == 0 {
-                bail!("GetTokenInformation(TokenUser) returned an empty size");
-            }
-            let mut buf = vec![0u64; aligned_words(needed)];
-            GetTokenInformation(
-                token,
-                TokenUser,
-                Some(buf.as_mut_ptr().cast()),
-                needed,
-                &mut needed,
-            )
-            .context("GetTokenInformation(TokenUser) failed")?;
-            let token_user = std::ptr::read_unaligned(buf.as_ptr() as *const TOKEN_USER);
-            let mut raw = PWSTR::null();
-            ConvertSidToStringSidW(token_user.User.Sid, &mut raw).context("ConvertSidToStringSidW failed")?;
-            let text = raw
-                .to_string()
-                .map_err(|_| anyhow!("ConvertSidToStringSidW returned invalid UTF-16"));
-            LocalFree(Some(HLOCAL(raw.0.cast())));
-            text
-        })();
-        let _ = CloseHandle(token);
-        sid
+        let mut token = OwnedHandle::new();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token.0).context("OpenProcessToken failed")?;
+        token_user_sid(token.raw())
     }
 }
 
@@ -1226,6 +1767,13 @@ static HOST_COM_SECURITY: OnceLock<()> = OnceLock::new();
 /// Safe to call before any COM/OLE/Media Foundation initialization; later calls are no-ops.
 pub fn init_host_com_security() {
     let _ = HOST_COM_SECURITY.get_or_init(|| {
+        // CoInitializeSecurity requires COM on this thread first. Keep the main thread in an
+        // MTA for the process lifetime; the OLE clipboard host runs OleInitialize on its own STA.
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if hr != S_OK && hr != S_FALSE && hr != RPC_E_CHANGED_MODE {
+            eprintln!("[clip] CoInitializeEx(MTA) failed: {hr:?}");
+            return;
+        }
         let user_sid = match current_process_user_sid() {
             Ok(sid) => sid,
             Err(e) => {

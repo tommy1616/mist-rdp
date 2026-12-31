@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use files::{FileOffer, OfferStore, QuicFileFetcher, decode_offer, encode_offer};
+use files::{ClipboardFiles, FileOffer, OfferStore, QuicFileFetcher, decode_offer, encode_offer};
 use rich::{RichTextBundle, decode_rich_text, encode_rich_text};
 
 pub const KIND_TEXT: u8 = 1;
@@ -42,7 +42,7 @@ enum LocalSnap {
     Text(String),
     RichText(RichTextBundle),
     ImagePng(Vec<u8>),
-    Files(Vec<std::path::PathBuf>),
+    Files(ClipboardFiles),
 }
 
 #[cfg(windows)]
@@ -155,6 +155,8 @@ struct ClipState {
 pub(super) struct ClipAccess {
     paused: Arc<AtomicBool>,
     viewer_active: Option<Arc<AtomicBool>>,
+    /// `connected && visible`（目前選中的分頁已連線且可見），不要求前景焦點。
+    viewer_selected: Option<Arc<AtomicBool>>,
 }
 
 impl ClipAccess {
@@ -165,6 +167,21 @@ impl ClipAccess {
     pub fn is_paused(&self) -> bool {
         self.is_view_only()
             || self.viewer_active.as_ref().is_some_and(|flag| !flag.load(Ordering::Acquire))
+    }
+
+    /// 是否允許延遲取回已在剪貼簿上的遠端檔案（例如檔案總管貼上時才向遠端取內容）。
+    ///
+    /// 與 `is_paused()` 分開：失焦時仍不收新的遠端覆蓋、也不送出新的本機複製，
+    /// 但已複製好的遠端檔案只要還屬於目前選中的可見分頁就能繼續取回；
+    /// 否則一打開本機檔案總管（或複製進度視窗搶走焦點）就會被砍斷而貼出 0 個檔案。
+    pub(super) fn allows_deferred_file_fetch(&self) -> bool {
+        if self.is_view_only() {
+            return false;
+        }
+        match &self.viewer_selected {
+            Some(flag) => flag.load(Ordering::Acquire),
+            None => !self.is_paused(),
+        }
     }
 }
 
@@ -281,6 +298,7 @@ impl Clip {
             access: ClipAccess {
                 paused,
                 viewer_active: None,
+                viewer_selected: None,
             },
             #[cfg(windows)]
             file_status: None,
@@ -297,6 +315,12 @@ impl Clip {
 
     pub(crate) fn with_viewer_active(mut self, active: Arc<AtomicBool>) -> Self {
         self.access.viewer_active = Some(active);
+        self
+    }
+
+    /// `selected` 代表 `connected && visible`（不要求前景）；只用於延遲檔案取回的授權。
+    pub(crate) fn with_viewer_selected(mut self, selected: Arc<AtomicBool>) -> Self {
+        self.access.viewer_selected = Some(selected);
         self
     }
 
@@ -463,9 +487,9 @@ impl Clip {
                         let d = digest(KIND_IMAGE_PNG, &png);
                         (KIND_IMAGE_PNG, png, d)
                     }
-                    LocalSnap::Files(paths) => {
+                    LocalSnap::Files(files) => {
                         let offers = clip.offers.clone();
-                        let offer = match tokio::task::spawn_blocking(move || offers.register_paths(&paths)).await {
+                        let offer = match tokio::task::spawn_blocking(move || offers.register_files(files)).await {
                             Ok(Ok(o)) if !o.entries.is_empty() => o,
                             _ => {
                                 if !clip.is_paused() && new_seq.is_some() {
@@ -671,6 +695,73 @@ mod clip_pause_tests {
         clip.set_paused(false);
         assert!(clip.is_paused());
         assert!(!clip.is_view_only());
+    }
+
+    #[test]
+    fn unfocused_current_tab_pauses_new_sync_but_allows_deferred_file_fetch() {
+        let active = Arc::new(AtomicBool::new(false));
+        let selected = Arc::new(AtomicBool::new(true));
+        let clip = Clip::new()
+            .with_viewer_active(active.clone())
+            .with_viewer_selected(selected.clone());
+
+        // Still the selected tab, but another local app (Notepad/Explorer) owns foreground:
+        // new remote overwrites and outgoing local copies stay paused...
+        assert!(clip.is_paused());
+        // ...while deferred fetch of an already-copied remote file may continue.
+        assert!(clip.access.allows_deferred_file_fetch());
+
+        // Switching to another tab hides this viewer (connected && visible == false): both stop.
+        selected.store(false, Ordering::Release);
+        assert!(clip.is_paused());
+        assert!(!clip.access.allows_deferred_file_fetch());
+
+        // Returning to this tab with focus: full sync resumes.
+        selected.store(true, Ordering::Release);
+        active.store(true, Ordering::Release);
+        assert!(!clip.is_paused());
+        assert!(clip.access.allows_deferred_file_fetch());
+    }
+
+    #[test]
+    fn view_only_or_offline_blocks_deferred_file_fetch() {
+        let active = Arc::new(AtomicBool::new(true));
+        let selected = Arc::new(AtomicBool::new(true));
+        let clip = Clip::new()
+            .with_viewer_active(active.clone())
+            .with_viewer_selected(selected.clone());
+
+        // View-Only blocks deferred fetch even while the tab is selected and focused.
+        clip.set_paused(true);
+        assert!(clip.is_view_only());
+        assert!(clip.is_paused());
+        assert!(!clip.access.allows_deferred_file_fetch());
+        clip.set_paused(false);
+        assert!(clip.access.allows_deferred_file_fetch());
+
+        // Disconnected: viewer_selected is cleared regardless of the focus flag.
+        selected.store(false, Ordering::Release);
+        assert!(!clip.access.allows_deferred_file_fetch());
+        active.store(false, Ordering::Release);
+        assert!(!clip.access.allows_deferred_file_fetch());
+        // View-Only together with a selected tab is still blocked.
+        selected.store(true, Ordering::Release);
+        active.store(true, Ordering::Release);
+        clip.set_paused(true);
+        assert!(!clip.access.allows_deferred_file_fetch());
+    }
+
+    #[test]
+    fn deferred_file_fetch_falls_back_to_pause_state_without_selected_flag() {
+        // Viewers that never set `viewer_selected` (old tests, macOS viewer) keep the old rule.
+        let active = Arc::new(AtomicBool::new(true));
+        let clip = Clip::new().with_viewer_active(active.clone());
+        assert!(clip.access.allows_deferred_file_fetch());
+        active.store(false, Ordering::Release);
+        assert!(!clip.access.allows_deferred_file_fetch());
+        active.store(true, Ordering::Release);
+        clip.set_paused(true);
+        assert!(!clip.access.allows_deferred_file_fetch());
     }
 
     #[test]

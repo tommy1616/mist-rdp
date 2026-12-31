@@ -399,6 +399,11 @@ pub fn try_dispatch_cli() -> Option<i32> {
             return Some(code);
         }
 
+        if has("--mist-clip-read-files") {
+            let code = mist_stream::clip::win_ole::run_clip_read_files_helper();
+            return Some(code);
+        }
+
         if has("--mist-relay-update") {
             clear_elevated_action_error();
             let path = args.iter().position(|arg| arg == "--mist-relay-update")

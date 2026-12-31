@@ -92,6 +92,14 @@ pub fn dib_to_png(dib: &[u8]) -> Result<Vec<u8>> {
         bail!("unsupported DIB compression: {compression}");
     };
 
+    // CF_DIBV5 synthesized by Windows from CF_BITMAP repeats the three RGB masks after the V5
+    // header, although the header already carries them. Reading pixels right after the header
+    // shifts the whole picture by 12 bytes (3 pixels), so skip the repeated masks. Apps that write
+    // CF_DIBV5 themselves usually omit them, hence the content check instead of a fixed offset.
+    if compression == BI_BITFIELDS && hdr_size > 40 && dib.len() >= hdr_size + 12 && dib[hdr_size..hdr_size + 12] == dib[40..52] {
+        pixel_off += 12;
+    }
+
     // Palette entries if present (rare for 24/32bpp, but honor biClrUsed if nonzero).
     if bpp <= 8 {
         bail!("unsupported DIB bit depth: {bpp}");
@@ -329,6 +337,38 @@ mod tests {
         let png = dib_to_png(&dib).unwrap();
         let (_, _, rgba) = decode_png_rgba(&png).unwrap();
         assert_eq!(rgba, vec![0x39, 0xC5, 0xBB, 255]);
+    }
+
+    /// 4x1 CF_DIBV5 with BI_BITFIELDS; `repeat_masks` mimics what Windows synthesizes from CF_BITMAP.
+    fn v5_bitfields_row(pixels: &[u32], repeat_masks: bool) -> Vec<u8> {
+        let masks = [0x00FF_0000u32, 0x0000_FF00, 0x0000_00FF];
+        let mut dib = vec![0u8; 124];
+        dib[0..4].copy_from_slice(&124u32.to_le_bytes());
+        dib[4..8].copy_from_slice(&(pixels.len() as i32).to_le_bytes());
+        dib[8..12].copy_from_slice(&1i32.to_le_bytes());
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dib[16..20].copy_from_slice(&BI_BITFIELDS.to_le_bytes());
+        for (i, m) in masks.iter().enumerate() {
+            dib[40 + i * 4..44 + i * 4].copy_from_slice(&m.to_le_bytes());
+        }
+        if repeat_masks {
+            masks.iter().for_each(|m| dib.extend_from_slice(&m.to_le_bytes()));
+        }
+        pixels.iter().for_each(|p| dib.extend_from_slice(&p.to_le_bytes()));
+        dib
+    }
+
+    #[test]
+    fn dibv5_pixels_are_not_shifted_by_repeated_masks() {
+        let px = [0x0011_2233u32, 0x0044_5566, 0x0077_8899, 0x00AA_BBCC];
+        let want = vec![
+            0x11, 0x22, 0x33, 255, 0x44, 0x55, 0x66, 255, 0x77, 0x88, 0x99, 255, 0xAA, 0xBB, 0xCC, 255,
+        ];
+        for repeat_masks in [true, false] {
+            let png = dib_to_png(&v5_bitfields_row(&px, repeat_masks)).unwrap();
+            assert_eq!(decode_png_rgba(&png).unwrap().2, want, "repeat_masks={repeat_masks}");
+        }
     }
 
     #[test]
